@@ -1,0 +1,146 @@
+#![no_std]
+use core::fmt::{self, Write};
+pub use shared::abi::*;
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    print_to(2, format_args!("user panic: {info}\n"));
+    exit(101)
+}
+
+pub fn syscall(number: usize, a: usize, b: usize, c: usize) -> isize {
+    let result: isize;
+    // SAFETY: the int 0x80 interrupt gate preserves all registers except
+    // RAX. The kernel validates every address and count in user arguments.
+    unsafe {
+        core::arch::asm!("int 0x80",inlateout("rax") number=>result,
+            in("rdi") a,in("rsi") b,in("rdx") c);
+    }
+    result
+}
+pub fn cvt(r: isize) -> Result<usize> {
+    if r < 0 { Err(r) } else { Ok(r as usize) }
+}
+pub fn exit(status: usize) -> ! {
+    syscall(EXIT, status, 0, 0);
+    loop {
+        core::hint::spin_loop();
+    }
+}
+pub fn read(fd: usize, buf: &mut [u8]) -> Result<usize> {
+    cvt(syscall(READ, fd, buf.as_mut_ptr() as usize, buf.len()))
+}
+pub fn write(fd: usize, mut buf: &[u8]) -> Result<()> {
+    while !buf.is_empty() {
+        let n = cvt(syscall(WRITE, fd, buf.as_ptr() as usize, buf.len()))?;
+        if n == 0 {
+            return Err(EIO);
+        }
+        buf = &buf[n..];
+    }
+    Ok(())
+}
+struct Output(usize);
+impl Write for Output {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        write(self.0, s.as_bytes()).map_err(|_| fmt::Error)
+    }
+}
+pub fn print_to(fd: usize, args: fmt::Arguments<'_>) {
+    if Output(fd).write_fmt(args).is_err() {
+        exit(1);
+    }
+}
+#[macro_export]
+macro_rules! print { ($($t:tt)*) => { $crate::print_to(1,format_args!($($t)*)) } }
+#[macro_export]
+macro_rules! error { ($($t:tt)*) => { $crate::print_to(2,format_args!($($t)*)) } }
+
+pub fn cstring(s: &str) -> Result<[u8; MAX_PATH]> {
+    if s.len() >= MAX_PATH {
+        return Err(ENAMETOOLONG);
+    }
+    let mut buf = [0; MAX_PATH];
+    buf[..s.len()].copy_from_slice(s.as_bytes());
+    Ok(buf)
+}
+pub fn path_call(op: usize, path: &str, flags: usize) -> Result<usize> {
+    let name = cstring(path)?;
+    cvt(syscall(op, name.as_ptr() as usize, flags, 0))
+}
+pub fn open(path: &str, flags: usize) -> Result<usize> {
+    path_call(OPEN, path, flags)
+}
+pub fn close(fd: usize) -> Result<()> {
+    cvt(syscall(CLOSE, fd, 0, 0))?;
+    Ok(())
+}
+pub fn fork() -> Result<usize> {
+    cvt(syscall(FORK, 0, 0, 0))
+}
+pub fn wait(pid: usize, options: usize) -> Result<(usize, i32)> {
+    let mut status = 0i32;
+    let id = cvt(syscall(WAITPID, pid, (&raw mut status) as usize, options))?;
+    Ok((id, status))
+}
+pub fn getcwd(buf: &mut [u8]) -> Result<&str> {
+    let n = cvt(syscall(GETCWD, buf.as_mut_ptr() as usize, buf.len(), 0))?;
+    core::str::from_utf8(&buf[..n]).map_err(|_| EINVAL)
+}
+pub fn exec(path: &str, args: &[&str]) -> Result<usize> {
+    if args.len() > MAX_ARGS {
+        return Err(E2BIG);
+    }
+    let mut words = [[0u8; MAX_PATH]; MAX_ARGS];
+    let mut ptrs = [0usize; MAX_ARGS + 1];
+    for (i, arg) in args.iter().enumerate() {
+        words[i] = cstring(arg)?;
+        ptrs[i] = words[i].as_ptr() as usize;
+    }
+    path_call(EXECVE, path, ptrs.as_ptr() as usize)
+}
+/// Decode the argument region constructed by the ELF loader.
+///
+/// # Safety
+/// Only call at process entry, with the argc and argv installed by the kernel.
+/// Its zero-terminated strings stay allocated above the stack until exec/exit.
+pub unsafe fn arguments(argc: usize, argv: *const *const u8) -> Result<[&'static str; MAX_ARGS]> {
+    if argc > MAX_ARGS {
+        return Err(E2BIG);
+    }
+    let mut args = [""; MAX_ARGS];
+    for (i, slot) in args.iter_mut().take(argc).enumerate() {
+        // SAFETY: the loader provides argc valid pointers to C strings.
+        let word = unsafe { core::ffi::CStr::from_ptr((*argv.add(i)).cast()) };
+        *slot = word.to_str().map_err(|_| EINVAL)?;
+    }
+    Ok(args)
+}
+pub fn reason(e: isize) -> &'static str {
+    match e {
+        EPERM => "operation not permitted",
+        ENOENT => "not found",
+        ESRCH => "no such process",
+        EIO => "I/O error",
+        E2BIG => "too many arguments",
+        ENOEXEC => "invalid executable",
+        EBADF => "bad file descriptor",
+        ECHILD => "no child",
+        EAGAIN => "try again",
+        ENOMEM => "out of memory",
+        EACCES => "permission denied",
+        EFAULT => "bad address",
+        EBUSY => "busy",
+        EEXIST => "already exists",
+        ENOTDIR => "not a directory",
+        EISDIR => "is a directory",
+        EINVAL => "invalid argument",
+        EMFILE => "too many files",
+        EFBIG => "file too large",
+        ENOSPC => "disk full",
+        EPIPE => "broken pipe",
+        ENAMETOOLONG => "name too long",
+        ENOTEMPTY => "directory not empty",
+        _ => "system call failed",
+    }
+}
