@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -eu
+cd "$(dirname "$0")"
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+case "${1:-}" in
+    "") ./scripts/build.sh ;;
+    --fresh) ./scripts/build.sh ;;
+    --no-build) test -s target/boot.img && test -s target/root.img || { echo 'Run ./run once to build the images.' >&2; exit 1; } ;;
+    *) echo 'usage: ./run [--fresh | --no-build]' >&2; exit 2 ;;
+esac
+if [[ "${1:-}" == --fresh ]]; then
+    exec ./scripts/qemu.sh -drive file=target/root.img,if=ide,index=1,format=raw,snapshot=on
+fi
+mkdir -p disks
+if [[ ! -e disks/root.img ]]; then
+    cp -n target/root.img disks/root.img
+fi
+exec ./scripts/qemu.sh -drive file=disks/root.img,if=ide,index=1,format=raw

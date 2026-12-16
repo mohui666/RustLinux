@@ -57,12 +57,12 @@ fn links_directories_and_reuse() -> Result<()> {
     let n = fs.create(b, "first", FILE)?;
     fs.write(n, 0, b"payload")?;
     fs.link(b, "first", "second")?;
-    assert_eq!(fs.unlink(a, "b", true), Err(ENOTEMPTY));
+    assert_eq!(fs.unlink(a, "b", Remove::Directory), Err(ENOTEMPTY));
     assert_eq!(fs.create(a, "123456789012345", FILE), Err(ENAMETOOLONG));
-    fs.unlink(b, "first", false)?;
+    fs.unlink(b, "first", Remove::File)?;
     fs.reclaim(n)?;
     assert_eq!(fs.lookup(b, "second")?, n);
-    fs.unlink(b, "second", false)?;
+    fs.unlink(b, "second", Remove::File)?;
     assert_eq!(fs.len(n)?, 7);
     fs.reclaim(n)?;
     assert_eq!(fs.create(b, "new", FILE)?, n);
@@ -83,5 +83,22 @@ fn bad_disk_and_retry_flush() -> Result<()> {
     })?;
     assert_eq!(count, BLOCKS);
     fs.flush(|_, _| Err(EIO))?;
+    Ok(())
+}
+
+#[test]
+fn shell_quotes_redirects_and_pipelines() -> Result<()> {
+    use shared::shell::*;
+    let mut scratch = [0; LINE];
+    let p = parse(br#"echo "red > green" '|'|wc >> /tmp/out &"#, &mut scratch)?;
+    assert_eq!(p.count, 2);
+    assert_eq!(&p.stages[0].args[..3], &["echo", "red > green", "|"]);
+    assert!(p.stages[1].append && p.background);
+    assert_eq!(p.stages[1].output, Some("/tmp/out"));
+    for bad in [
+        "cat |", "| echo", "cat <", "echo 'x", "&", "a & b", "echo >|",
+    ] {
+        assert!(parse(bad.as_bytes(), &mut scratch).is_err());
+    }
     Ok(())
 }

@@ -2,7 +2,7 @@
 //! only after every segment, argument and stack page has been installed.
 use crate::{
     arch::Frame,
-    memory::{Memory, STACK, Space},
+    memory::{Access, Memory, STACK, Space},
 };
 use shared::{abi::*, fs::Fs};
 
@@ -96,12 +96,17 @@ fn load(fs: &Fs<'_>, n: u16, mem: &mut Memory, space: &mut Space, args: &Args) -
         {
             return Err(ENOEXEC);
         }
-        let exec = flags & 1 != 0;
-        if exec && (base..end).contains(&rip) {
+        let access = match flags & 7 {
+            4 => Access::Read,
+            5 => Access::Code,
+            6 => Access::Data,
+            _ => return Err(ENOEXEC),
+        };
+        if matches!(access, Access::Code) && (base..end).contains(&rip) {
             valid_entry = true;
         }
         for va in (base / PAGE * PAGE..end).step_by(PAGE) {
-            space.map(mem, va, flags & 2 != 0, exec)?;
+            space.map(mem, va, access)?;
         }
         space.heap = space.heap.max(end.next_multiple_of(PAGE));
         let mut buf = [0u8; PAGE];
@@ -118,7 +123,7 @@ fn load(fs: &Fs<'_>, n: u16, mem: &mut Memory, space: &mut Space, args: &Args) -
     }
     space.brk = space.heap;
     for va in (STACK..USER_END).step_by(PAGE) {
-        space.map(mem, va, true, false)?;
+        space.map(mem, va, Access::Data)?;
     }
     let mut frame = Frame {
         rip,

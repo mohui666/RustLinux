@@ -104,6 +104,7 @@ pub fn exec(path: &str, args: &[&str]) -> Result<usize> {
 /// # Safety
 /// Only call at process entry, with the argc and argv installed by the kernel.
 /// Its zero-terminated strings stay allocated above the stack until exec/exit.
+// SAFETY: callers must uphold the loader contract described above.
 pub unsafe fn arguments(argc: usize, argv: *const *const u8) -> Result<[&'static str; MAX_ARGS]> {
     if argc > MAX_ARGS {
         return Err(E2BIG);

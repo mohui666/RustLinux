@@ -10,6 +10,7 @@ pub const LINK: usize = 9;
 pub const UNLINK: usize = 10;
 pub const EXECVE: usize = 11;
 pub const CHDIR: usize = 12;
+pub const STAT: usize = 18;
 pub const LSEEK: usize = 19;
 pub const GETPID: usize = 20;
 pub const SYNC: usize = 36;
@@ -19,6 +20,7 @@ pub const RMDIR: usize = 40;
 pub const DUP: usize = 41;
 pub const PIPE: usize = 42;
 pub const BRK: usize = 45;
+pub const SETPGID: usize = 57;
 pub const DUP2: usize = 63;
 pub const GETPPID: usize = 64;
 

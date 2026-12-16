@@ -13,7 +13,7 @@ fn populate(fs: &mut Fs<'_>, sh: &[u8], commands: &[u8]) -> Result<()> {
     }
     for name in [
         "echo", "cat", "ls", "pwd", "mkdir", "rmdir", "rm", "ln", "cp", "touch", "ps", "sleep",
-        "kill", "wc", "uname", "uptime", "free", "sync", "check", "yes", "head",
+        "kill", "wc", "uname", "uptime", "free", "sync", "check", "yes", "head", "stat",
     ] {
         fs.link(ROOT, "/bin/box", &format!("/bin/{name}"))?;
     }

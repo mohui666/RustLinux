@@ -14,6 +14,12 @@ const NX: usize = 1 << 63;
 const ADDR: usize = 0x000f_ffff_ffff_f000;
 pub const STACK: usize = USER_END - 16 * PAGE;
 const GUARD: usize = STACK - PAGE;
+#[derive(Clone, Copy)]
+pub enum Access {
+    Read,
+    Data,
+    Code,
+}
 
 pub struct Memory {
     refs: [u16; COUNT],
@@ -138,24 +144,18 @@ impl Space {
             mem.release(p);
         }
     }
-    pub fn map(
-        &mut self,
-        mem: &mut Memory,
-        va: usize,
-        writable: bool,
-        executable: bool,
-    ) -> Result<()> {
+    pub fn map(&mut self, mem: &mut Memory, va: usize, access: Access) -> Result<()> {
         let i = index(va)?;
-        if entry(self.pt(), i) != 0 || (writable && executable) {
+        if entry(self.pt(), i) != 0 {
             return Err(ENOEXEC);
         }
-        let mut flags = VALID | USER;
-        if writable {
-            flags |= WRITE;
-        }
-        if !executable {
-            flags |= NX;
-        }
+        let flags = VALID
+            | USER
+            | match access {
+                Access::Read => NX,
+                Access::Data => NX | WRITE,
+                Access::Code => 0,
+            };
         set(self.pt(), i, mem.alloc()? | flags);
         Ok(())
     }
@@ -172,7 +172,7 @@ impl Space {
             return Err(ENOMEM);
         }
         for va in (start..last).step_by(PAGE) {
-            self.map(mem, va, true, false)?;
+            self.map(mem, va, Access::Data)?;
         }
         for va in (last..start).step_by(PAGE) {
             let i = index(va)?;

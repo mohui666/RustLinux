@@ -6,6 +6,14 @@ pub const BLOCK: usize = 1024;
 pub const BLOCKS: usize = 2048;
 pub const SIZE: usize = BLOCK * BLOCKS;
 pub const ROOT: u16 = 1;
+enum Bit {
+    Occupied,
+    Free,
+}
+pub enum Remove {
+    File,
+    Directory,
+}
 pub const DIR: u16 = 0o040000;
 pub const FILE: u16 = 0o100000;
 pub const NAME: usize = 14;
@@ -43,9 +51,9 @@ impl<'a> Fs<'a> {
         fs.put16(BLOCK + 16, MAGIC);
         fs.put16(BLOCK + 18, 1);
         for (map, count) in [(IMAP, INODES), (ZMAP, BLOCKS - FIRST)] {
-            fs.bit(map, 0, true);
+            fs.bit(map, 0, Bit::Occupied);
             for i in count + 1..BLOCK * 8 {
-                fs.bit(map, i, true);
+                fs.bit(map, i, Bit::Occupied);
             }
         }
         fs.allocate(IMAP, INODES)?;
@@ -102,10 +110,10 @@ impl<'a> Fs<'a> {
     fn used(&self, map: usize, idx: usize) -> bool {
         self.disk[map + idx / 8] & (1 << (idx % 8)) != 0
     }
-    fn bit(&mut self, map: usize, idx: usize, value: bool) {
+    fn bit(&mut self, map: usize, idx: usize, value: Bit) {
         let byte = &mut self.bytes(map + idx / 8, 1)[0];
         let mask = 1 << (idx % 8);
-        if value {
+        if matches!(value, Bit::Occupied) {
             *byte |= mask;
         } else {
             *byte &= !mask;
@@ -113,7 +121,7 @@ impl<'a> Fs<'a> {
     }
     fn allocate(&mut self, map: usize, limit: usize) -> Result<usize> {
         let idx = (1..=limit).find(|&i| !self.used(map, i)).ok_or(ENOSPC)?;
-        self.bit(map, idx, true);
+        self.bit(map, idx, Bit::Occupied);
         Ok(idx)
     }
     fn inode(&self, n: u16) -> Result<usize> {
@@ -167,7 +175,7 @@ impl<'a> Fs<'a> {
     fn free_zone(&mut self, slot: usize) -> Result<()> {
         let zone = self.zone(slot)? / BLOCK;
         if zone != 0 {
-            self.bit(ZMAP, zone + 1 - FIRST, false);
+            self.bit(ZMAP, zone + 1 - FIRST, Bit::Free);
             self.put16(slot, 0);
         }
         Ok(())
@@ -389,10 +397,11 @@ impl<'a> Fs<'a> {
         self.truncate(n)?;
         let off = self.inode(n)?;
         self.bytes(off, 32).fill(0);
-        self.bit(IMAP, usize::from(n), false);
+        self.bit(IMAP, usize::from(n), Bit::Free);
         Ok(())
     }
-    pub fn unlink(&mut self, cwd: u16, path: &str, directory: bool) -> Result<u16> {
+    pub fn unlink(&mut self, cwd: u16, path: &str, kind: Remove) -> Result<u16> {
+        let directory = matches!(kind, Remove::Directory);
         let (dir, name) = self.parent(cwd, path)?;
         let (n, pos) = self.find(dir, name)?;
         if n == ROOT {
