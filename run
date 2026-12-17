@@ -7,14 +7,18 @@ fresh=no
 build=yes
 for opt in "$@"; do
     case "$opt" in
+        --012) export RUSTLINUX_VERSION=0.12 ;;
+        --011) export RUSTLINUX_VERSION=0.11 ;;
         --legacy) root=legacy ;;
         --gui) export RUSTLINUX_DISPLAY="${RUSTLINUX_DISPLAY:-cocoa}" ;;
         --fresh) fresh=yes ;;
         --no-build) build=no ;;
-        *) echo 'usage: ./run [--legacy] [--fresh] [--gui] [--no-build]' >&2; exit 2 ;;
+        *) echo 'usage: ./run [--011|--012] [--legacy] [--fresh] [--gui] [--no-build]' >&2; exit 2 ;;
     esac
 done
-disk="disks/0.11/$root.img"
+source scripts/version.sh
+dir="disks/$RUSTLINUX_VERSION"
+disk="$dir/$root.img"
 if [[ $build == yes ]]; then
     ./scripts/build.sh
     if [[ $root == legacy && ( $fresh == yes || ! -e $disk ) ]]; then
@@ -23,17 +27,17 @@ if [[ $build == yes ]]; then
 fi
 if [[ $root == legacy ]]; then
     if [[ $fresh == yes ]]; then
-        exec ./scripts/qemu.sh --legacy -drive file=target/legacy.img,if=floppy,index=1,format=raw,snapshot=on
+        exec ./scripts/qemu.sh --legacy -drive file=$out/legacy.img,if=floppy,index=1,format=raw,snapshot=on
     fi
-    mkdir -p disks/0.11
-    if [[ ! -e $disk ]]; then cp -n target/legacy.img "$disk"; fi
+    mkdir -p $dir
+    if [[ ! -e $disk ]]; then cp -n $out/legacy.img "$disk"; fi
     exec ./scripts/qemu.sh --legacy -drive file="$disk",if=floppy,index=1,format=raw
 fi
 if [[ $fresh == yes ]]; then
-    exec ./scripts/qemu.sh -drive file="target/$root.img",if=ide,index=1,format=raw,snapshot=on
+    exec ./scripts/qemu.sh -drive file="$out/$root.img",if=ide,index=1,format=raw,snapshot=on
 fi
-mkdir -p disks/0.11
-if [[ ! -e $disk ]]; then cp -n "target/$root.img" "$disk"; fi
-if [[ ! -e disks/0.11/floppy.img ]]; then cp -n target/floppy.img disks/0.11/floppy.img; fi
-export RUSTLINUX_FLOPPY=disks/0.11/floppy.img
+mkdir -p $dir
+if [[ ! -e $disk ]]; then cp -n "$out/$root.img" "$disk"; fi
+if [[ ! -e $dir/floppy.img ]]; then cp -n $out/floppy.img $dir/floppy.img; fi
+export RUSTLINUX_FLOPPY=$dir/floppy.img
 exec ./scripts/qemu.sh -drive file="$disk",if=ide,index=1,format=raw

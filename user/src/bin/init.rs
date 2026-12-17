@@ -18,7 +18,7 @@ fn spawn(stage: Stage) -> Result<usize> {
                 close(fd)?;
             }
             cvt(syscall(SETSID, 0, 0, 0))?;
-            open("/dev/tty0", RDWR)?;
+            open(if V012 { "/dev/tty1" } else { "/dev/tty0" }, RDWR)?;
             cvt(syscall(DUP, 0, 0, 0))?;
             cvt(syscall(DUP, 0, 0, 0))?;
         }

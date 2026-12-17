@@ -171,19 +171,61 @@ impl<'a> Vfs<'a> {
         Ok(next)
     }
 }
+enum FinalLink {
+    Follow,
+    Preserve,
+}
 impl Kernel<'_> {
     pub fn resolve(&self, path: &str) -> Result<u16> {
+        self.resolve_from(
+            self.tasks[self.current].cwd,
+            path,
+            FinalLink::Follow,
+            &mut 16,
+        )
+    }
+    pub fn nofollow(&self, path: &str) -> Result<u16> {
+        self.resolve_from(
+            self.tasks[self.current].cwd,
+            path,
+            FinalLink::Preserve,
+            &mut 16,
+        )
+    }
+    fn resolve_from(
+        &self,
+        start: u16,
+        path: &str,
+        last: FinalLink,
+        links: &mut usize,
+    ) -> Result<u16> {
         if path.is_empty() {
             return Err(ENOENT);
         }
         let t = &self.tasks[self.current];
-        let mut n = if path.starts_with('/') { t.root } else { t.cwd };
-        for part in path.split('/').filter(|p| !p.is_empty()) {
+        let mut n = if path.starts_with('/') { t.root } else { start };
+        let mut parts = path.split('/').filter(|p| !p.is_empty()).peekable();
+        while let Some(part) = parts.next() {
             if !self.fs.is_dir(n)? {
                 return Err(ENOTDIR);
             }
             t.id.permit(self.fs.meta(n)?, 1)?;
+            let parent = n;
             n = self.fs.step(n, part, t.root)?;
+            if V012
+                && (matches!(last, FinalLink::Follow)
+                    || parts.peek().is_some()
+                    || path.ends_with('/'))
+                && self.fs.meta(n)?.mode & 0xf000 == LINK_MODE
+            {
+                *links = links.checked_sub(1).ok_or(ELOOP)?;
+                let mut buf = [0u8; BLOCK];
+                let len = self.fs.read(n, 0, &mut buf)?;
+                let raw = &buf[..len];
+                let target = core::str::from_utf8(raw.split(|b| *b == 0).next().ok_or(EINVAL)?)
+                    .map_err(|_| EINVAL)?;
+                n = self.resolve_from(parent, target, FinalLink::Follow, links)?;
+            }
         }
         if path.ends_with('/') && !self.fs.is_dir(n)? {
             return Err(ENOTDIR);
@@ -245,6 +287,34 @@ impl Kernel<'_> {
         times.changed = m.time;
         Ok(n)
     }
+    pub fn symlink(&mut self, target: &str, new: &str) -> Result<usize> {
+        if target.is_empty() {
+            return Err(ENOENT);
+        }
+        let n = self.create_node(new, LINK_MODE | 0o777, 0)?;
+        let result = self.fs.write(n, 0, target.as_bytes());
+        if result != Ok(target.len()) {
+            self.remove(new, UNLINK)?;
+            return Err(result.err().unwrap_or(ENOSPC));
+        }
+        Ok(0)
+    }
+    pub fn readlink(&mut self, path: &str, addr: usize, count: usize) -> Result<usize> {
+        if count == 0 {
+            return Err(EINVAL);
+        }
+        let n = self.nofollow(path)?;
+        if self.fs.meta(n)?.mode & 0xf000 != LINK_MODE {
+            return Err(EINVAL);
+        }
+        let mut data = [0; BLOCK];
+        let len = self.fs.read(n, 0, &mut data[..count.min(BLOCK)])?;
+        let len = data[..len].iter().position(|b| *b == 0).unwrap_or(len);
+        self.tasks[self.current]
+            .space
+            .write(&mut self.mem, addr, &data[..len])?;
+        Ok(len)
+    }
     pub fn hard_link(&mut self, old: &str, new: &str) -> Result<usize> {
         let n = self.resolve(old)?;
         let (d, name) = self.parent(new)?;
@@ -257,7 +327,7 @@ impl Kernel<'_> {
     }
     pub fn remove(&mut self, path: &str, op: usize) -> Result<()> {
         let (d, name) = self.parent(path)?;
-        let n = self.resolve(path)?;
+        let n = self.nofollow(path)?;
         if volume(n) != volume(d)
             || n & MASK == ROOT
             || (op == RMDIR
@@ -316,7 +386,10 @@ impl Kernel<'_> {
             }
             if self.tasks.iter().any(|t| {
                 !matches!(t.state, State::Free | State::Zombie(_))
-                    && (volume(t.cwd) == v || volume(t.root) == v || volume(t.exe) == v)
+                    && (volume(t.cwd) == v
+                        || volume(t.root) == v
+                        || volume(t.exe) == v
+                        || volume(t.space.library) == v)
             }) || self.files.volume_busy(v)
             {
                 return Err(EBUSY);

@@ -164,6 +164,7 @@ pub fn reason(e: isize) -> &'static str {
         EMFILE => "too many files",
         EFBIG => "file too large",
         ENOSPC => "disk full",
+        ELOOP => "too many symbolic links",
         EPIPE => "broken pipe",
         ENAMETOOLONG => "name too long",
         ENOTEMPTY => "directory not empty",

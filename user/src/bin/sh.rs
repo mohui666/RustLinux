@@ -71,7 +71,22 @@ fn builtin(cmd: &Command<'_>) -> Result<bool> {
                 print!("{old:03o}\n");
             }
         }
-        "help" => print!("{HELP}"),
+        "help" => {
+            print!("{HELP}");
+            if V012 {
+                print!("  ln -s  readlink  hostname  groups  test012  swaptest  fg PID  bg PID\n");
+            }
+        }
+        "fg" | "bg" if V012 && cmd.count == 2 => {
+            let pid = cmd.args[1].parse::<usize>().map_err(|_| EINVAL)?;
+            if pid < 2 || pid > i32::MAX as usize {
+                return Err(EINVAL);
+            }
+            cvt(syscall(KILL, pid, 18, 0))?;
+            if cmd.args[0] == "fg" {
+                let _ = wait(pid, 2)?;
+            }
+        }
         "wait" => {
             while let Ok((pid, status)) = wait(usize::MAX, 0) {
                 print!("[{pid}] exit {}\n", status >> 8);
@@ -143,7 +158,11 @@ fn execute(p: &Pipeline<'_>) -> Result<()> {
         cvt(syscall(SLEEP, 1, 0, 0))?;
     } else {
         for &pid in &pids[..p.count] {
-            let (_, status) = wait(pid, 0)?;
+            let (_, status) = wait(pid, if V012 { 2 } else { 0 })?;
+            if V012 && status & 255 == 127 {
+                print!("[{pid}] stopped\n");
+                continue;
+            }
             if status & 127 != 0 && status & 127 != 13 {
                 error!("[{pid}] signal {}\n", status & 127);
             }

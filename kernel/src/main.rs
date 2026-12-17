@@ -10,6 +10,7 @@ mod io;
 mod memory;
 mod process;
 mod signal;
+mod swap;
 mod syscall;
 mod system;
 mod tty;

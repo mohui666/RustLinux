@@ -5,7 +5,8 @@ use core::ptr;
 use shared::abi::*;
 
 const FIRST: usize = 12 << 20;
-const COUNT: usize = ((64 << 20) - FIRST) / PAGE;
+const COUNT: usize = (((if V012 { 16 } else { 64 }) << 20) - FIRST) / PAGE;
+const SWAPPED: usize = 1 << 11;
 const VALID: usize = 1;
 const WRITE: usize = 2;
 const USER: usize = 4;
@@ -17,6 +18,7 @@ const NX: usize = 1 << 63;
 const ADDR: usize = 0x000f_ffff_ffff_f000;
 pub const STACK: usize = USER_END - 48 * PAGE;
 pub const COMPAT_END: usize = 64 << 20;
+pub const COMPAT_STACK: usize = if V012 { LIBRARY_OFFSET } else { COMPAT_END };
 
 #[derive(Clone, Copy)]
 pub enum Access {
@@ -28,20 +30,25 @@ pub enum Access {
 pub struct Memory {
     refs: [u16; COUNT],
     pub copies: usize,
+    pub swap: crate::swap::Swap,
+    free: usize,
 }
 impl Memory {
     pub const fn new() -> Self {
         Self {
             refs: [0; COUNT],
             copies: 0,
+            swap: crate::swap::Swap::new(),
+            free: COUNT,
         }
     }
     pub fn free_pages(&self) -> usize {
-        self.refs.iter().filter(|&&r| r == 0).count()
+        self.free
     }
     fn alloc(&mut self) -> Result<usize> {
         let i = self.refs.iter().position(|&r| r == 0).ok_or(ENOMEM)?;
         self.refs[i] = 1;
+        self.free -= 1;
         let p = FIRST + i * PAGE;
         // SAFETY: physical frames start above the kernel BSS and extend to
         // the end of guest RAM. This frame has no other owners.
@@ -55,6 +62,16 @@ impl Memory {
     }
     fn release(&mut self, p: usize) {
         *self.count(p) -= 1;
+        if *self.count(p) == 0 {
+            self.free += 1;
+        }
+    }
+    fn unmap(&mut self, pte: usize) {
+        if pte & SWAPPED != 0 {
+            self.swap.release((pte & ADDR) / PAGE);
+        } else if pte & VALID != 0 {
+            self.release(pte & ADDR);
+        }
     }
 }
 
@@ -65,6 +82,8 @@ pub struct Space {
     pub heap: usize,
     pub brk: usize,
     pub compat: bool,
+    pub library: u16,
+    scan: usize,
     pub text: usize,
     pub file_end: usize,
     pub missing: core::cell::Cell<Option<usize>>,
@@ -87,6 +106,9 @@ impl Space {
     }
     fn index(&self, va: usize) -> Result<usize> {
         let offset = va.checked_sub(self.base()).ok_or(EFAULT)?;
+        if self.is_library(va) {
+            return Ok(offset / PAGE);
+        }
         if offset
             >= if self.compat {
                 COMPAT_END
@@ -147,6 +169,7 @@ impl Space {
         child.brk = self.brk;
         child.compat = self.compat;
         child.text = self.text;
+        child.library = self.library;
         child.file_end = self.file_end;
         for j in 0..32 {
             if entry(self.tables[2], j) == 0 {
@@ -165,7 +188,11 @@ impl Space {
                     pte = (pte & !WRITE) | COW;
                     self.set_pte(i, pte);
                 }
-                *mem.count(pte & ADDR) += 1;
+                if pte & SWAPPED != 0 {
+                    mem.swap.retain((pte & ADDR) / PAGE);
+                } else {
+                    *mem.count(pte & ADDR) += 1;
+                }
                 child.set_pte(i, pte);
             }
         }
@@ -181,10 +208,7 @@ impl Space {
                 continue;
             }
             for i in 0..512 {
-                let p = entry(pt, i) & ADDR;
-                if p != 0 {
-                    mem.release(p);
-                }
+                mem.unmap(entry(pt, i));
             }
             mem.release(pt);
         }
@@ -214,7 +238,7 @@ impl Space {
             return Ok(self.brk);
         }
         let guard = if self.compat {
-            COMPAT_END - 0x20000
+            COMPAT_STACK - 0x20000
         } else {
             STACK - PAGE
         };
@@ -223,20 +247,66 @@ impl Space {
         }
         for va in (end.next_multiple_of(PAGE)..self.brk.next_multiple_of(PAGE)).step_by(PAGE) {
             let i = self.index(va)?;
-            let p = self.pte(i) & ADDR;
+            let p = self.pte(i);
             if p != 0 {
-                mem.release(p);
+                mem.unmap(p);
                 self.set_pte(i, 0);
             }
         }
         self.brk = end;
         Ok(end)
     }
+    pub fn is_library(&self, va: usize) -> bool {
+        V012 && self.library != 0
+            && (self.base() + LIBRARY_OFFSET..self.base() + COMPAT_END).contains(&va)
+    }
+    pub fn replace_library(&mut self, mem: &mut Memory, n: u16) -> u16 {
+        for j in LIBRARY_OFFSET / (PAGE * 512)..32 {
+            let pt = entry(self.tables[2], j) & ADDR;
+            if pt == 0 {
+                continue;
+            }
+            for k in 0..512 {
+                mem.unmap(entry(pt, k));
+            }
+            mem.release(pt);
+            set(self.tables[2], j, 0);
+        }
+        core::mem::replace(&mut self.library, n)
+    }
+    pub fn evict(&mut self, mem: &mut Memory) -> Result<bool> {
+        if self.root() == 0 {
+            return Ok(false);
+        }
+        let pages = if self.compat {
+            COMPAT_STACK / PAGE
+        } else {
+            (USER_END - USER_BASE) / PAGE
+        };
+        // Keep stack pages resident for signal delivery. Scan data and heap
+        // pages with a rotating cursor so a recent fault can make progress.
+        for _ in 0..pages {
+            let i = self.scan;
+            self.scan = (i + 1) % pages;
+            if i * PAGE + self.base() >= self.brk {
+                continue;
+            }
+            let p = self.pte(i);
+            if p & VALID == 0 || p & (WRITE | COW) == 0 || *mem.count(p & ADDR) != 1 {
+                continue;
+            }
+            let slot = mem.swap.save(p & ADDR)?;
+            self.set_pte(i, (p & !(VALID | ADDR)) | SWAPPED | (slot * PAGE));
+            mem.release(p & ADDR);
+            return Ok(true);
+        }
+        Ok(false)
+    }
     pub fn shared_code(&self, va: usize) -> Option<usize> {
-        if va >= self.text {
+        if va >= self.text && !self.is_library(va) {
             return None;
         }
-        let p = self.pte(va / PAGE);
+        let p = self.pte(self.index(va).ok()?);
         (p & VALID != 0 && p & (WRITE | PRIVATE) == 0).then_some(p)
     }
     pub fn page_in(
@@ -249,7 +319,18 @@ impl Space {
     ) -> Result<()> {
         let va = va / PAGE * PAGE;
         let i = self.index(va)?;
-        if !self.compat || va >= self.file_end || self.pte(i) != 0 {
+        let p = self.pte(i);
+        if p & SWAPPED != 0 {
+            let frame = mem.alloc()?;
+            if let Err(e) = mem.swap.load((p & ADDR) / PAGE, frame) {
+                mem.release(frame);
+                return Err(e);
+            }
+            self.set_pte(i, (p & !(ADDR | SWAPPED)) | VALID | frame);
+            return Ok(());
+        }
+        let library = self.is_library(va);
+        if (!library && (!self.compat || va >= self.file_end)) || self.pte(i) != 0 {
             return Err(EFAULT);
         }
         if let Some(p) = shared {
@@ -258,6 +339,12 @@ impl Space {
             self.set_pte(i, p);
         } else {
             let mut buf = [0; PAGE];
+            if library {
+                fs.read(n, 1024 + va - self.base() - LIBRARY_OFFSET, &mut buf)?;
+                self.prepare(mem, i)?;
+                self.set_pte(i, mem.alloc()? | VALID | USER | COW);
+                return self.initialize(va, &buf);
+            }
             let k = (self.file_end - va).min(PAGE);
             if fs.read(n, 1024 + va, &mut buf[..k])? != k {
                 return Err(ENOEXEC);
@@ -276,7 +363,9 @@ impl Space {
         Ok(())
     }
     fn demand(&self, va: usize, pte: usize) -> Result<()> {
-        if self.compat && va < self.file_end && pte == 0 {
+        if pte & SWAPPED != 0
+            || ((self.compat && va < self.file_end) || self.is_library(va)) && pte == 0
+        {
             self.missing.set(Some(va));
             return Err(EFAULT);
         }
@@ -284,7 +373,7 @@ impl Space {
     }
     fn zero(&self, va: usize) -> bool {
         (self.heap..self.brk).contains(&va)
-            || (self.compat && (COMPAT_END - 0x20000..COMPAT_END).contains(&va))
+            || (self.compat && (COMPAT_STACK - 0x20000..COMPAT_STACK).contains(&va))
     }
     pub fn fault(&mut self, mem: &mut Memory, linear: usize, err: usize) -> Result<()> {
         let va = if self.compat {

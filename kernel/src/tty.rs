@@ -10,20 +10,22 @@ pub struct Tty {
     next: usize,
     len: usize,
     attrs: [u8; 36],
-    pgrp: usize,
+    pub pgrp: usize,
+    channel: usize,
     console: Console,
     stopped: bool,
     port: u16,
 }
 impl Tty {
-    pub fn new() -> Self {
+    pub fn new(channel: usize) -> Self {
         let mut t = Self {
             bytes: [0; 1024],
             next: 0,
             len: 0,
             attrs: [0; 36],
             pgrp: 1,
-            console: Console::new(),
+            channel,
+            console: Console::new(channel),
             stopped: false,
             port: 0,
         };
@@ -33,20 +35,26 @@ impl Tty {
         t.attrs[4] = 5;
         t.attrs[8] = 0xbf;
         t.attrs[12] = 1;
+        match channel {
+            8 | 9 => t.uart(if channel == 8 { 0x2f8 } else { 0x3e8 }),
+            1..=7 => t.cooked(),
+            10..=13 => t.attrs[..16].fill(0),
+            14..=17 => t.attrs[12] = 3,
+            _ => {}
+        }
         t
     }
     pub fn set_group(&mut self, g: usize) {
         self.pgrp = g;
     }
-    pub fn uart(port: u16) -> Self {
-        let mut t = Self::new();
+    fn uart(&mut self, port: u16) {
+        let t = self;
         t.port = port;
         t.attrs[..16].fill(0);
         t.attrs[8] = 0xbf;
         for (reg, v) in [(1, 0), (3, 128), (0, 1), (1, 0), (3, 3), (2, 7), (4, 3)] {
             arch::out8(port + reg, v);
         }
-        t
     }
     pub fn cooked(&mut self) {
         self.attrs[12] = 0x1b;
@@ -163,10 +171,37 @@ impl Tty {
         }
         Some(count)
     }
+    pub fn has_input(&self) -> bool {
+        self.len != 0
+    }
     pub fn stopped(&self) -> bool {
         self.stopped
     }
+    pub fn tostop(&self) -> bool {
+        self.attrs[13] & 1 != 0
+    }
+    pub fn room(&self) -> usize {
+        self.bytes.len() - self.len
+    }
+    pub fn feed(&mut self, buf: &[u8]) -> usize {
+        let n = buf.len().min(self.room());
+        for &b in &buf[..n] {
+            self.push(if b == 13 && self.attrs[1] & 1 != 0 {
+                10
+            } else {
+                b
+            });
+        }
+        n
+    }
     pub fn output(&mut self, buf: &[u8]) {
+        if self.channel >= 10 {
+            return;
+        }
+        if (1..8).contains(&self.channel) {
+            self.console.output(buf);
+            return;
+        }
         if !self.stopped {
             if self.port == 0 {
                 if self.attrs[4] & 5 == 5 {
@@ -210,7 +245,7 @@ impl Tty {
 }
 impl Kernel<'_> {
     pub fn poll_tty(&mut self) -> Result<()> {
-        for tty in &mut self.serial {
+        for tty in &mut self.terminals[8..10] {
             while tty.len < 1024 {
                 let status = arch::in8(tty.port + 5);
                 if status == 0xff || status & 1 == 0 {
@@ -219,11 +254,23 @@ impl Kernel<'_> {
                 tty.push(arch::in8(tty.port));
             }
         }
-        while self.tty.len < 1024 {
-            let Some(mut b) = self.tty.console.key().or_else(arch::receive) else {
+        loop {
+            let key = self.terminals[0].console.key();
+            if let Some(page) = self.terminals[0].console.switch.take() {
+                self.terminals[self.active].console.hide();
+                self.active = page;
+                self.terminals[page].console.show();
+                continue;
+            }
+            let channel = if key.is_some() { self.active } else { 0 };
+            let tty = &mut self.terminals[channel];
+            if tty.room() == 0 {
+                break;
+            }
+            let Some(mut b) = key.or_else(arch::receive) else {
                 break;
             };
-            let flags = self.tty.attrs;
+            let flags = tty.attrs;
             if b == 13 && flags[1] & 1 != 0 {
                 b = 10;
             } else if b == 13 && flags[0] & 128 != 0 {
@@ -235,29 +282,44 @@ impl Kernel<'_> {
                 b = b.to_ascii_lowercase();
             }
             if flags[1] & 4 != 0 && (b == flags[25] || b == flags[26]) {
-                self.tty.stopped = b == flags[26];
+                tty.stopped = b == flags[26];
                 continue;
             }
-            if flags[12] & 1 != 0 && (b == flags[17] || b == flags[18]) {
-                let group = if let State::Wait(pid) = self.tasks[0].state {
+            if flags[12] & 1 != 0
+                && (b == flags[17] || b == flags[18] || (V012 && b == flags[27] && b != 0))
+            {
+                let group = if V012 && tty.pgrp > 1 {
+                    tty.pgrp
+                } else if let State::Wait(pid) = self.tasks[0].state {
                     self.tasks
                         .iter()
                         .find(|t| t.pid == pid)
-                        .map_or(self.tty.pgrp, |t| t.group)
+                        .map_or(tty.pgrp, |t| t.group)
                 } else {
-                    self.tty.pgrp
+                    tty.pgrp
                 };
                 if group > 1 || self.tasks[0].space.compat {
-                    self.tty.output(b"^C\n");
+                    let sig = if b == flags[17] {
+                        2
+                    } else if b == flags[18] {
+                        3
+                    } else {
+                        20
+                    };
+                    tty.output(match sig {
+                        2 => b"^C\n",
+                        3 => b"^\\\n",
+                        _ => b"^Z\n",
+                    });
                     for t in &mut self.tasks {
                         if t.group == group {
-                            t.post(if b == flags[17] { 2 } else { 3 });
+                            t.post(sig);
                         }
                     }
                     continue;
                 }
             }
-            self.tty.push(b);
+            tty.push(b);
         }
         Ok(())
     }

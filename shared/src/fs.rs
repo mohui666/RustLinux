@@ -26,6 +26,7 @@ pub struct Meta {
     pub links: u8,
 }
 pub const DIR: u16 = 0o040000;
+pub const LINK_MODE: u16 = 0o120000;
 pub const FILE: u16 = 0o100000;
 pub const NAME: usize = 14;
 pub const ENTRY: usize = NAME + 2;
@@ -528,7 +529,7 @@ impl<'a> Fs<'a> {
         Ok(())
     }
     fn discard(&mut self, n: u16) -> Result<()> {
-        if matches!(self.mode(n)? & 0xf000, FILE | DIR) {
+        if matches!(self.mode(n)? & 0xf000, FILE | DIR | LINK_MODE) {
             self.truncate(n)?;
         }
         let off = self.inode(n)?;

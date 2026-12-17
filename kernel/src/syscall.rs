@@ -33,12 +33,12 @@ impl Kernel<'_> {
         };
         // Several utilities on the archived root disk use the later
         // oldlstat entry. Minix v1 here has no symbolic links.
-        let op = if f.cs == 0x3b && op == 84 && self.fs.root_dev == crate::vfs::ROOT_FD {
+        let op = if !V012 && f.cs == 0x3b && op == 84 && self.fs.root_dev == crate::vfs::ROOT_FD {
             STAT
         } else {
             op
         };
-        if f.cs == 0x3b && op >= 72 {
+        if f.cs == 0x3b && op >= SYSCALL_COUNT {
             if cfg!(feature = "trace") {
                 crate::arch::log(format_args!(
                     "{}: unknown {op} {a:x} {b:x} {c:x}\n",
@@ -63,8 +63,8 @@ impl Kernel<'_> {
             }
             break result;
         };
-        if cfg!(feature = "coverage") && op < 72 {
-            if result.is_ok() || (op == PAUSE && result == Err(EINTR)) {
+        if cfg!(feature = "coverage") && op < SYSCALL_COUNT {
+            if result.is_ok() || (matches!(op, PAUSE | SIGSUSPEND) && result == Err(EINTR)) {
                 self.calls |= 1 << op;
             }
             if result == Err(ENOSYS) {
@@ -87,7 +87,14 @@ impl Kernel<'_> {
     }
     fn syscall(&mut self, op: usize, a: usize, b: usize, c: usize) -> Result<usize> {
         let i = self.current;
+        if !V012 && (72..87).contains(&op) {
+            return Err(ENOSYS);
+        }
         match op {
+            SELECT => self.select(a),
+            USELIB => self.uselib(a),
+            SIGPENDING | SIGSUSPEND => self.signals(op, a, b, c),
+            SETHOSTNAME..=SETGROUPS => self.accounting(op, a, b),
             EXIT => {
                 self.terminate(i, ((a & 255) << 8) as i32)?;
                 Ok(0)
@@ -104,19 +111,24 @@ impl Kernel<'_> {
                 Ok(0)
             }
             OPEN | SYS_CREAT | CHDIR | CHROOT | MKDIR | UNLINK | RMDIR | EXECVE | LINK | STAT
-            | FULLSTAT | CHMOD | CHOWN | MKNOD | ACCESS | UTIME | MOUNT | UMOUNT => {
+            | SYMLINK | READLINK | LSTAT | FULLSTAT | CHMOD | CHOWN | MKNOD | ACCESS | UTIME
+            | MOUNT | UMOUNT => {
                 let mut path = [0; MAX_PATH];
                 let path = self.tasks[i].space.cstr(a, &mut path)?;
                 match op {
                     OPEN => self.open(path, b, c),
                     SYS_CREAT => self.open(path, WRONLY | CREAT | TRUNC, b),
                     EXECVE => self.exec(path, b, c),
+                    LSTAT => self.stat(Some(self.nofollow(path)?), 0, b, op),
+                    READLINK => self.readlink(path, b, c),
                     STAT | FULLSTAT => self.stat(Some(self.resolve(path)?), 0, b, op),
                     UMOUNT => self.mount(path, None, 0),
-                    LINK | MOUNT => {
+                    LINK | MOUNT | SYMLINK => {
                         let mut other = [0; MAX_PATH];
                         let dest = self.tasks[i].space.cstr(b, &mut other)?;
-                        if op == LINK {
+                        if op == SYMLINK {
+                            self.symlink(path, dest)
+                        } else if op == LINK {
                             self.hard_link(path, dest)
                         } else {
                             self.mount(path, Some(dest), c)
@@ -198,6 +210,14 @@ impl Kernel<'_> {
                 "{} KiB free | {} COW copies",
                 self.mem.free_pages() * 4,
                 self.mem.copies
+            )
+            .map_err(|_| EIO)?;
+        }
+        if V012 && op == MEMINFO {
+            writeln!(
+                out,
+                "swap: {} pages out, {} in",
+                self.mem.swap.outs, self.mem.swap.ins
             )
             .map_err(|_| EIO)?;
         }

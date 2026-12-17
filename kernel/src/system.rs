@@ -12,13 +12,15 @@ pub struct Credentials {
     pub gid: u8,
     pub egid: u8,
     pub saved_gid: u8,
+    pub groups: [u16; 32],
+    pub count: usize,
     pub mask: u16,
 }
 impl Credentials {
     pub fn permit(&self, m: Meta, need: u16) -> Result<()> {
         let shift = if self.euid == m.uid {
             6
-        } else if self.egid == m.gid {
+        } else if self.egid == m.gid || self.groups[..self.count].contains(&u16::from(m.gid)) {
             3
         } else {
             0
@@ -121,7 +123,8 @@ pub fn rtc() -> usize {
 
 impl Kernel<'_> {
     pub fn now(&self) -> usize {
-        self.epoch.wrapping_add(self.ticks / HZ)
+        self.epoch
+            .wrapping_add((self.ticks * (1_000_000 / HZ) + self.micros) / 1_000_000)
     }
     pub fn system(&mut self, op: usize, a: usize, b: usize) -> Result<usize> {
         let i = self.current;
@@ -180,6 +183,7 @@ impl Kernel<'_> {
                 id.root()?;
                 let mut buf = [0; 4];
                 t.space.read(a, &mut buf)?;
+                self.micros = 0;
                 self.epoch = (u32::from_le_bytes(buf) as usize).wrapping_sub(self.ticks / HZ);
             }
             TIMES => {
@@ -197,7 +201,11 @@ impl Kernel<'_> {
             }
             UNAME => {
                 let mut data = [0u8; 45];
-                let strings = if t.space.compat {
+                let strings = if V012 && t.space.compat {
+                    ["Linux", "", "0", "0.12", "i386"]
+                } else if V012 {
+                    ["RustLinux", "", "0.12", "0.3", "x86_64"]
+                } else if t.space.compat {
                     ["linux .0", "nodename", "release ", "version ", "machine "]
                 } else {
                     ["RustLinux", "rust", "0.11", "0.2", "x86_64"]
@@ -205,10 +213,123 @@ impl Kernel<'_> {
                 for (slot, s) in data.as_chunks_mut::<9>().0.iter_mut().zip(strings) {
                     slot[..s.len()].copy_from_slice(s.as_bytes());
                 }
+                if V012 {
+                    data[9..18].copy_from_slice(&self.hostname);
+                }
                 t.space.write(&mut self.mem, a, &data)?;
             }
             _ => return Err(ENOSYS),
         }
         Ok(result)
+    }
+}
+
+impl Kernel<'_> {
+    pub fn accounting(&mut self, op: usize, a: usize, b: usize) -> Result<usize> {
+        let now = self.now();
+        let elapsed = self.ticks * (1_000_000 / HZ);
+        let t = &mut self.tasks[self.current];
+        let id = &mut t.id;
+        match op {
+            SETHOSTNAME => {
+                id.root()?;
+                if b > 8 {
+                    return Err(EINVAL);
+                }
+                let mut name = [0u8; 9];
+                t.space.read(a, &mut name[..b])?;
+                self.hostname = name;
+            }
+            SETGROUPS => {
+                id.root()?;
+                if a > 32 {
+                    return Err(EINVAL);
+                }
+                let mut data = [0; 64];
+                t.space.read(b, &mut data[..2 * a])?;
+                for (dst, src) in id.groups.iter_mut().zip(data.as_chunks::<2>().0) {
+                    *dst = u16::from_le_bytes(*src);
+                }
+                id.count = a;
+            }
+            GETGROUPS => {
+                if a > 0 {
+                    if a < id.count {
+                        return Err(EINVAL);
+                    }
+                    let mut data = [0; 64];
+                    for (dst, src) in data.as_chunks_mut::<2>().0.iter_mut().zip(id.groups) {
+                        *dst = src.to_le_bytes();
+                    }
+                    t.space.write(&mut self.mem, b, &data[..id.count * 2])?;
+                }
+                return Ok(id.count);
+            }
+            GETRLIMIT | SETRLIMIT => {
+                let pair = t.limits.get_mut(a).ok_or(EINVAL)?;
+                if op == GETRLIMIT {
+                    t.space.write(
+                        &mut self.mem,
+                        b,
+                        &((pair[0] as u64) | ((pair[1] as u64) << 32)).to_le_bytes(),
+                    )?;
+                } else {
+                    let mut data = [0; 8];
+                    t.space.read(b, &mut data)?;
+                    let value = u64::from_le_bytes(data);
+                    let limits = [value as u32, (value >> 32) as u32];
+                    if limits[0] > pair[1] || limits[1] > pair[1] {
+                        id.root()?;
+                    }
+                    *pair = limits;
+                }
+            }
+            GETRUSAGE => {
+                let times = match a as i32 {
+                    0 => [t.ticks, t.system_ticks],
+                    -1 => [t.child_ticks, t.child_system],
+                    _ => return Err(EINVAL),
+                };
+                let mut data = [0u8; 72];
+                for (slot, ticks) in data.as_chunks_mut::<8>().0.iter_mut().zip(times) {
+                    slot[..4].copy_from_slice(&((ticks / HZ) as u32).to_le_bytes());
+                    slot[4..]
+                        .copy_from_slice(&((ticks % HZ * (1_000_000 / HZ)) as u32).to_le_bytes());
+                }
+                t.space.write(&mut self.mem, b, &data)?;
+            }
+            GETTIMEOFDAY => {
+                if a != 0 {
+                    let usecs = (elapsed + self.micros) % 1_000_000;
+                    let value = (now as u32 as u64) | ((usecs as u64) << 32);
+                    t.space.write(&mut self.mem, a, &value.to_le_bytes())?;
+                }
+                if b != 0 {
+                    t.space.write(&mut self.mem, b, &self.timezone)?;
+                }
+            }
+            SETTIMEOFDAY => {
+                id.root()?;
+                let mut zone = self.timezone;
+                if b != 0 {
+                    t.space.read(b, &mut zone)?;
+                }
+                if a != 0 {
+                    let mut data = [0; 8];
+                    t.space.read(a, &mut data)?;
+                    let value = u64::from_le_bytes(data);
+                    let us = (value >> 32) as usize;
+                    if us >= 1_000_000 {
+                        return Err(EINVAL);
+                    }
+                    self.micros = (us + 1_000_000 - elapsed % 1_000_000) % 1_000_000;
+                    self.epoch =
+                        (value as u32 as usize).wrapping_sub((elapsed + self.micros) / 1_000_000);
+                }
+                self.timezone = zone;
+            }
+            _ => return Err(ENOSYS),
+        }
+        Ok(0)
     }
 }

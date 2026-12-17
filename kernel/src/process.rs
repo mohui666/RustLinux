@@ -21,6 +21,7 @@ pub enum State {
     Wait(usize),
     Io,
     Sleep(usize),
+    Stopped(usize),
     Zombie(i32),
 }
 impl State {
@@ -31,6 +32,7 @@ impl State {
             Self::Wait(_) => "wait",
             Self::Io => "io",
             Self::Sleep(_) => "sleep",
+            Self::Stopped(_) => "stop",
             Self::Zombie(_) => "zombie",
         }
     }
@@ -41,6 +43,9 @@ pub struct Task {
     pub session: usize,
     pub leader: bool,
     pub has_tty: bool,
+    pub channel: usize,
+    pub select_until: Option<usize>,
+    pub limits: [[u32; 2]; 6],
     pub tty_wait: Option<(usize, usize)>,
     pub priority: u16,
     pub root: u16,
@@ -65,6 +70,9 @@ pub struct Task {
 }
 pub struct Kernel<'a> {
     pub fs: crate::vfs::Vfs<'a>,
+    pub hostname: [u8; 9],
+    pub timezone: [u8; 8],
+    pub micros: usize,
     pub epoch: usize,
     pub setup_done: bool,
     pub calls: u128,
@@ -74,18 +82,24 @@ pub struct Kernel<'a> {
     pub files: Files,
     pub ticks: usize,
     pub current: usize,
-    pub tty: crate::tty::Tty,
-    pub serial: [crate::tty::Tty; 2],
+    pub terminals: [crate::tty::Tty; 18],
+    pub active: usize,
     next_pid: usize,
 }
 pub fn boot() -> Result<()> {
     let fs = disk::load()?;
     let mut mem = Memory::new();
+    if V012 {
+        mem.swap.start()?;
+    }
     let legacy = fs.lookup(ROOT, "/etc/rustinit").ok();
     let executable = legacy.unwrap_or(fs.lookup(ROOT, "/bin/sh")?);
     let (space, frame) = elf::image(&fs, executable, &mut mem, &Args::shell())?;
     let mut kernel = Kernel {
         fs: crate::vfs::Vfs::new(fs, disk::boot_device())?,
+        hostname: *b"(none)\0\0\0",
+        timezone: [0; 8],
+        micros: 0,
         epoch: crate::system::rtc(),
         setup_done: false,
         calls: 0,
@@ -95,12 +109,13 @@ pub fn boot() -> Result<()> {
         files: Files::new(),
         ticks: 0,
         current: 0,
-        tty: crate::tty::Tty::new(),
-        serial: [crate::tty::Tty::uart(0x2f8), crate::tty::Tty::uart(0x3e8)],
+        terminals: core::array::from_fn(crate::tty::Tty::new),
+        active: 0,
         next_pid: 2,
     };
     let init = &mut kernel.tasks[0];
     init.pid = 1;
+    init.limits = [[0x7fffffff; 2]; 6];
     init.exe = executable;
     init.priority = PRIORITY;
     init.root = ROOT;
@@ -108,7 +123,7 @@ pub fn boot() -> Result<()> {
     init.id.mask = 0o022;
     init.session = 1;
     if space.compat || legacy.is_some() {
-        kernel.tty.cooked();
+        kernel.terminals[0].cooked();
     }
     init.group = 1;
     init.name[..2].copy_from_slice(b"sh");
@@ -118,36 +133,66 @@ pub fn boot() -> Result<()> {
     init.fds[..3].copy_from_slice(&[Some(0), Some(1), Some(1)]);
     init.space = space;
     init.frame = frame;
-    kernel.tty.output(b"RustLinux | x86_64 | 64 MiB | 100 Hz\n");
+    kernel.terminals[0].output(if V012 {
+        b"RustLinux | x86_64 | 16 MiB | 100 Hz\n"
+    } else {
+        b"RustLinux | x86_64 | 64 MiB | 100 Hz\n"
+    });
+    if V012 {
+        kernel.terminals[0].output(b"Linux 0.12 ABI\n");
+    }
     if legacy.is_some() {
         init.name[..4].copy_from_slice(b"init");
-        kernel
-            .tty
-            .output(b"root: Minix v1 on fd1 | init: /etc/rustinit | i386 a.out\n");
+        kernel.terminals[0].output(b"root: Minix v1 on fd1 | init: /etc/rustinit | i386 a.out\n");
     } else {
-        kernel
-            .tty
-            .output(b"root: Minix v1 on hdb | init: /bin/sh (pid 1, ring 3)\n");
+        kernel.terminals[0].output(b"root: Minix v1 on hdb | init: /bin/sh (pid 1, ring 3)\n");
     }
     kernel.run()
 }
 
 impl Kernel<'_> {
+    pub fn uselib(&mut self, addr: usize) -> Result<usize> {
+        let i = self.current;
+        let n = if addr == 0 {
+            0
+        } else {
+            let mut buf = [0; MAX_PATH];
+            let name = self.tasks[i].space.cstr(addr, &mut buf)?;
+            let n = self.resolve(name)?;
+            let m = self.fs.meta(n)?;
+            if m.mode & 0xf000 != shared::fs::FILE {
+                return Err(ENOEXEC);
+            }
+            self.tasks[i].id.permit(m, 4)?;
+            n
+        };
+        let old = self.tasks[i].space.replace_library(&mut self.mem, n);
+        if old != 0 && self.unused(old) {
+            self.fs.reclaim(old)?;
+        }
+        Ok(0)
+    }
     pub fn page_in(&mut self, va: usize) -> Result<()> {
         let i = self.current;
-        let exe = self.tasks[i].exe;
+        let library = self.tasks[i].space.is_library(va);
+        let source = |t: &Task| if library { t.space.library } else { t.exe };
+        let exe = source(&self.tasks[i]);
         let shared = self
             .tasks
             .iter()
             .enumerate()
-            .filter(|(j, t)| *j != i && t.exe == exe && t.space.root() != 0)
+            .filter(|(j, t)| *j != i && source(t) == exe && t.space.root() != 0)
             .find_map(|(_, t)| t.space.shared_code(va));
         self.tasks[i]
             .space
             .page_in(&mut self.mem, va, &self.fs, exe, shared)
     }
     pub fn unused(&self, n: u16) -> bool {
-        !self.files.open(n) && !self.tasks.iter().any(|t| t.exe == n)
+        !self.files.open(n)
+            && !self
+                .tasks
+                .iter()
+                .any(|t| t.exe == n || t.space.library == n)
     }
     fn pick(&mut self) -> Option<usize> {
         let mut budgets: [Budget; SLOTS] = core::array::from_fn(|i| Budget {
@@ -187,6 +232,17 @@ impl Kernel<'_> {
                 self.current = next;
             }
             let i = self.current;
+            if V012 && self.mem.free_pages() < 120 {
+                for j in 1..=SLOTS {
+                    if self.tasks[(i + j) % SLOTS]
+                        .space
+                        .evict(&mut self.mem)
+                        .unwrap_or(false)
+                    {
+                        break;
+                    }
+                }
+            }
             if self.deliver(i).is_err() {
                 self.terminate(i, 11)?;
             }
@@ -274,7 +330,10 @@ impl Kernel<'_> {
             priority: parent.priority,
             cloexec: parent.cloexec,
             has_tty: parent.has_tty,
+            channel: parent.channel,
             tty_wait: None,
+            select_until: None,
+            limits: parent.limits,
             root: parent.root,
             system_ticks: 0,
             child_ticks: 0,
@@ -319,7 +378,7 @@ impl Kernel<'_> {
         let m = self.fs.meta(n)?;
         id.permit(m, 1)?;
         let (vol, local) = self.fs.split(n);
-        let (space, frame) = elf::image(vol, local, &mut self.mem, &args)?;
+        let (mut space, frame) = elf::image(vol, local, &mut self.mem, &args)?;
         for fd in 0..FD_COUNT {
             if self.tasks[i].cloexec & (1 << fd) != 0 {
                 self.close(i, fd)?;
@@ -328,7 +387,7 @@ impl Kernel<'_> {
         let t = &mut self.tasks[i];
         t.signals.reset_exec();
         if i != 0 && t.leader && t.has_tty {
-            self.tty.set_group(t.group);
+            self.terminals[t.channel].set_group(t.group);
         }
         let old = t.exe;
         t.exe = n;
@@ -339,6 +398,7 @@ impl Kernel<'_> {
         if m.mode & 0o2000 != 0 {
             t.id.egid = m.gid;
         }
+        space.library = t.space.library;
         core::mem::replace(&mut t.space, space).destroy(&mut self.mem);
         t.frame = frame;
         t.name.fill(0);
@@ -368,6 +428,7 @@ impl Kernel<'_> {
             }
         }
         let t = &mut self.tasks[i];
+        let library = t.space.library;
         core::mem::take(&mut t.space).destroy(&mut self.mem);
         t.state = State::Zombie(status);
         let (pid, ppid) = (t.pid, t.ppid);
@@ -375,6 +436,9 @@ impl Kernel<'_> {
         let old = core::mem::take(&mut t.exe);
         if self.unused(old) {
             self.fs.reclaim(old)?;
+        }
+        if library != 0 && library != old && self.unused(library) {
+            self.fs.reclaim(library)?;
         }
         for other in &mut self.tasks {
             if session == Some(other.session) {
@@ -408,6 +472,20 @@ impl Kernel<'_> {
                 continue;
             }
             any = true;
+            if let State::Stopped(sig) = child.state
+                && sig != 0
+                && flags & 2 != 0
+            {
+                let id = child.pid;
+                let status = ((sig as u32) << 8) | 0x7f;
+                if addr != 0 {
+                    self.tasks[i]
+                        .space
+                        .write(&mut self.mem, addr, &status.to_le_bytes())?;
+                }
+                self.tasks[j].state = State::Stopped(0);
+                return Ok(id);
+            }
             if let State::Zombie(status) = child.state {
                 let id = child.pid;
                 if addr != 0 {

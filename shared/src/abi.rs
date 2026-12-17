@@ -73,6 +73,24 @@ pub const SSETMASK: usize = 69;
 pub const SETREUID: usize = 70;
 pub const SETREGID: usize = 71;
 
+pub const V012: bool = cfg!(feature = "v012");
+pub const SYSCALL_COUNT: usize = if V012 { 87 } else { 72 };
+pub const SIGSUSPEND: usize = 72;
+pub const SIGPENDING: usize = 73;
+pub const SETHOSTNAME: usize = 74;
+pub const SETRLIMIT: usize = 75;
+pub const GETRLIMIT: usize = 76;
+pub const GETRUSAGE: usize = 77;
+pub const GETTIMEOFDAY: usize = 78;
+pub const SETTIMEOFDAY: usize = 79;
+pub const GETGROUPS: usize = 80;
+pub const SETGROUPS: usize = 81;
+pub const SELECT: usize = 82;
+pub const SYMLINK: usize = 83;
+pub const LSTAT: usize = 84;
+pub const READLINK: usize = 85;
+pub const USELIB: usize = 86;
+pub const ELOOP: isize = -40;
 pub const GETCWD: usize = 100;
 pub const TASKS: usize = 101;
 pub const TICKS: usize = 102;
@@ -128,3 +146,7 @@ pub const EXCL: usize = 0o200;
 pub const NONBLOCK: usize = 0o4000;
 pub const SIGRETURN: usize = 106;
 pub const FULLSTAT: usize = 107;
+
+pub const LIBRARY_OFFSET: usize = 60 << 20;
+
+pub const SWAP_SLOTS: usize = 2048;

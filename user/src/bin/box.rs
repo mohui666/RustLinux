@@ -156,6 +156,45 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
         },
         "wc" => wc(input(args.first())?)?,
         "ls" => ls(args.first().copied().unwrap_or("."))?,
+        "ln" if V012 && args.len() == 3 && args[0] == "-s" => {
+            let dest = cstring(args[2])?;
+            path_call(SYMLINK, args[1], dest.as_ptr() as usize)?;
+        }
+        "readlink" if V012 && args.len() == 1 => {
+            let name = cstring(args[0])?;
+            let mut buf = [0u8; MAX_PATH];
+            let len = cvt(syscall(
+                READLINK,
+                name.as_ptr() as usize,
+                buf.as_mut_ptr() as usize,
+                buf.len(),
+            ))?;
+            write(1, &buf[..len])?;
+            print!("\n");
+        }
+        "hostname" if V012 && args.len() <= 1 => {
+            if let Some(name) = args.first() {
+                cvt(syscall(SETHOSTNAME, name.as_ptr() as usize, name.len(), 0))?;
+            } else {
+                let mut name = [0; 45];
+                cvt(syscall(UNAME, name.as_mut_ptr() as usize, 0, 0))?;
+                print!(
+                    "{}\n",
+                    core::str::from_utf8(&name[9..18])
+                        .map_err(|_| EINVAL)?
+                        .trim_end_matches('\0')
+                );
+            }
+        }
+        "groups" if V012 => {
+            let mut ids = [0u16; 32];
+            let n = cvt(syscall(GETGROUPS, 32, ids.as_mut_ptr() as usize, 0))?;
+            print!("{}", syscall(GETEGID, 0, 0, 0));
+            for group in &ids[..n] {
+                print!(" {group}");
+            }
+            print!("\n");
+        }
         "ln" if args.len() == 2 => {
             let dest = cstring(args[1])?;
             path_call(LINK, args[0], dest.as_ptr() as usize)?;
@@ -260,15 +299,23 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
             path_call(CHROOT, args[0], 0)?;
             exec(args[1], &args[1..])?;
         }
+        "test012" if V012 => verify::verify012()?,
+        "swaptest" if V012 => verify::swaptest()?,
         "test011" => verify011()?,
 
         "sleep" if args.len() == 1 => {
-            cvt(syscall(
-                SLEEP,
-                number(args[0])?.checked_mul(HZ).ok_or(EINVAL)?,
-                0,
-                0,
-            ))?;
+            let duration = number(args[0])?.checked_mul(HZ).ok_or(EINVAL)?;
+            let deadline = cvt(syscall(TICKS, 0, 0, 0))?
+                .checked_add(duration)
+                .ok_or(EINVAL)?;
+            loop {
+                let remaining = deadline.saturating_sub(cvt(syscall(TICKS, 0, 0, 0))?);
+                if remaining == 0 {
+                    break;
+                }
+                // A stopped job may resume before the original wakeup tick.
+                cvt(syscall(SLEEP, remaining, 0, 0))?;
+            }
         }
         "kill" if args.len() == 1 => {
             cvt(syscall(KILL, number(args[0])?, 9, 0))?;

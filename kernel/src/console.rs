@@ -4,6 +4,10 @@ const COL: usize = 80;
 const ROW: usize = 25;
 const SIZE: usize = COL * ROW;
 pub struct Console {
+    page: usize,
+    visible: bool,
+    alt: bool,
+    pub switch: Option<usize>,
     x: usize,
     y: usize,
     attr: u8,
@@ -20,8 +24,12 @@ pub struct Console {
     extra: [u8; 2],
 }
 impl Console {
-    pub fn new() -> Self {
+    pub fn new(page: usize) -> Self {
         let c = Self {
+            page,
+            visible: page == 0,
+            alt: false,
+            switch: None,
             x: 0,
             y: 0,
             attr: 7,
@@ -37,17 +45,20 @@ impl Console {
             caps: false,
             extra: [0; 2],
         };
-        c.fill(0, SIZE);
+        if page < 8 {
+            c.fill(0, SIZE);
+        }
         c
     }
-    fn cell(i: usize) -> *mut u16 {
-        (0xb8000 + 2 * i) as *mut u16
+    fn cell(&self, i: usize) -> *mut u16 {
+        (0xb8000 + 4096 * self.page + 2 * i) as *mut u16
     }
     fn fill(&self, start: usize, end: usize) {
         for i in start..end.min(SIZE) {
             // SAFETY: indices are clamped to the PC text framebuffer.
             unsafe {
-                Self::cell(i).write_volatile((self.attribute() as u16) << 8 | 32);
+                self.cell(i)
+                    .write_volatile((self.attribute() as u16) << 8 | 32);
             }
         }
     }
@@ -77,7 +88,8 @@ impl Console {
             };
             // SAFETY: the clipped interval and count bound both VGA indices.
             unsafe {
-                Self::cell(dst).write_volatile(Self::cell(src).read_volatile());
+                self.cell(dst)
+                    .write_volatile(self.cell(src).read_volatile());
             }
         }
         if distance > 0 {
@@ -235,7 +247,7 @@ impl Console {
                     }
                     // SAFETY: scroll constrains y and the column was wrapped above.
                     unsafe {
-                        Self::cell(self.y * COL + self.x)
+                        self.cell(self.y * COL + self.x)
                             .write_volatile((self.attribute() as u16) << 8 | u16::from(b));
                     }
                     self.x += 1;
@@ -243,7 +255,23 @@ impl Console {
                 _ => {}
             }
         }
-        let p = self.y * COL + self.x.min(79);
+        if self.visible {
+            self.cursor();
+        }
+    }
+    pub fn show(&mut self) {
+        self.visible = true;
+        out8(0x3d4, 12);
+        out8(0x3d5, (self.page * 8) as u8);
+        out8(0x3d4, 13);
+        out8(0x3d5, 0);
+        self.cursor();
+    }
+    pub fn hide(&mut self) {
+        self.visible = false;
+    }
+    fn cursor(&self) {
+        let p = self.page * 2048 + self.y * COL + self.x.min(79);
         out8(0x3d4, 14);
         out8(0x3d5, (p >> 8) as u8);
         out8(0x3d4, 15);
@@ -258,6 +286,12 @@ impl Console {
         while in8(0x64) & 1 != 0 {
             let code = in8(0x60);
             match code {
+                56 => self.alt = true,
+                184 => self.alt = false,
+                59..=66 if shared::abi::V012 && self.alt => {
+                    self.switch = Some((code - 59) as usize);
+                    return None;
+                }
                 42 | 54 => self.shift = true,
                 170 | 182 => self.shift = false,
                 29 => self.ctrl = true,

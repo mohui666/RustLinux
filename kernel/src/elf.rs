@@ -95,7 +95,7 @@ impl Args {
     }
     fn install(&self, space: &mut Space, frame: &mut Frame) -> Result<()> {
         let top = if space.compat {
-            crate::memory::COMPAT_END
+            crate::memory::COMPAT_STACK
         } else {
             USER_END
         };
@@ -133,7 +133,7 @@ fn aout(
     args: &Args,
     h: &[u8],
 ) -> Result<Frame> {
-    use crate::memory::COMPAT_END;
+    use crate::memory::COMPAT_STACK;
     let word = |i: usize| u32::from_le_bytes([h[i], h[i + 1], h[i + 2], h[i + 3]]) as usize;
     let (text, data, bss, rip) = (word(4), word(8), word(12), word(20));
     let end = text + data;
@@ -150,8 +150,8 @@ fn aout(
     space.brk = (end + bss).max(space.heap);
     space.text = text;
     space.file_end = end;
-    let start = (COMPAT_END - args.used - 2 * PAGE) / PAGE * PAGE;
-    for va in (start..COMPAT_END).step_by(PAGE) {
+    let start = (COMPAT_STACK - args.used - 2 * PAGE) / PAGE * PAGE;
+    for va in (start..COMPAT_STACK).step_by(PAGE) {
         space.map(mem, va, Access::Data)?;
     }
     let mut frame = Frame {

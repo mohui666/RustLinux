@@ -7,7 +7,8 @@ use crate::{
 use shared::abi::*;
 const NOMASK: u32 = 1 << 30;
 const ONESHOT: u32 = 1 << 31;
-const KILL_BIT: u32 = 1 << 8;
+const UNBLOCKABLE: u32 = (1 << 8) | if V012 { 1 << 18 } else { 0 };
+const STOP_MASK: u32 = 15 << 18;
 const CHILD: usize = 17;
 #[derive(Default, Clone, Copy)]
 struct Action {
@@ -21,6 +22,7 @@ pub struct Signals {
     actions: [Action; 32],
     pub mask: u32,
     pending: u32,
+    suspended: Option<u32>,
     pub alarm: usize,
     saved: [(Frame, u32); 4],
     depth: usize,
@@ -43,18 +45,47 @@ impl Signals {
     }
 }
 impl Task {
+    pub fn background(&mut self, sig: usize, op: usize) -> Result<usize> {
+        let action = self.signals.actions[sig - 1];
+        if action.handler == 1 || self.signals.mask & (1 << (sig - 1)) != 0 {
+            return Err(EIO);
+        }
+        self.post(sig);
+        if action.handler != 0 {
+            return Err(EINTR);
+        }
+        self.frame.rip -= 2;
+        Ok(op)
+    }
     pub fn post(&mut self, sig: usize) {
         if !(1..=32).contains(&sig) || matches!(self.state, State::Free | State::Zombie(_)) {
             return;
+        }
+        if V012 {
+            if sig == 18 || sig == 9 {
+                self.signals.pending &= !STOP_MASK;
+                if matches!(self.state, State::Stopped(_)) {
+                    self.state = State::Ready;
+                }
+                if sig == 18 && self.signals.actions[17].handler == 0 {
+                    return;
+                }
+            } else if (19..=22).contains(&sig) {
+                self.signals.pending &= !(1 << 17);
+            }
         }
         let a = self.signals.actions[sig - 1];
         if a.handler == 1 || (sig == CHILD && a.handler == 0) {
             return;
         }
         self.signals.pending |= 1 << (sig - 1);
-        if self.signals.next().is_some() {
-            if matches!(self.state, State::Wait(_) | State::Io) && sig != CHILD {
+        if self.signals.next().is_some() && !matches!(self.state, State::Stopped(_)) {
+            if matches!(self.state, State::Wait(_) | State::Io)
+                && sig != CHILD
+                && !(V012 && (19..=22).contains(&sig))
+            {
                 self.tty_wait = None;
+                self.select_until = None;
                 self.frame.rip += 2;
                 self.frame.rax = EINTR as usize;
             }
@@ -86,6 +117,23 @@ impl Kernel<'_> {
                 };
                 Ok(left)
             }
+            SIGPENDING => {
+                t.space
+                    .write(&mut self.mem, a, &(s.mask & s.pending).to_le_bytes())?;
+                Ok(0)
+            }
+            SIGSUSPEND => {
+                if a != 0 {
+                    s.mask = b as u32 & !UNBLOCKABLE;
+                    return Err(EINTR);
+                }
+                s.suspended = Some(s.mask);
+                s.mask = c as u32 & !UNBLOCKABLE;
+                if s.next().is_none() {
+                    t.state = State::Sleep(usize::MAX);
+                }
+                Err(EINTR)
+            }
             PAUSE => {
                 if s.next().is_none() {
                     t.state = State::Sleep(usize::MAX);
@@ -95,11 +143,11 @@ impl Kernel<'_> {
             SGETMASK => Ok(s.mask as usize),
             SSETMASK => {
                 let old = s.mask;
-                s.mask = a as u32 & !KILL_BIT;
+                s.mask = a as u32 & !UNBLOCKABLE;
                 Ok(old as usize)
             }
             SIGNAL | SIGACTION => {
-                if !(1..=32).contains(&a) || a == 9 {
+                if !(1..=32).contains(&a) || a == 9 || (V012 && a == 19) {
                     return Err(EINVAL);
                 }
                 let old = s.actions[a - 1];
@@ -130,7 +178,7 @@ impl Kernel<'_> {
                     action.mask = if action.flags & NOMASK != 0 {
                         0
                     } else {
-                        (action.mask | 1 << (a - 1)) & !KILL_BIT
+                        (action.mask | 1 << (a - 1)) & !UNBLOCKABLE
                     };
                 }
                 if c != 0 {
@@ -188,7 +236,21 @@ impl Kernel<'_> {
             return Ok(());
         }
         if a.handler == 0 {
-            let status = if self.tasks[i].ppid != 0
+            if V012 && (19..=22).contains(&sig) {
+                t.state = State::Stopped(sig);
+                let parent = t.ppid;
+                if let Some(p) = self.tasks.iter_mut().find(|p| p.pid == parent) {
+                    if p.signals.actions[CHILD - 1].flags & 1 == 0 {
+                        p.post(CHILD);
+                    }
+                    if matches!(p.state, State::Wait(_)) {
+                        p.state = State::Ready;
+                    }
+                }
+                return Ok(());
+            }
+            let status = if !V012
+                && self.tasks[i].ppid != 0
                 && self
                     .tasks
                     .iter()
@@ -203,6 +265,7 @@ impl Kernel<'_> {
         if a.flags & ONESHOT != 0 {
             s.actions[sig - 1] = Action::default();
         }
+        let saved_mask = s.suspended.take().unwrap_or(s.mask);
         let f = &mut t.frame;
         if t.space.compat {
             if a.handler >= crate::memory::COMPAT_END {
@@ -213,7 +276,7 @@ impl Kernel<'_> {
             for (j, v) in [
                 a.restorer,
                 sig,
-                s.mask as usize,
+                saved_mask as usize,
                 f.rax,
                 f.rcx,
                 f.rdx,
@@ -235,7 +298,7 @@ impl Kernel<'_> {
             if !(USER_BASE..USER_END).contains(&a.handler) || s.depth >= s.saved.len() {
                 return Err(EFAULT);
             }
-            s.saved[s.depth] = (*f, s.mask);
+            s.saved[s.depth] = (*f, saved_mask);
             s.depth += 1;
             f.rsp = (f.rsp.checked_sub(144).ok_or(EFAULT)? & !15) + 8;
             f.rdi = sig;
