@@ -32,8 +32,15 @@ macro_rules! ensure {
 impl Guest {
     fn boot(number: usize) -> io::Result<Self> {
         let log = fs::File::create(format!("target/boot-{number}.log"))?;
-        let mut qemu = Command::new("./scripts/qemu.sh")
-            .args(["-drive", &format!("file={DRIVE},if=ide,index=1,format=raw")])
+        let mut command = if number == 0 {
+            Command::new("./scripts/legacy.sh")
+        } else {
+            let mut cmd = Command::new("./scripts/qemu.sh");
+            cmd.args(["-drive", &format!("file={DRIVE},if=ide,index=1,format=raw")]);
+            cmd
+        };
+        let mut qemu = command
+            .env("RUSTLINUX_FLOPPY", "target/test-fd.img")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -71,6 +78,14 @@ impl Guest {
             output,
             log,
         };
+        if number == 0 {
+            let banner = g.until("[/usr/root]# ")?;
+            ensure!(
+                banner.contains(" Ok.") && banner.contains("i386 a.out"),
+                "rc or login missing"
+            )?;
+            return Ok(g);
+        }
         let banner = g.until(PROMPT)?;
         ensure!(
             banner.contains("init: /bin/sh (pid 1, ring 3)"),
@@ -135,6 +150,9 @@ impl Guest {
     }
     fn shutdown(mut self) -> io::Result<()> {
         writeln!(self.input, "shutdown")?;
+        self.finish()
+    }
+    fn finish(mut self) -> io::Result<()> {
         self.until("sync complete | power off\n")?;
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -158,7 +176,74 @@ impl Drop for Guest {
         }
     }
 }
+fn legacy() -> io::Result<()> {
+    let mut g = Guest::boot(0)?;
+    for (cmd, want) in [
+        ("ls -l /bin", "205828"),
+        ("./a.out", "Hello, world!"),
+        ("df", "/dev/fd1"),
+        ("cp hello.c /tmp/source", ""),
+        ("ln /tmp/source /tmp/copy", ""),
+        ("sed s/world/Rust/ /tmp/copy", "Hello, Rust!"),
+        ("du /usr/root", "/usr/root/"),
+        ("cat /etc/rc | grep update", "/etc/update &"),
+        ("echo legacy > /tmp/proof", ""),
+        ("cat /tmp/proof", "legacy"),
+        (r"echo '#'\!'/bin/sh' > /tmp/script", ""),
+        ("echo 'echo script-ok' >> /tmp/script", ""),
+        ("chmod 755 /tmp/script", ""),
+        ("/tmp/script", "script-ok"),
+        ("exit", "restarting"),
+    ] {
+        writeln!(g.input, "{cmd}")?;
+        let output = g.until("[/usr/root]# ")?;
+        let body = output
+            .split_once('\n')
+            .ok_or_else(|| io::Error::other("missing echo"))?
+            .1;
+        ensure!(body.contains(want) && !body.contains("ENOSYS"), output)?;
+    }
+    writeln!(g.input, "exit 99")?;
+    g.finish()?;
+    println!(
+        "ok: dual floppy boot, i386 login, a.out, ls/cp/ln/sed/du/df/cat/grep, shebang and respawn"
+    );
+    Ok(())
+}
+fn coverage() -> io::Result<()> {
+    let mut success = 0u128;
+    let mut stubs = 0u128;
+    for boot in 1..=3 {
+        let log = fs::read_to_string(format!("target/boot-{boot}.log"))?;
+        for pair in log.lines().filter_map(|s| s.strip_prefix("syscalls ")) {
+            let (a, b) = pair
+                .split_once(' ')
+                .ok_or_else(|| io::Error::other("missing coverage mask"))?;
+            success |= u128::from_str_radix(a, 16).map_err(io::Error::other)?;
+            stubs |= u128::from_str_radix(b, 16).map_err(io::Error::other)?;
+        }
+    }
+    let expected = [17, 26, 31, 32, 35, 38, 44, 51, 52, 53, 56, 58, 62]
+        .iter()
+        .fold(0u128, |n, i| n | (1u128 << i));
+    let missing: Vec<_> = (0..72)
+        .filter(|i| (success | stubs) & (1u128 << i) == 0)
+        .collect();
+    println!(
+        "{} dispatched with success or interrupted pause; {} ENOSYS; missing {missing:?}",
+        success.count_ones(),
+        stubs.count_ones()
+    );
+    ensure!(
+        stubs == expected && success == (1u128 << 72) - 1 - expected,
+        "syscall coverage mismatch"
+    )
+}
 fn main() -> io::Result<()> {
+    fs::copy("target/floppy.img", "target/test-fd.img")?;
+    if std::env::args().any(|s| s == "--legacy") {
+        return legacy();
+    }
     fs::copy("target/root.img", DRIVE)?;
     let mut g = Guest::boot(1)?;
     g.verify_output(
@@ -170,6 +255,31 @@ fn main() -> io::Result<()> {
         ),
     )?;
     println!("ok: ring 3, COW, preemption, waitpid, syscall pointers, dup, pipe EOF");
+    g.verify_output(
+        "test011",
+        concat!(
+            "ok  signal return / mask / alarm / pause\n",
+            "ok  credentials / permissions / process group / times\n",
+            "ok  fcntl / fstat / double indirect / termios\n",
+            "ok  13 historical ENOSYS entries\n"
+        ),
+    )?;
+    g.verify_output("umask", "022\n")?;
+    g.verify_output("uname", "RustLinux 0.11 x86_64\n")?;
+    g.verify_output("chroot / /bin/pwd", "/\n")?;
+    g.verify_output("mknod /tmp/null c 1 3", "")?;
+    g.verify_output("echo discard > /tmp/null", "")?;
+    g.verify_output("mount /dev/ram /mnt", "")?;
+    g.verify_output("echo ram > /mnt/a", "")?;
+    g.verify_output("umount /dev/ram", "")?;
+    g.verify_output("mount /dev/ram /mnt ro", "")?;
+    g.verify_output("cat /mnt/a", "ram\n")?;
+    g.verify_output("touch /mnt/b", "touch: read-only filesystem\n")?;
+    g.verify_output("umount /dev/ram", "")?;
+    g.verify_output("mount /dev/fd0 /mnt", "")?;
+    g.verify_output("cat /mnt/hello", "RustLinux floppy drive A\n")?;
+    g.verify_output("echo disk > /mnt/proof", "")?;
+    g.verify_output("umount /dev/fd0", "")?;
     g.verify_output("cd /home", "")?;
     g.verify_output("mkdir demo", "")?;
     g.verify_output("cd demo", "")?;
@@ -222,6 +332,9 @@ fn main() -> io::Result<()> {
     g.shutdown()?;
     println!("ok: 72 successive execs without losing free frames; clean shutdown");
     let mut g = Guest::boot(2)?;
+    g.verify_output("mount /dev/fd0 /mnt", "")?;
+    g.verify_output("cat /mnt/proof", "disk\n")?;
+    g.verify_output("umount /dev/fd0", "")?;
     g.verify_output("cat /home/long", &"abcdefg\n".repeat(1500))?;
     g.verify_output("cat /home/demo/copy", "hello world\nagain\n")?;
     g.verify_output("wc /home/long", "1500 1500 12000\n")?;
@@ -234,6 +347,9 @@ fn main() -> io::Result<()> {
     g.verify_output("ls /home", "long\n")?;
     g.verify_output("cat /home/long", "shorter\n")?;
     g.shutdown()?;
+    if std::env::args().any(|s| s == "--coverage") {
+        coverage()?;
+    }
     println!("ok: 3 independent QEMU boots, persisted bytes, truncate and unlink");
     Ok(())
 }

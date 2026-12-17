@@ -7,7 +7,7 @@ use crate::{
 };
 use shared::{
     abi::*,
-    fs::{Fs, NAME, ROOT},
+    fs::{NAME, ROOT},
     sched::{Budget, choose},
 };
 
@@ -37,7 +37,21 @@ impl State {
 }
 #[derive(Default)]
 pub struct Task {
+    pub id: crate::system::Credentials,
+    pub session: usize,
+    pub leader: bool,
+    pub has_tty: bool,
+    pub tty_wait: Option<(usize, usize)>,
+    pub priority: u16,
+    pub root: u16,
+    pub cloexec: u32,
+    pub signals: crate::signal::Signals,
+    pub system_ticks: usize,
+    pub child_ticks: usize,
+    pub child_system: usize,
+    pub fpu: arch::Fpu,
     pub pid: usize,
+    pub exe: u16,
     pub ppid: usize,
     pub group: usize,
     pub state: State,
@@ -50,31 +64,52 @@ pub struct Task {
     pub cwd: u16,
 }
 pub struct Kernel<'a> {
-    pub fs: Fs<'a>,
+    pub fs: crate::vfs::Vfs<'a>,
+    pub epoch: usize,
+    pub setup_done: bool,
+    pub calls: u128,
+    pub nosys: u128,
     pub mem: Memory,
     pub tasks: [Task; SLOTS],
     pub files: Files,
     pub ticks: usize,
     pub current: usize,
     pub tty: crate::tty::Tty,
+    pub serial: [crate::tty::Tty; 2],
     next_pid: usize,
 }
 pub fn boot() -> Result<()> {
     let fs = disk::load()?;
     let mut mem = Memory::new();
-    let (space, frame) = elf::image(&fs, fs.lookup(ROOT, "/bin/sh")?, &mut mem, &Args::shell())?;
+    let legacy = fs.lookup(ROOT, "/etc/rustinit").ok();
+    let executable = legacy.unwrap_or(fs.lookup(ROOT, "/bin/sh")?);
+    let (space, frame) = elf::image(&fs, executable, &mut mem, &Args::shell())?;
     let mut kernel = Kernel {
-        fs,
+        fs: crate::vfs::Vfs::new(fs, disk::boot_device())?,
+        epoch: crate::system::rtc(),
+        setup_done: false,
+        calls: 0,
+        nosys: 0,
         mem,
         tasks: core::array::from_fn(|_| Task::default()),
         files: Files::new(),
         ticks: 0,
         current: 0,
         tty: crate::tty::Tty::new(),
+        serial: [crate::tty::Tty::uart(0x2f8), crate::tty::Tty::uart(0x3e8)],
         next_pid: 2,
     };
     let init = &mut kernel.tasks[0];
     init.pid = 1;
+    init.exe = executable;
+    init.priority = PRIORITY;
+    init.root = ROOT;
+    init.has_tty = true;
+    init.id.mask = 0o022;
+    init.session = 1;
+    if space.compat || legacy.is_some() {
+        kernel.tty.cooked();
+    }
     init.group = 1;
     init.name[..2].copy_from_slice(b"sh");
     init.counter = PRIORITY;
@@ -83,16 +118,42 @@ pub fn boot() -> Result<()> {
     init.fds[..3].copy_from_slice(&[Some(0), Some(1), Some(1)]);
     init.space = space;
     init.frame = frame;
-    arch::serial_write(b"root: Minix v1 on hdb | init: /bin/sh (pid 1, ring 3)\n");
+    kernel.tty.output(b"RustLinux | x86_64 | 64 MiB | 100 Hz\n");
+    if legacy.is_some() {
+        init.name[..4].copy_from_slice(b"init");
+        kernel
+            .tty
+            .output(b"root: Minix v1 on fd1 | init: /etc/rustinit | i386 a.out\n");
+    } else {
+        kernel
+            .tty
+            .output(b"root: Minix v1 on hdb | init: /bin/sh (pid 1, ring 3)\n");
+    }
     kernel.run()
 }
 
 impl Kernel<'_> {
+    pub fn page_in(&mut self, va: usize) -> Result<()> {
+        let i = self.current;
+        let exe = self.tasks[i].exe;
+        let shared = self
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(j, t)| *j != i && t.exe == exe && t.space.root() != 0)
+            .find_map(|(_, t)| t.space.shared_code(va));
+        self.tasks[i]
+            .space
+            .page_in(&mut self.mem, va, &self.fs, exe, shared)
+    }
+    pub fn unused(&self, n: u16) -> bool {
+        !self.files.open(n) && !self.tasks.iter().any(|t| t.exe == n)
+    }
     fn pick(&mut self) -> Option<usize> {
         let mut budgets: [Budget; SLOTS] = core::array::from_fn(|i| Budget {
             runnable: self.tasks[i].state == State::Ready,
             counter: self.tasks[i].counter,
-            priority: PRIORITY,
+            priority: self.tasks[i].priority,
         });
         let chosen = choose(&mut budgets)?;
         for (t, b) in self.tasks.iter_mut().zip(budgets) {
@@ -104,6 +165,10 @@ impl Kernel<'_> {
         self.ticks += 1;
         self.poll_tty()?;
         for task in &mut self.tasks {
+            if task.signals.alarm != 0 && task.signals.alarm <= self.ticks {
+                task.signals.alarm = 0;
+                task.post(14);
+            }
             if task.state == State::Io || matches!(task.state,State::Sleep(t) if t<=self.ticks) {
                 task.state = State::Ready;
             }
@@ -122,24 +187,66 @@ impl Kernel<'_> {
                 self.current = next;
             }
             let i = self.current;
+            if self.deliver(i).is_err() {
+                self.terminate(i, 11)?;
+            }
+            if self.tasks[i].state != State::Ready {
+                continue;
+            }
             let task = &mut self.tasks[i];
-            arch::run(&mut task.frame, task.space.root());
+            // A pending PIT interrupt before returning to user mode was
+            // accumulated during kernel work, not during user execution.
+            arch::out8(0x20, 0x0a);
+            let system_tick = arch::in8(0x20) & 1 != 0;
+            task.fpu.run(&mut task.frame, task.space.root());
             match task.frame.vector {
                 32 => {
                     arch::out8(0x20, 0x20);
                     task.counter -= 1;
-                    task.ticks += 1;
+                    if system_tick {
+                        task.system_ticks += 1;
+                    } else {
+                        task.ticks += 1;
+                    }
                     self.tick()?;
                 }
                 128 => self.dispatch(),
-                14 if task.frame.error & 7 == 7
-                    && task.space.cow(&mut self.mem, arch::fault_address()).is_ok() => {}
+                14 => {
+                    if task
+                        .space
+                        .fault(&mut self.mem, arch::fault_address(), task.frame.error)
+                        .is_err()
+                    {
+                        let missing = task.space.missing.take();
+                        if missing.is_none_or(|va| self.page_in(va).is_err()) {
+                            if cfg!(feature = "trace") {
+                                let t = &self.tasks[i];
+                                arch::log(format_args!(
+                                    "pid {}: fault ip={:x} addr={:x} err={:x}\n",
+                                    t.pid,
+                                    t.frame.rip,
+                                    arch::fault_address(),
+                                    t.frame.error
+                                ));
+                            }
+                            self.tasks[i].post(11);
+                        }
+                    }
+                }
                 trap => {
                     arch::log(format_args!(
-                        "pid {}: trap {trap} at {:#x}\n",
-                        task.pid, task.frame.rip
+                        "pid {}: trap {trap} at {:#x} addr={:#x} err={:x}\n",
+                        task.pid,
+                        task.frame.rip,
+                        arch::fault_address(),
+                        task.frame.error
                     ));
-                    self.terminate(i, if trap == 6 { 4 } else { 11 })?;
+                    self.tasks[i].post(match trap {
+                        0 | 16 | 19 => 8,
+                        1 | 3 => 5,
+                        6 => 4,
+                        _ => 11,
+                    });
                 }
             }
         }
@@ -159,10 +266,24 @@ impl Kernel<'_> {
         }
         self.tasks[slot] = Task {
             pid,
+            exe: parent.exe,
+            id: parent.id,
+            signals: parent.signals.fork(),
+            session: parent.session,
+            leader: false,
+            priority: parent.priority,
+            cloexec: parent.cloexec,
+            has_tty: parent.has_tty,
+            tty_wait: None,
+            root: parent.root,
+            system_ticks: 0,
+            child_ticks: 0,
+            child_system: 0,
+            fpu: parent.fpu,
             ppid: parent.pid,
             group: parent.group,
             state: State::Ready,
-            counter: PRIORITY,
+            counter: parent.priority,
             ticks: 0,
             name: parent.name,
             frame: Frame {
@@ -175,22 +296,69 @@ impl Kernel<'_> {
         };
         Ok(pid)
     }
-    pub fn exec(&mut self, path: &str, argv: usize) -> Result<usize> {
-        let t = &mut self.tasks[self.current];
-        let n = self.fs.lookup(t.cwd, path)?;
-        let args = Args::copy(&t.space, argv)?;
-        let (space, frame) = elf::image(&self.fs, n, &mut self.mem, &args)?;
+    pub fn exec(&mut self, path: &str, argv: usize, env: usize) -> Result<usize> {
+        let i = self.current;
+        let mut n = self.resolve(path)?;
+        let mut args = Args::copy(&self.tasks[i].space, argv, env)?;
+        let id = self.tasks[i].id;
+        id.permit(self.fs.meta(n)?, 1)?;
+        let mut line = [0u8; 1024];
+        let len = self.fs.read(n, 0, &mut line)?;
+        if line.starts_with(b"#!") {
+            let end = line[..len].iter().position(|&b| b == 10).ok_or(ENOEXEC)?;
+            let text = core::str::from_utf8(&line[2..end])
+                .map_err(|_| ENOEXEC)?
+                .trim();
+            let (exe, opt) = match text.split_once(char::is_whitespace) {
+                Some((a, b)) => (a, Some(b.trim())),
+                None => (text, None),
+            };
+            args.script(exe.rsplit('/').next().ok_or(ENOEXEC)?, opt, path)?;
+            n = self.resolve(exe)?;
+        }
+        let m = self.fs.meta(n)?;
+        id.permit(m, 1)?;
+        let (vol, local) = self.fs.split(n);
+        let (space, frame) = elf::image(vol, local, &mut self.mem, &args)?;
+        for fd in 0..FD_COUNT {
+            if self.tasks[i].cloexec & (1 << fd) != 0 {
+                self.close(i, fd)?;
+            }
+        }
+        let t = &mut self.tasks[i];
+        t.signals.reset_exec();
+        if i != 0 && t.leader && t.has_tty {
+            self.tty.set_group(t.group);
+        }
+        let old = t.exe;
+        t.exe = n;
+        t.fpu = arch::Fpu::default();
+        if m.mode & 0o4000 != 0 {
+            t.id.euid = m.uid;
+        }
+        if m.mode & 0o2000 != 0 {
+            t.id.egid = m.gid;
+        }
         core::mem::replace(&mut t.space, space).destroy(&mut self.mem);
         t.frame = frame;
         t.name.fill(0);
         let name = path.rsplit('/').next().unwrap_or("");
         let count = name.len().min(NAME);
         t.name[..count].copy_from_slice(&name.as_bytes()[..count]);
+        if old != n && self.unused(old) {
+            self.fs.reclaim(old)?;
+        }
         Ok(0)
     }
     pub fn terminate(&mut self, i: usize, status: i32) -> Result<()> {
         if i == 0 {
-            disk::sync(&mut self.fs)?;
+            self.fs.sync()?;
+            if cfg!(feature = "coverage") {
+                arch::log(format_args!(
+                    "syscalls {:018x} {:018x}\n",
+                    self.calls, self.nosys
+                ));
+            }
             arch::serial_write(b"sync complete | power off\n");
             arch::poweroff();
         }
@@ -203,7 +371,18 @@ impl Kernel<'_> {
         core::mem::take(&mut t.space).destroy(&mut self.mem);
         t.state = State::Zombie(status);
         let (pid, ppid) = (t.pid, t.ppid);
+        let session = t.leader.then_some(t.session);
+        let old = core::mem::take(&mut t.exe);
+        if self.unused(old) {
+            self.fs.reclaim(old)?;
+        }
         for other in &mut self.tasks {
+            if session == Some(other.session) {
+                other.post(1);
+            }
+            if other.pid == ppid {
+                other.post(17);
+            }
             if other.ppid == pid {
                 other.ppid = 1;
             }
@@ -219,7 +398,13 @@ impl Kernel<'_> {
         let mut any = false;
         for j in 0..SLOTS {
             let child = &self.tasks[j];
-            if child.ppid != pid || (wanted != usize::MAX && child.pid != wanted) {
+            let matches = match wanted as isize {
+                -1 => true,
+                0 => child.group == self.tasks[i].group,
+                x if x < 0 => child.group == x.unsigned_abs(),
+                _ => child.pid == wanted,
+            };
+            if child.ppid != pid || !matches {
                 continue;
             }
             any = true;
@@ -230,7 +415,9 @@ impl Kernel<'_> {
                         .space
                         .write(&mut self.mem, addr, &status.to_le_bytes())?;
                 }
-                self.tasks[j] = Task::default();
+                let done = core::mem::take(&mut self.tasks[j]);
+                self.tasks[i].child_ticks += done.ticks + done.child_ticks;
+                self.tasks[i].child_system += done.system_ticks + done.child_system;
                 return Ok(id);
             }
         }

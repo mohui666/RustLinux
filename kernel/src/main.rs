@@ -2,13 +2,18 @@
 #![no_main]
 
 mod arch;
+mod console;
 mod disk;
 mod elf;
+mod floppy;
 mod io;
 mod memory;
 mod process;
+mod signal;
 mod syscall;
+mod system;
 mod tty;
+mod vfs;
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
@@ -19,7 +24,6 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
 #[unsafe(no_mangle)]
 extern "C" fn kernel_main() -> ! {
     arch::serial_init();
-    arch::serial_write(b"RustLinux | x86_64 | 64 MiB | 100 Hz\n");
     arch::init();
     if let Err(e) = process::boot() {
         arch::log(format_args!("boot error {e}\n"));

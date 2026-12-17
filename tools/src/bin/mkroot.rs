@@ -2,8 +2,28 @@ use shared::{abi::*, fs::*};
 use std::{env, fs, process::ExitCode};
 
 fn populate(fs: &mut Fs<'_>, sh: &[u8], commands: &[u8]) -> Result<()> {
-    for dir in ["/bin", "/etc", "/tmp", "/home"] {
+    for dir in ["/bin", "/etc", "/tmp", "/home", "/dev", "/mnt"] {
         fs.create(ROOT, dir, DIR | 0o755)?;
+    }
+    for (name, kind, device) in [
+        ("tty0", CHAR, 0x400),
+        ("tty", CHAR, 0x500),
+        ("tty1", CHAR, 0x401),
+        ("tty2", CHAR, 0x402),
+        ("null", CHAR, 0x103),
+        ("port", CHAR, 0x104),
+        ("ram", BLK, 0x101),
+        ("hdb", BLK, 0x305),
+        ("fd0", BLK, 0x21c),
+    ] {
+        let n = fs.create(
+            ROOT,
+            &format!("/dev/{name}"),
+            kind | if name == "null" { 0o666 } else { 0o600 },
+        )?;
+        let mut m = fs.meta(n)?;
+        m.device = device;
+        fs.update(n, m)?;
     }
     for (path, bytes) in [("/bin/sh", sh), ("/bin/box", commands)] {
         let n = fs.create(ROOT, path, FILE | 0o755)?;
@@ -13,7 +33,8 @@ fn populate(fs: &mut Fs<'_>, sh: &[u8], commands: &[u8]) -> Result<()> {
     }
     for name in [
         "echo", "cat", "ls", "pwd", "mkdir", "rmdir", "rm", "ln", "cp", "touch", "ps", "sleep",
-        "kill", "wc", "uname", "uptime", "free", "sync", "check", "yes", "head", "stat",
+        "kill", "wc", "uname", "uptime", "free", "sync", "check", "yes", "head", "stat", "mount",
+        "umount", "chmod", "chown", "date", "id", "mknod", "chroot", "env", "test011",
     ] {
         fs.link(ROOT, "/bin/box", &format!("/bin/{name}"))?;
     }
@@ -21,7 +42,7 @@ fn populate(fs: &mut Fs<'_>, sh: &[u8], commands: &[u8]) -> Result<()> {
     fs.write(
         motd,
         0,
-        b"RustLinux 0.1  |  x86_64  |  type help to begin\n",
+        b"RustLinux 0.11  |  x86_64  |  type help to begin\n",
     )?;
     Ok(())
 }
@@ -38,6 +59,18 @@ fn run() -> std::io::Result<()> {
     Fs::format(&mut disk)
         .and_then(|mut f| populate(&mut f, &shell, &commands))
         .map_err(|e| std::io::Error::other(format!("Minix error {e}")))?;
+    let mut fd = vec![0u8; 1440 * BLOCK];
+    Fs::format(&mut fd)
+        .and_then(|mut volume| {
+            let n = volume.create(ROOT, "hello", FILE | 0o644)?;
+            volume.write(n, 0, b"RustLinux floppy drive A\n")?;
+            Ok(())
+        })
+        .map_err(|e| std::io::Error::other(format!("floppy {e}")))?;
+    fs::write(
+        std::path::Path::new(&argv[3]).with_file_name("floppy.img"),
+        fd,
+    )?;
     fs::write(&argv[3], disk)
 }
 fn main() -> ExitCode {

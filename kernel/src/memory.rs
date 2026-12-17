@@ -1,19 +1,23 @@
-//! Each process owns four page-table pages and up to 512 user pages.
+//! Per-process sparse page tables for native ELF and segmented i386 a.out.
 //! The first GiB is an identity-mapped, supervisor-only window. Kernel
 //! copies go through this window, never through untrusted virtual pointers.
 use core::ptr;
 use shared::abi::*;
 
-const FIRST: usize = 6 << 20;
+const FIRST: usize = 12 << 20;
 const COUNT: usize = ((64 << 20) - FIRST) / PAGE;
 const VALID: usize = 1;
 const WRITE: usize = 2;
 const USER: usize = 4;
 const COW: usize = 1 << 9;
+// An old libc may write to executable text. Let that process take a
+// private copy, and never offer the modified page to an unrelated exec.
+const PRIVATE: usize = 1 << 10;
 const NX: usize = 1 << 63;
 const ADDR: usize = 0x000f_ffff_ffff_f000;
-pub const STACK: usize = USER_END - 16 * PAGE;
-const GUARD: usize = STACK - PAGE;
+pub const STACK: usize = USER_END - 48 * PAGE;
+pub const COMPAT_END: usize = 64 << 20;
+
 #[derive(Clone, Copy)]
 pub enum Access {
     Read,
@@ -60,6 +64,10 @@ pub struct Space {
     tables: [usize; 4],
     pub heap: usize,
     pub brk: usize,
+    pub compat: bool,
+    pub text: usize,
+    pub file_end: usize,
+    pub missing: core::cell::Cell<Option<usize>>,
 }
 fn entry(table: usize, i: usize) -> usize {
     debug_assert!(i < 512);
@@ -73,13 +81,37 @@ fn set(table: usize, i: usize, value: usize) {
         (table as *mut usize).add(i).write_volatile(value);
     }
 }
-fn index(va: usize) -> Result<usize> {
-    if !(USER_BASE..USER_END).contains(&va) {
-        return Err(EFAULT);
-    }
-    Ok((va - USER_BASE) / PAGE)
-}
 impl Space {
+    fn base(&self) -> usize {
+        if self.compat { 0 } else { USER_BASE }
+    }
+    fn index(&self, va: usize) -> Result<usize> {
+        let offset = va.checked_sub(self.base()).ok_or(EFAULT)?;
+        if offset
+            >= if self.compat {
+                COMPAT_END
+            } else {
+                USER_END - USER_BASE
+            }
+        {
+            return Err(EFAULT);
+        }
+        Ok(offset / PAGE)
+    }
+    fn pte(&self, i: usize) -> usize {
+        let pt = entry(self.tables[2], i / 512) & ADDR;
+        if pt == 0 { 0 } else { entry(pt, i % 512) }
+    }
+    fn set_pte(&self, i: usize, x: usize) {
+        set(entry(self.tables[2], i / 512) & ADDR, i % 512, x);
+    }
+    fn prepare(&self, mem: &mut Memory, i: usize) -> Result<()> {
+        if entry(self.tables[2], i / 512) == 0 {
+            set(self.tables[2], i / 512, mem.alloc()? | VALID | WRITE | USER);
+        }
+        Ok(())
+    }
+
     pub fn new(mem: &mut Memory) -> Result<Self> {
         let mut tables = [0usize; 4];
         for i in 0..4 {
@@ -103,30 +135,39 @@ impl Space {
             tables,
             heap: USER_BASE,
             brk: USER_BASE,
+            ..Self::default()
         })
     }
     pub fn root(&self) -> usize {
         self.tables[0]
     }
-    fn pt(&self) -> usize {
-        self.tables[3]
-    }
-
     pub fn fork(&mut self, mem: &mut Memory) -> Result<Self> {
         let mut child = Self::new(mem)?;
         child.heap = self.heap;
         child.brk = self.brk;
-        for i in 0..512 {
-            let mut pte = entry(self.pt(), i);
-            if pte & VALID == 0 {
+        child.compat = self.compat;
+        child.text = self.text;
+        child.file_end = self.file_end;
+        for j in 0..32 {
+            if entry(self.tables[2], j) == 0 {
                 continue;
             }
-            if pte & WRITE != 0 {
-                pte = (pte & !WRITE) | COW;
-                set(self.pt(), i, pte);
+            if let Err(e) = child.prepare(mem, j * 512) {
+                child.destroy(mem);
+                return Err(e);
             }
-            *mem.count(pte & ADDR) += 1;
-            set(child.pt(), i, pte);
+            for i in j * 512..(j + 1) * 512 {
+                let mut pte = self.pte(i);
+                if pte & ADDR == 0 {
+                    continue;
+                }
+                if pte & WRITE != 0 {
+                    pte = (pte & !WRITE) | COW;
+                    self.set_pte(i, pte);
+                }
+                *mem.count(pte & ADDR) += 1;
+                child.set_pte(i, pte);
+            }
         }
         Ok(child)
     }
@@ -134,19 +175,27 @@ impl Space {
         if self.root() == 0 {
             return;
         }
-        for i in 0..512 {
-            let pte = entry(self.pt(), i);
-            if pte & VALID != 0 {
-                mem.release(pte & ADDR);
+        for j in 0..32 {
+            let pt = entry(self.tables[2], j) & ADDR;
+            if pt == 0 {
+                continue;
             }
+            for i in 0..512 {
+                let p = entry(pt, i) & ADDR;
+                if p != 0 {
+                    mem.release(p);
+                }
+            }
+            mem.release(pt);
         }
-        for p in self.tables {
+        for &p in &self.tables[..3] {
             mem.release(p);
         }
     }
     pub fn map(&mut self, mem: &mut Memory, va: usize, access: Access) -> Result<()> {
-        let i = index(va)?;
-        if entry(self.pt(), i) != 0 {
+        let i = self.index(va)?;
+        self.prepare(mem, i)?;
+        if self.pte(i) != 0 {
             return Err(ENOEXEC);
         }
         let flags = VALID
@@ -154,37 +203,109 @@ impl Space {
             | match access {
                 Access::Read => NX,
                 Access::Data => NX | WRITE,
+                Access::Code if self.compat => COW,
                 Access::Code => 0,
             };
-        set(self.pt(), i, mem.alloc()? | flags);
+        self.set_pte(i, mem.alloc()? | flags);
         Ok(())
     }
     pub fn resize(&mut self, mem: &mut Memory, end: usize) -> Result<usize> {
         if end == 0 {
             return Ok(self.brk);
         }
-        if !(self.heap..=GUARD).contains(&end) {
+        let guard = if self.compat {
+            COMPAT_END - 0x20000
+        } else {
+            STACK - PAGE
+        };
+        if !(self.heap..=guard).contains(&end) {
             return Err(ENOMEM);
         }
-        let start = self.brk.next_multiple_of(PAGE);
-        let last = end.next_multiple_of(PAGE);
-        if last.saturating_sub(start) / PAGE > mem.free_pages() {
-            return Err(ENOMEM);
-        }
-        for va in (start..last).step_by(PAGE) {
-            self.map(mem, va, Access::Data)?;
-        }
-        for va in (last..start).step_by(PAGE) {
-            let i = index(va)?;
-            mem.release(entry(self.pt(), i) & ADDR);
-            set(self.pt(), i, 0);
+        for va in (end.next_multiple_of(PAGE)..self.brk.next_multiple_of(PAGE)).step_by(PAGE) {
+            let i = self.index(va)?;
+            let p = self.pte(i) & ADDR;
+            if p != 0 {
+                mem.release(p);
+                self.set_pte(i, 0);
+            }
         }
         self.brk = end;
         Ok(end)
     }
+    pub fn shared_code(&self, va: usize) -> Option<usize> {
+        if va >= self.text {
+            return None;
+        }
+        let p = self.pte(va / PAGE);
+        (p & VALID != 0 && p & (WRITE | PRIVATE) == 0).then_some(p)
+    }
+    pub fn page_in(
+        &mut self,
+        mem: &mut Memory,
+        va: usize,
+        fs: &crate::vfs::Vfs<'_>,
+        n: u16,
+        shared: Option<usize>,
+    ) -> Result<()> {
+        let va = va / PAGE * PAGE;
+        let i = self.index(va)?;
+        if !self.compat || va >= self.file_end || self.pte(i) != 0 {
+            return Err(EFAULT);
+        }
+        if let Some(p) = shared {
+            self.prepare(mem, i)?;
+            *mem.count(p & ADDR) += 1;
+            self.set_pte(i, p);
+        } else {
+            let mut buf = [0; PAGE];
+            let k = (self.file_end - va).min(PAGE);
+            if fs.read(n, 1024 + va, &mut buf[..k])? != k {
+                return Err(ENOEXEC);
+            }
+            self.map(
+                mem,
+                va,
+                if va < self.text {
+                    Access::Code
+                } else {
+                    Access::Data
+                },
+            )?;
+            self.initialize(va, &buf)?;
+        }
+        Ok(())
+    }
+    fn demand(&self, va: usize, pte: usize) -> Result<()> {
+        if self.compat && va < self.file_end && pte == 0 {
+            self.missing.set(Some(va));
+            return Err(EFAULT);
+        }
+        Ok(())
+    }
+    fn zero(&self, va: usize) -> bool {
+        (self.heap..self.brk).contains(&va)
+            || (self.compat && (COMPAT_END - 0x20000..COMPAT_END).contains(&va))
+    }
+    pub fn fault(&mut self, mem: &mut Memory, linear: usize, err: usize) -> Result<()> {
+        let va = if self.compat {
+            linear.checked_sub(USER_BASE).ok_or(EFAULT)?
+        } else {
+            linear
+        };
+        let i = self.index(va)?;
+        let p = self.pte(i);
+        self.demand(va, p)?;
+        if err & 1 == 0 && self.zero(va) {
+            return self.map(mem, va, Access::Data);
+        }
+        if err & 7 == 7 {
+            return self.cow(mem, va);
+        }
+        Err(EFAULT)
+    }
     pub fn cow(&mut self, mem: &mut Memory, va: usize) -> Result<()> {
-        let i = index(va)?;
-        let pte = entry(self.pt(), i);
+        let i = self.index(va)?;
+        let pte = self.pte(i);
         if pte & COW == 0 {
             return Err(EFAULT);
         }
@@ -199,12 +320,13 @@ impl Space {
             mem.copies += 1;
             phys = new;
         }
-        set(self.pt(), i, phys | (pte & !(COW | ADDR)) | WRITE);
+        self.set_pte(i, phys | (pte & !(COW | ADDR)) | WRITE | PRIVATE);
         Ok(())
     }
     fn translate(&self, va: usize) -> Result<usize> {
-        let pte = entry(self.pt(), index(va)?);
-        if pte & (USER | VALID) != USER | VALID {
+        let pte = self.pte(self.index(va)?);
+        self.demand(va, pte)?;
+        if pte & USER == 0 || pte & VALID == 0 {
             return Err(EFAULT);
         }
         Ok((pte & ADDR) + va % PAGE)
@@ -213,10 +335,15 @@ impl Space {
         if len == 0 {
             return Ok(());
         }
-        let last = index(va.checked_add(len - 1).ok_or(EFAULT)?)?;
-        for i in index(va)?..=last {
-            if entry(self.pt(), i) & WRITE == 0 {
-                self.cow(mem, USER_BASE + i * PAGE)?;
+        let last = self.index(va.checked_add(len - 1).ok_or(EFAULT)?)?;
+        for i in self.index(va)?..=last {
+            let addr = self.base() + i * PAGE;
+            self.demand(addr, self.pte(i))?;
+            if self.pte(i) == 0 && self.zero(addr) {
+                self.map(mem, addr, Access::Data)?;
+            }
+            if self.pte(i) & WRITE == 0 {
+                self.cow(mem, addr)?;
             }
         }
         Ok(())
@@ -224,6 +351,12 @@ impl Space {
     pub fn read(&self, mut va: usize, mut out: &mut [u8]) -> Result<()> {
         while !out.is_empty() {
             let n = out.len().min(PAGE - va % PAGE);
+            if self.zero(va) && self.pte(self.index(va)?) == 0 {
+                out[..n].fill(0);
+                out = &mut out[n..];
+                va += n;
+                continue;
+            }
             let p = self.translate(va)?;
             // SAFETY: translate proves that this chunk lies in a live user
             // page. The destination is a separate kernel buffer.

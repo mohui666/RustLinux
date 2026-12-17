@@ -66,7 +66,17 @@ pub fn cstring(s: &str) -> Result<[u8; MAX_PATH]> {
 }
 pub fn path_call(op: usize, path: &str, flags: usize) -> Result<usize> {
     let name = cstring(path)?;
-    cvt(syscall(op, name.as_ptr() as usize, flags, 0))
+    let b = if op == MKDIR && flags == 0 {
+        0o777
+    } else {
+        flags
+    };
+    cvt(syscall(
+        op,
+        name.as_ptr() as usize,
+        b,
+        if op == OPEN { 0o666 } else { 0 },
+    ))
 }
 pub fn open(path: &str, flags: usize) -> Result<usize> {
     path_call(OPEN, path, flags)
@@ -87,6 +97,10 @@ pub fn getcwd(buf: &mut [u8]) -> Result<&str> {
     let n = cvt(syscall(GETCWD, buf.as_mut_ptr() as usize, buf.len(), 0))?;
     core::str::from_utf8(&buf[..n]).map_err(|_| EINVAL)
 }
+static ENV: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub fn set_env(ptr: usize) {
+    ENV.store(ptr, core::sync::atomic::Ordering::Relaxed);
+}
 pub fn exec(path: &str, args: &[&str]) -> Result<usize> {
     if args.len() > MAX_ARGS {
         return Err(E2BIG);
@@ -97,7 +111,13 @@ pub fn exec(path: &str, args: &[&str]) -> Result<usize> {
         words[i] = cstring(arg)?;
         ptrs[i] = words[i].as_ptr() as usize;
     }
-    path_call(EXECVE, path, ptrs.as_ptr() as usize)
+    let name = cstring(path)?;
+    cvt(syscall(
+        EXECVE,
+        name.as_ptr() as usize,
+        ptrs.as_ptr() as usize,
+        ENV.load(core::sync::atomic::Ordering::Relaxed),
+    ))
 }
 /// Decode the argument region constructed by the ELF loader.
 ///
@@ -135,6 +155,11 @@ pub fn reason(e: isize) -> &'static str {
         EEXIST => "already exists",
         ENOTDIR => "not a directory",
         EISDIR => "is a directory",
+        EXDEV => "different volumes",
+        ENODEV => "no device",
+        EROFS => "read-only filesystem",
+        EINTR => "interrupted",
+        ENOTTY => "not a terminal",
         EINVAL => "invalid argument",
         EMFILE => "too many files",
         EFBIG => "file too large",

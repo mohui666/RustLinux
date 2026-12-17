@@ -13,6 +13,31 @@ boot:
     cld
     sti
     mov [drive], dl
+    test dl, 0x80
+    jnz read_more
+    # 1.44 MiB floppy A. Sector two follows this boot sector.
+    mov ax, 0x1000
+    mov es, ax
+    xor bx, bx
+    xor dh, dh
+    mov cx, 2
+floppy_next:
+    mov ax, 0x0201
+    int 0x13
+    jc disk_error
+    mov ax, es
+    add ax, 0x20
+    mov es, ax
+    cmp ax, 0x8000
+    je loaded
+    inc cl
+    cmp cl, 19
+    jne floppy_next
+    mov cl, 1
+    xor dh, 1
+    jnz floppy_next
+    inc ch
+    jmp floppy_next
 read_more:
     mov dl, [drive]
     mov si, offset packet
@@ -23,7 +48,10 @@ read_more:
     add dword ptr [packet+8], 64
     cmp word ptr [packet+6], 0x8000
     jne read_more
+loaded:
     cli
+    mov al, [drive]
+    mov byte ptr [0x500], al
     in al, 0x92
     or al, 2
     out 0x92, al
@@ -90,7 +118,7 @@ protected:
     .word 24
 .code64
 long_mode:
-    mov rsp, 0x200000
+    mov rsp, 0xc00000
     mov eax, 0x10000
     jmp rax
 .org 510

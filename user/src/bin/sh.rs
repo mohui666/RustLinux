@@ -4,7 +4,8 @@ use shared::shell::{self, Command, LINE, Pipeline, STAGES};
 use user::*;
 
 const HELP: &str = "RustLinux shell\n\
-  cd  help  wait  exit  shutdown\n\
+  cd  help  wait  exit  shutdown  umask\n\
+  id  date  env  chmod  chown  chroot  mount  umount  mknod  test011\n\
   ls  pwd  mkdir  rmdir  touch  stat  cat  cp  ln  rm  sync\n\
   echo  wc  head  yes  ps  kill  sleep  uptime  free  uname  check\n\
   Pipes |   Redirect < > >>   Background &   Recall Up   Stop Ctrl-C\n\
@@ -55,6 +56,20 @@ fn builtin(cmd: &Command<'_>) -> Result<bool> {
     match cmd.args[0] {
         "cd" => {
             path_call(CHDIR, if cmd.count > 1 { cmd.args[1] } else { "/home" }, 0)?;
+        }
+        "umask" => {
+            if cmd.count == 2 {
+                cvt(syscall(
+                    UMASK,
+                    usize::from_str_radix(cmd.args[1], 8).map_err(|_| EINVAL)?,
+                    0,
+                    0,
+                ))?;
+            } else {
+                let old = cvt(syscall(UMASK, 0, 0, 0))?;
+                cvt(syscall(UMASK, old, 0, 0))?;
+                print!("{old:03o}\n");
+            }
         }
         "help" => print!("{HELP}"),
         "wait" => {
@@ -129,7 +144,7 @@ fn execute(p: &Pipeline<'_>) -> Result<()> {
     } else {
         for &pid in &pids[..p.count] {
             let (_, status) = wait(pid, 0)?;
-            if status & 127 != 0 {
+            if status & 127 != 0 && status & 127 != 13 {
                 error!("[{pid}] signal {}\n", status & 127);
             }
         }
@@ -204,7 +219,39 @@ fn read_line(line: &mut [u8; LINE], prev: &[u8]) -> Result<usize> {
         }
     }
 }
-fn shell() -> Result<()> {
+fn shell(args: &[&str]) -> Result<()> {
+    if args.len() > 1 {
+        if args[1] == "-c" && args.len() > 2 {
+            let mut scratch = [0; LINE];
+            return execute(&shell::parse(args[2].as_bytes(), &mut scratch)?);
+        }
+        let fd = open(args[1], RDONLY)?;
+        let mut line = [0; LINE];
+        let mut used = 0;
+        loop {
+            let mut byte = [0];
+            let n = read(fd, &mut byte)?;
+            if n == 0 || byte[0] == 10 {
+                let raw = line[..used].trim_ascii();
+                if !raw.is_empty() && raw[0] != b'#' {
+                    let mut buf = [0; LINE];
+                    execute(&shell::parse(raw, &mut buf)?)?;
+                }
+                used = 0;
+                if n == 0 {
+                    break;
+                }
+            } else {
+                *line.get_mut(used).ok_or(E2BIG)? = byte[0];
+                used += 1;
+            }
+        }
+        return close(fd);
+    }
+    if syscall(GETPID, 0, 0, 0) == 1 {
+        cvt(syscall(SETUP, 0, 0, 0))?;
+    }
+
     if let Ok(fd) = open("/etc/motd", RDONLY) {
         let mut text = [0; 256];
         let n = read(fd, &mut text)?;
@@ -231,9 +278,16 @@ fn shell() -> Result<()> {
     }
 }
 #[unsafe(no_mangle)]
-extern "C" fn _start() -> ! {
-    if let Err(e) = shell() {
+extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *const u8) -> ! {
+    set_env(envp as usize);
+    // SAFETY: this is the entry point of the ELF loader.
+    let args = match unsafe { arguments(argc, argv) } {
+        Ok(v) => v,
+        Err(_) => exit(2),
+    };
+    if let Err(e) = shell(&args[..argc]) {
         error!("sh: {}\n", reason(e));
+        exit(1);
     }
-    exit(1)
+    exit(0)
 }

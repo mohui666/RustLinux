@@ -14,12 +14,23 @@ pub enum Remove {
     File,
     Directory,
 }
+pub const CHAR: u16 = 0o020000;
+pub const BLK: u16 = 0o060000;
+#[derive(Clone, Copy, Default)]
+pub struct Meta {
+    pub uid: u16,
+    pub gid: u8,
+    pub mode: u16,
+    pub time: u32,
+    pub device: u16,
+    pub links: u8,
+}
 pub const DIR: u16 = 0o040000;
 pub const FILE: u16 = 0o100000;
 pub const NAME: usize = 14;
 pub const ENTRY: usize = NAME + 2;
-pub const MAX_FILE: usize = (7 + BLOCK / 2) * BLOCK;
-const INODES: usize = 128;
+pub const MAX_FILE: usize = (7 + 512 + 512 * 512) * BLOCK;
+const INODES: usize = 480;
 const IMAP: usize = 2 * BLOCK;
 const ZMAP: usize = 3 * BLOCK;
 const TABLE: usize = 4 * BLOCK;
@@ -31,26 +42,34 @@ const HEADER: [u16; 6] = [INODES as u16, BLOCKS as u16, 1, 1, FIRST as u16, 0];
 pub struct Fs<'a> {
     disk: &'a mut [u8],
     dirty: [bool; BLOCKS],
+    first: usize,
+    zones: usize,
+    nodes: usize,
 }
 
 impl<'a> Fs<'a> {
     pub fn format(disk: &'a mut [u8]) -> Result<Self> {
-        if disk.len() != SIZE {
+        if ![SIZE, 1440 * BLOCK].contains(&disk.len()) {
             return Err(EINVAL);
         }
+        let blocks = disk.len() / BLOCK;
         disk.fill(0);
         disk[..TAG.len()].copy_from_slice(TAG);
         let mut fs = Self {
             disk,
-            dirty: [true; BLOCKS],
+            dirty: core::array::from_fn(|i| i < blocks),
+            first: FIRST,
+            zones: blocks,
+            nodes: INODES,
         };
         for (i, x) in HEADER.iter().enumerate() {
             fs.put16(BLOCK + i * 2, *x);
         }
+        fs.put16(BLOCK + 2, blocks as u16);
         fs.put32(BLOCK + 12, MAX_FILE as u32);
         fs.put16(BLOCK + 16, MAGIC);
         fs.put16(BLOCK + 18, 1);
-        for (map, count) in [(IMAP, INODES), (ZMAP, BLOCKS - FIRST)] {
+        for (map, count) in [(IMAP, INODES), (ZMAP, blocks - FIRST)] {
             fs.bit(map, 0, Bit::Occupied);
             for i in count + 1..BLOCK * 8 {
                 fs.bit(map, i, Bit::Occupied);
@@ -63,26 +82,58 @@ impl<'a> Fs<'a> {
     }
 
     pub fn mount(disk: &'a mut [u8]) -> Result<Self> {
-        if disk.len() != SIZE || !disk.starts_with(TAG) {
+        if disk.len() < 8 * BLOCK || disk.len() > SIZE {
             return Err(EINVAL);
+        }
+        let field = |i: usize| u16::from_le_bytes([disk[BLOCK + i], disk[BLOCK + i + 1]]) as usize;
+        let (nodes, zones, first) = (field(0), field(2), field(8));
+        if nodes == 0
+            || nodes > 8191
+            || zones * BLOCK > disk.len()
+            || first < 4 + nodes.div_ceil(32)
+            || first >= zones
+            || field(4) != 1
+            || field(6) != 1
+            || field(10) != 0
+            || field(16) != MAGIC as usize
+        {
+            return Err(EIO);
         }
         let fs = Self {
             disk,
             dirty: [false; BLOCKS],
+            first,
+            zones,
+            nodes,
         };
-        if fs.u16(BLOCK + 16) != MAGIC
-            || HEADER
-                .iter()
-                .enumerate()
-                .any(|(i, x)| fs.u16(BLOCK + i * 2) != *x)
-            || !fs.is_dir(ROOT)?
-            || fs.lookup(ROOT, ".")? != ROOT
-        {
+        if !fs.is_dir(ROOT)? || fs.lookup(ROOT, ".")? != ROOT {
             return Err(EIO);
         }
         Ok(fs)
     }
 
+    pub fn validate(&self) -> Result<()> {
+        if self.u16(BLOCK + 16) != MAGIC
+            || self.u16(BLOCK) as usize != self.nodes
+            || self.u16(BLOCK + 2) as usize != self.zones
+            || self.u16(BLOCK + 8) as usize != self.first
+            || self.lookup(ROOT, ".")? != ROOT
+        {
+            return Err(EIO);
+        }
+        Ok(())
+    }
+    pub fn reload(&mut self, mut read: impl FnMut(usize, &mut [u8]) -> Result<()>) -> Result<()> {
+        for (i, track) in self.disk.chunks_mut(9216).enumerate() {
+            read(i, track)?;
+        }
+        self.dirty.fill(false);
+        let tmp = Fs::mount(self.disk)?;
+        self.first = tmp.first;
+        self.zones = tmp.zones;
+        self.nodes = tmp.nodes;
+        Ok(())
+    }
     pub fn flush(&mut self, mut write_block: impl FnMut(usize, &[u8]) -> Result<()>) -> Result<()> {
         for (i, dirty) in self.dirty.iter_mut().enumerate() {
             if *dirty {
@@ -126,7 +177,7 @@ impl<'a> Fs<'a> {
     }
     fn inode(&self, n: u16) -> Result<usize> {
         let i = usize::from(n);
-        if i == 0 || i > INODES || !self.used(IMAP, i) {
+        if i == 0 || i > self.nodes || !self.used(IMAP, i) {
             return Err(EIO);
         }
         Ok(TABLE + (i - 1) * 32)
@@ -157,7 +208,7 @@ impl<'a> Fs<'a> {
         if zone == 0 {
             return Ok(0);
         }
-        if !(FIRST..BLOCKS).contains(&zone) || !self.used(ZMAP, zone + 1 - FIRST) {
+        if !(self.first..self.zones).contains(&zone) || !self.used(ZMAP, zone + 1 - self.first) {
             return Err(EIO);
         }
         Ok(zone * BLOCK)
@@ -167,7 +218,7 @@ impl<'a> Fs<'a> {
         if old != 0 {
             return Ok(old);
         }
-        let zone = self.allocate(ZMAP, BLOCKS - FIRST)? + FIRST - 1;
+        let zone = self.allocate(ZMAP, self.zones - self.first)? + self.first - 1;
         self.bytes(zone * BLOCK, BLOCK).fill(0);
         self.put16(slot, zone as u16);
         Ok(zone * BLOCK)
@@ -175,8 +226,45 @@ impl<'a> Fs<'a> {
     fn free_zone(&mut self, slot: usize) -> Result<()> {
         let zone = self.zone(slot)? / BLOCK;
         if zone != 0 {
-            self.bit(ZMAP, zone + 1 - FIRST, Bit::Free);
+            self.bit(ZMAP, zone + 1 - self.first, Bit::Free);
             self.put16(slot, 0);
+        }
+        Ok(())
+    }
+    pub fn raw_read(&self, pos: usize, buf: &mut [u8]) -> Result<usize> {
+        let n = buf.len().min((self.zones * BLOCK).saturating_sub(pos));
+        if n > 0 {
+            buf[..n].copy_from_slice(&self.disk[pos..pos + n]);
+        }
+        Ok(n)
+    }
+    pub fn raw_write(&mut self, pos: usize, buf: &[u8]) -> Result<usize> {
+        let n = buf.len().min((self.zones * BLOCK).saturating_sub(pos));
+        if n > 0 {
+            self.disk[pos..pos + n].copy_from_slice(&buf[..n]);
+            self.dirty[pos / BLOCK..=(pos + n - 1) / BLOCK].fill(true);
+        }
+        Ok(n)
+    }
+    pub fn meta(&self, n: u16) -> Result<Meta> {
+        let o = self.inode(n)?;
+        Ok(Meta {
+            mode: self.u16(o),
+            uid: self.u16(o + 2),
+            gid: self.disk[o + 12],
+            links: self.disk[o + 13],
+            time: self.u16(o + 8) as u32 | ((self.u16(o + 10) as u32) << 16),
+            device: self.u16(o + 14),
+        })
+    }
+    pub fn update(&mut self, n: u16, m: Meta) -> Result<()> {
+        let o = self.inode(n)?;
+        self.put16(o, m.mode);
+        self.put16(o + 2, m.uid);
+        self.put32(o + 8, m.time);
+        self.bytes(o + 12, 1)[0] = m.gid;
+        if matches!(m.mode & 0xf000, CHAR | BLK) {
+            self.put16(o + 14, m.device);
         }
         Ok(())
     }
@@ -187,6 +275,17 @@ impl<'a> Fs<'a> {
         }
         if index >= MAX_FILE / BLOCK {
             return Err(EFBIG);
+        }
+        if index >= 519 {
+            let outer = self.zone(first + 16)?;
+            if outer == 0 {
+                return Ok(0);
+            }
+            let inner = self.zone(outer + 2 * ((index - 519) / 512))?;
+            if inner == 0 {
+                return Ok(0);
+            }
+            return self.zone(inner + 2 * ((index - 519) % 512));
         }
         let indirect = self.zone(first + 14)?;
         if indirect == 0 {
@@ -201,6 +300,24 @@ impl<'a> Fs<'a> {
         }
         if index >= MAX_FILE / BLOCK {
             return Err(EFBIG);
+        }
+        if index >= 519 {
+            let fresh = self.zone(first + 16)? == 0;
+            let outer = self.take_zone(first + 16)?;
+            let loc = outer + 2 * ((index - 519) / 512);
+            let inner_new = self.zone(loc)? == 0;
+            let result = self
+                .take_zone(loc)
+                .and_then(|inner| self.take_zone(inner + 2 * ((index - 519) % 512)));
+            if result.is_err() {
+                if inner_new {
+                    self.free_zone(loc)?;
+                }
+                if fresh {
+                    self.free_zone(first + 16)?;
+                }
+            }
+            return result;
         }
         let new_indirect = self.zone(first + 14)? == 0;
         let indirect = self.take_zone(first + 14)?;
@@ -222,6 +339,20 @@ impl<'a> Fs<'a> {
                 self.free_zone(indirect + idx * 2)?;
             }
             self.free_zone(first + 14)?;
+        }
+        let outer = self.zone(first + 16)?;
+        if outer != 0 {
+            for j in 0..512 {
+                let loc = outer + j * 2;
+                let inner = self.zone(loc)?;
+                if inner != 0 {
+                    for k in 0..512 {
+                        self.free_zone(inner + k * 2)?;
+                    }
+                    self.free_zone(loc)?;
+                }
+            }
+            self.free_zone(first + 16)?;
         }
         self.put32(off + 4, 0);
         Ok(())
@@ -363,7 +494,7 @@ impl<'a> Fs<'a> {
     }
     pub fn create(&mut self, cwd: u16, path: &str, mode: u16) -> Result<u16> {
         let (dir, name) = self.vacant(cwd, path)?;
-        let n = self.allocate(IMAP, INODES)? as u16;
+        let n = self.allocate(IMAP, self.nodes)? as u16;
         self.init_inode(n, mode)?;
         let directory = self.is_dir(n)?;
         let result = if directory {
@@ -382,6 +513,9 @@ impl<'a> Fs<'a> {
     }
     pub fn link(&mut self, cwd: u16, old: &str, new: &str) -> Result<()> {
         let n = self.lookup(cwd, old)?;
+        self.link_inode(n, cwd, new)
+    }
+    pub fn link_inode(&mut self, n: u16, cwd: u16, new: &str) -> Result<()> {
         if self.is_dir(n)? {
             return Err(EPERM);
         }
@@ -394,7 +528,9 @@ impl<'a> Fs<'a> {
         Ok(())
     }
     fn discard(&mut self, n: u16) -> Result<()> {
-        self.truncate(n)?;
+        if matches!(self.mode(n)? & 0xf000, FILE | DIR) {
+            self.truncate(n)?;
+        }
         let off = self.inode(n)?;
         self.bytes(off, 32).fill(0);
         self.bit(IMAP, usize::from(n), Bit::Free);
@@ -429,6 +565,15 @@ impl<'a> Fs<'a> {
             self.discard(n)?;
         }
         Ok(())
+    }
+    pub fn child_name(&self, parent: u16, child: u16) -> Result<&str> {
+        for pos in (2 * ENTRY..self.len(parent)?).step_by(ENTRY) {
+            let (n, name) = self.dirent(parent, pos)?;
+            if n == child {
+                return Ok(name);
+            }
+        }
+        Err(ENOENT)
     }
     pub fn cwd(&self, mut n: u16, buf: &mut [u8]) -> Result<usize> {
         if buf.is_empty() {

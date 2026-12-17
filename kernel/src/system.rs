@@ -1,0 +1,214 @@
+//! Process credentials, sessions and clock. i386 layouts use 32-bit time_t.
+use crate::{
+    arch::{in8, out8},
+    process::{Kernel, State},
+};
+use shared::{abi::*, fs::Meta};
+
+#[derive(Default, Clone, Copy)]
+pub struct Credentials {
+    pub uid: u16,
+    pub euid: u16,
+    pub gid: u8,
+    pub egid: u8,
+    pub saved_gid: u8,
+    pub mask: u16,
+}
+impl Credentials {
+    pub fn permit(&self, m: Meta, need: u16) -> Result<()> {
+        let shift = if self.euid == m.uid {
+            6
+        } else if self.egid == m.gid {
+            3
+        } else {
+            0
+        };
+        if (m.mode >> shift) & need == need
+            || self.euid == 0
+                && (need & 1 == 0 || m.mode & 0o111 != 0 || m.mode & 0xf000 == shared::fs::DIR)
+        {
+            Ok(())
+        } else {
+            Err(EACCES)
+        }
+    }
+    pub fn root(&self) -> Result<()> {
+        if self.euid == 0 { Ok(()) } else { Err(EPERM) }
+    }
+    pub fn owner(&self, m: Meta) -> Result<()> {
+        if self.euid == m.uid {
+            Ok(())
+        } else {
+            self.root()
+        }
+    }
+    fn ids(&mut self, op: usize, a: usize, b: usize) -> Result<usize> {
+        let real = a as i32;
+        let effective = if matches!(op, SETUID | SETGID) {
+            real
+        } else {
+            b as i32
+        };
+        let root = self.euid == 0;
+        if matches!(op, SETUID | SETREUID) {
+            for id in [real, effective] {
+                if id > 65535
+                    || (id >= 0 && !root && id as u16 != self.euid && id as u16 != self.uid)
+                {
+                    return Err(EPERM);
+                }
+            }
+            if real >= 0 {
+                self.uid = real as u16;
+            }
+            if effective >= 0 {
+                self.euid = effective as u16;
+            }
+        } else {
+            if real > 255
+                || effective > 255
+                || (real >= 0 && !root && real as u8 != self.gid)
+                || (effective >= 0
+                    && !root
+                    && ![self.gid, self.egid, self.saved_gid].contains(&(effective as u8)))
+            {
+                return Err(EPERM);
+            }
+            if real >= 0 {
+                self.gid = real as u8;
+            }
+            if effective >= 0 {
+                self.egid = effective as u8;
+            }
+        }
+        Ok(0)
+    }
+}
+fn cmos(reg: u8) -> u8 {
+    out8(0x70, reg);
+    in8(0x71)
+}
+pub fn rtc() -> usize {
+    let binary = cmos(11) & 4 != 0;
+    let read = |reg| {
+        let v = cmos(reg) as usize;
+        if binary { v } else { v / 16 * 10 + v % 16 }
+    };
+    let leap = |y: usize| {
+        usize::from(y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400)))
+    };
+    let (sec, min, hour, day, month, y) = loop {
+        if cmos(10) & 128 != 0 {
+            continue;
+        }
+        let sec = read(0);
+        let t = (sec, read(2), read(4), read(7), read(8), read(9));
+        if read(0) == sec {
+            break t;
+        }
+    };
+    let year = if y < 70 { 2000 + y } else { 1900 + y };
+    let mut days = day.saturating_sub(1);
+    for y in 1970..year {
+        days += 365 + leap(y);
+    }
+    days += [31, 28 + leap(year), 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+        .iter()
+        .take(month.saturating_sub(1))
+        .sum::<usize>();
+    ((days * 24 + hour) * 60 + min) * 60 + sec
+}
+
+impl Kernel<'_> {
+    pub fn now(&self) -> usize {
+        self.epoch.wrapping_add(self.ticks / HZ)
+    }
+    pub fn system(&mut self, op: usize, a: usize, b: usize) -> Result<usize> {
+        let i = self.current;
+        let now = self.now();
+        let t = &mut self.tasks[i];
+        let id = &mut t.id;
+        let mut result = 0;
+        match op {
+            GETUID => result = id.uid.into(),
+            GETEUID => result = id.euid.into(),
+            GETGID => result = id.gid.into(),
+            GETEGID => result = id.egid.into(),
+            SETUID | SETREUID | SETGID | SETREGID => return id.ids(op, a, b),
+            UMASK => {
+                result = id.mask as usize;
+                id.mask = a as u16 & 0o777;
+            }
+            GETPGRP => result = t.group,
+            SETSID => {
+                if t.leader && id.euid != 0 {
+                    return Err(EPERM);
+                }
+                t.session = t.pid;
+                t.group = t.pid;
+                t.leader = true;
+                t.has_tty = false;
+                result = t.pid;
+            }
+            SETPGID => {
+                let session = t.session;
+                let pid = if a == 0 { t.pid } else { a };
+                let target = self
+                    .tasks
+                    .iter_mut()
+                    .find(|x| x.pid == pid && x.state != State::Free)
+                    .ok_or(ESRCH)?;
+                if target.leader || target.session != session {
+                    return Err(EPERM);
+                }
+                target.group = if b == 0 { pid } else { b };
+            }
+            NICE => {
+                let new = i64::from(t.priority) - i64::from(a as i32);
+                if new > 0 {
+                    t.priority = new.min(32767) as u16;
+                }
+            }
+            TIME => {
+                if a != 0 {
+                    t.space
+                        .write(&mut self.mem, a, &(now as u32).to_le_bytes())?;
+                }
+                result = now as u32 as usize;
+            }
+            STIME => {
+                id.root()?;
+                let mut buf = [0; 4];
+                t.space.read(a, &mut buf)?;
+                self.epoch = (u32::from_le_bytes(buf) as usize).wrapping_sub(self.ticks / HZ);
+            }
+            TIMES => {
+                if a != 0 {
+                    let mut data = [0u8; 16];
+                    for (pos, v) in [t.ticks, t.system_ticks, t.child_ticks, t.child_system]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        data[4 * pos..4 * pos + 4].copy_from_slice(&(v as u32).to_le_bytes());
+                    }
+                    t.space.write(&mut self.mem, a, &data)?;
+                }
+                result = self.ticks;
+            }
+            UNAME => {
+                let mut data = [0u8; 45];
+                let strings = if t.space.compat {
+                    ["linux .0", "nodename", "release ", "version ", "machine "]
+                } else {
+                    ["RustLinux", "rust", "0.11", "0.2", "x86_64"]
+                };
+                for (slot, s) in data.as_chunks_mut::<9>().0.iter_mut().zip(strings) {
+                    slot[..s.len()].copy_from_slice(s.as_bytes());
+                }
+                t.space.write(&mut self.mem, a, &data)?;
+            }
+            _ => return Err(ENOSYS),
+        }
+        Ok(result)
+    }
+}

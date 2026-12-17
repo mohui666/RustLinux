@@ -1,7 +1,4 @@
-use crate::{
-    disk,
-    process::{Kernel, State},
-};
+use crate::process::{Kernel, State};
 use core::fmt::{self, Write};
 use shared::abi::*;
 
@@ -24,7 +21,62 @@ impl Kernel<'_> {
     pub fn dispatch(&mut self) {
         let i = self.current;
         let f = &self.tasks[i].frame;
-        let result = self.syscall(f.rax, f.rdi, f.rsi, f.rdx);
+        let (op, a, b, c) = if f.cs == 0x3b {
+            (
+                f.rax as u32 as usize,
+                f.rbx as u32 as usize,
+                f.rcx as u32 as usize,
+                f.rdx as u32 as usize,
+            )
+        } else {
+            (f.rax, f.rdi, f.rsi, f.rdx)
+        };
+        // Several utilities on the archived root disk use the later
+        // oldlstat entry. Minix v1 here has no symbolic links.
+        let op = if f.cs == 0x3b && op == 84 && self.fs.root_dev == crate::vfs::ROOT_FD {
+            STAT
+        } else {
+            op
+        };
+        if f.cs == 0x3b && op >= 72 {
+            if cfg!(feature = "trace") {
+                crate::arch::log(format_args!(
+                    "{}: unknown {op} {a:x} {b:x} {c:x}\n",
+                    self.tasks[i].pid
+                ));
+            }
+            // Linux 0.11 bad_sys_call. Native extensions use a separate ABI.
+            self.tasks[i].frame.rax = u32::MAX as usize;
+            return;
+        }
+        if op == SIGRETURN && self.tasks[i].restore().is_ok() {
+            return;
+        }
+        let result = loop {
+            self.tasks[i].space.missing.set(None);
+            let result = self.syscall(op, a, b, c);
+            if result == Err(EFAULT)
+                && let Some(va) = self.tasks[i].space.missing.take()
+                && self.page_in(va).is_ok()
+            {
+                continue;
+            }
+            break result;
+        };
+        if cfg!(feature = "coverage") && op < 72 {
+            if result.is_ok() || (op == PAUSE && result == Err(EINTR)) {
+                self.calls |= 1 << op;
+            }
+            if result == Err(ENOSYS) {
+                self.nosys |= 1 << op;
+            }
+        }
+        if cfg!(feature = "trace") && op != READ && op != WRITE {
+            crate::arch::log(format_args!(
+                "{}: {} {a:x} {b:x} {c:x} {result:?}\n",
+                self.tasks[i].pid, op
+            ));
+        }
         let t = &mut self.tasks[i];
         if matches!(t.state, State::Wait(_) | State::Io) {
             // No bytes were consumed. Retry the two-byte int 0x80 on wakeup.
@@ -43,78 +95,69 @@ impl Kernel<'_> {
             FORK => self.fork(),
             READ => self.read(a, b, c),
             WRITE => self.write(a, b, c),
-            OPEN | CHDIR | MKDIR | UNLINK | RMDIR | EXECVE | LINK | STAT => {
+            SETUP => {
+                if i != 0 || self.setup_done {
+                    return Err(EPERM);
+                }
+                self.fs.setup()?;
+                self.setup_done = true;
+                Ok(0)
+            }
+            OPEN | SYS_CREAT | CHDIR | CHROOT | MKDIR | UNLINK | RMDIR | EXECVE | LINK | STAT
+            | FULLSTAT | CHMOD | CHOWN | MKNOD | ACCESS | UTIME | MOUNT | UMOUNT => {
                 let mut path = [0; MAX_PATH];
                 let path = self.tasks[i].space.cstr(a, &mut path)?;
                 match op {
-                    OPEN => self.open(path, b),
-                    STAT => {
-                        let task = &mut self.tasks[i];
-                        let n = self.fs.lookup(task.cwd, path)?;
-                        let mut info = [0; 8];
-                        info[..2].copy_from_slice(&n.to_le_bytes());
-                        info[2..4].copy_from_slice(&self.fs.mode(n)?.to_le_bytes());
-                        info[4..].copy_from_slice(&(self.fs.len(n)? as u32).to_le_bytes());
-                        task.space.write(&mut self.mem, b, &info)?;
-                        Ok(0)
+                    OPEN => self.open(path, b, c),
+                    SYS_CREAT => self.open(path, WRONLY | CREAT | TRUNC, b),
+                    EXECVE => self.exec(path, b, c),
+                    STAT | FULLSTAT => self.stat(Some(self.resolve(path)?), 0, b, op),
+                    UMOUNT => self.mount(path, None, 0),
+                    LINK | MOUNT => {
+                        let mut other = [0; MAX_PATH];
+                        let dest = self.tasks[i].space.cstr(b, &mut other)?;
+                        if op == LINK {
+                            self.hard_link(path, dest)
+                        } else {
+                            self.mount(path, Some(dest), c)
+                        }
                     }
-                    EXECVE => self.exec(path, b),
-                    LINK => {
-                        let mut new = [0; MAX_PATH];
-                        let new = self.tasks[i].space.cstr(b, &mut new)?;
-                        self.fs.link(self.tasks[i].cwd, path, new)?;
-                        Ok(0)
-                    }
-                    _ => self.path_op(op, path),
+                    _ => self.path_op(op, path, b, c),
                 }
             }
+            FSTAT => self.stat(None, a, b, op),
+            FCNTL => self.fcntl(a, b, c),
+            IOCTL => self.ioctl(a, b, c),
             CLOSE => self.close(i, a),
             LSEEK => self.seek(a, b, c),
             DUP => self.duplicate(a, None),
             DUP2 => self.duplicate(a, Some(b)),
             PIPE => self.pipe(a),
-            WAITPID => self.wait(a, b, c),
+            WAITPID => self.wait(a as i32 as isize as usize, b, c),
             GETPID => Ok(self.tasks[i].pid),
             GETPPID => Ok(self.tasks[i].ppid),
-            SETPGID => {
-                let pid = self.tasks[i].pid;
-                let t = self
-                    .tasks
-                    .iter_mut()
-                    .find(|t| t.pid == a && t.ppid == pid)
-                    .ok_or(ESRCH)?;
-                t.group = if b == 0 { a } else { b };
-                Ok(0)
+            SETPGID | GETPGRP | SETSID | SETUID | GETUID | TIME | STIME | NICE | TIMES | SETGID
+            | GETGID | GETEUID | GETEGID | UNAME | UMASK | SETREUID | SETREGID => {
+                self.system(op, a, b)
+            }
+            SIGNAL | KILL | ALARM | PAUSE | SIGACTION | SGETMASK | SSETMASK => {
+                self.signals(op, a, b, c)
             }
             TICKS => Ok(self.ticks),
             SLEEP => {
                 self.tasks[i].state = State::Sleep(self.ticks.saturating_add(a));
                 Ok(0)
             }
-            KILL => {
-                if a <= 1 || b != 9 {
-                    return Err(EPERM);
-                }
-                let slot = self
-                    .tasks
-                    .iter()
-                    .position(|t| t.pid == a && !matches!(t.state, State::Free | State::Zombie(_)))
-                    .ok_or(ESRCH)?;
-                self.terminate(slot, 9)?;
-                Ok(0)
-            }
             BRK => self.tasks[i].space.resize(&mut self.mem, a),
             GETCWD => {
                 let mut buf = [0; MAX_PATH];
-                let n = self
-                    .fs
-                    .cwd(self.tasks[i].cwd, &mut buf[..b.min(MAX_PATH)])?;
+                let n = self.cwd(&mut buf[..b.min(MAX_PATH)])?;
                 self.tasks[i].space.write(&mut self.mem, a, &buf[..n])?;
                 Ok(n)
             }
             TASKS | MEMINFO => self.report(op, a, b),
             SYNC => {
-                disk::sync(&mut self.fs)?;
+                self.fs.sync()?;
                 Ok(0)
             }
             POWEROFF if i == 0 => {

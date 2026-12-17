@@ -9,3 +9,7 @@ workspace = true
 
 [dependencies]
 shared = { path = "../shared" }
+
+[features]
+trace = []
+coverage = []

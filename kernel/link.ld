@@ -11,6 +11,6 @@ SECTIONS {
         *(.bss .bss.* COMMON)
         __bss_end = .;
     }
-    ASSERT(. < 0x600000, "BSS overlaps page allocator")
+    ASSERT(. < 0x900000, "BSS overlaps kernel stack")
     /DISCARD/ : { *(.comment .eh_frame* .note*) }
 }

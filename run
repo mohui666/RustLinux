@@ -2,17 +2,38 @@
 set -eu
 cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-case "${1:-}" in
-    "") ./scripts/build.sh ;;
-    --fresh) ./scripts/build.sh ;;
-    --no-build) test -s target/boot.img && test -s target/root.img || { echo 'Run ./run once to build the images.' >&2; exit 1; } ;;
-    *) echo 'usage: ./run [--fresh | --no-build]' >&2; exit 2 ;;
-esac
-if [[ "${1:-}" == --fresh ]]; then
-    exec ./scripts/qemu.sh -drive file=target/root.img,if=ide,index=1,format=raw,snapshot=on
+root=root
+fresh=no
+build=yes
+for opt in "$@"; do
+    case "$opt" in
+        --legacy) root=legacy ;;
+        --gui) export RUSTLINUX_DISPLAY="${RUSTLINUX_DISPLAY:-cocoa}" ;;
+        --fresh) fresh=yes ;;
+        --no-build) build=no ;;
+        *) echo 'usage: ./run [--legacy] [--fresh] [--gui] [--no-build]' >&2; exit 2 ;;
+    esac
+done
+disk="disks/0.11/$root.img"
+if [[ $build == yes ]]; then
+    ./scripts/build.sh
+    if [[ $root == legacy && ( $fresh == yes || ! -e $disk ) ]]; then
+        ./scripts/legacy.sh --prepare
+    fi
 fi
-mkdir -p disks
-if [[ ! -e disks/root.img ]]; then
-    cp -n target/root.img disks/root.img
+if [[ $root == legacy ]]; then
+    if [[ $fresh == yes ]]; then
+        exec ./scripts/qemu.sh --legacy -drive file=target/legacy.img,if=floppy,index=1,format=raw,snapshot=on
+    fi
+    mkdir -p disks/0.11
+    if [[ ! -e $disk ]]; then cp -n target/legacy.img "$disk"; fi
+    exec ./scripts/qemu.sh --legacy -drive file="$disk",if=floppy,index=1,format=raw
 fi
-exec ./scripts/qemu.sh -drive file=disks/root.img,if=ide,index=1,format=raw
+if [[ $fresh == yes ]]; then
+    exec ./scripts/qemu.sh -drive file="target/$root.img",if=ide,index=1,format=raw,snapshot=on
+fi
+mkdir -p disks/0.11
+if [[ ! -e $disk ]]; then cp -n "target/$root.img" "$disk"; fi
+if [[ ! -e disks/0.11/floppy.img ]]; then cp -n target/floppy.img disks/0.11/floppy.img; fi
+export RUSTLINUX_FLOPPY=disks/0.11/floppy.img
+exec ./scripts/qemu.sh -drive file="$disk",if=ide,index=1,format=raw

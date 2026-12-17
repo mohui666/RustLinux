@@ -194,7 +194,74 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
             let (ino, mode, size) = stat(args[0])?;
             print!("{}  inode {ino}  mode {mode:o}  {size} bytes\n", args[0]);
         }
-        "uname" => print!("RustLinux 0.1 x86_64 (Linux 0.11 project)\n"),
+        "uname" => {
+            let mut name = [0; 45];
+            cvt(syscall(UNAME, name.as_mut_ptr() as usize, 0, 0))?;
+            let fields = name.as_chunks::<9>().0;
+            let field = |i: usize| {
+                core::str::from_utf8(&fields[i])
+                    .unwrap_or("?")
+                    .trim_end_matches('\0')
+            };
+            print!("{} {} {}\n", field(0), field(2), field(4));
+        }
+        "id" => print!(
+            "uid={} gid={} euid={} egid={}\n",
+            syscall(GETUID, 0, 0, 0),
+            syscall(GETGID, 0, 0, 0),
+            syscall(GETEUID, 0, 0, 0),
+            syscall(GETEGID, 0, 0, 0)
+        ),
+        "date" => print!("{}\n", syscall(TIME, 0, 0, 0)),
+        "mount" if args.len() >= 2 => {
+            let dest = cstring(args[1])?;
+            let dev = cstring(args[0])?;
+            cvt(syscall(
+                MOUNT,
+                dev.as_ptr() as usize,
+                dest.as_ptr() as usize,
+                usize::from(args.get(2) == Some(&"ro")),
+            ))?;
+        }
+        "umount" if args.len() == 1 => {
+            path_call(UMOUNT, args[0], 0)?;
+        }
+        "chmod" if args.len() == 2 => {
+            path_call(
+                CHMOD,
+                args[1],
+                usize::from_str_radix(args[0], 8).map_err(|_| EINVAL)?,
+            )?;
+        }
+        "chown" if args.len() == 3 => {
+            let p = cstring(args[2])?;
+            cvt(syscall(
+                CHOWN,
+                p.as_ptr() as usize,
+                number(args[0])?,
+                number(args[1])?,
+            ))?;
+        }
+        "mknod" if args.len() == 4 => {
+            let p = cstring(args[0])?;
+            let mode = match args[1] {
+                "b" => shared::fs::BLK,
+                "c" => shared::fs::CHAR,
+                _ => return Err(EINVAL),
+            };
+            cvt(syscall(
+                MKNOD,
+                p.as_ptr() as usize,
+                mode as usize | 0o600,
+                number(args[2])? * 256 + number(args[3])?,
+            ))?;
+        }
+        "chroot" if args.len() > 1 => {
+            path_call(CHROOT, args[0], 0)?;
+            exec(args[1], &args[1..])?;
+        }
+        "test011" => verify011()?,
+
         "sleep" if args.len() == 1 => {
             cvt(syscall(
                 SLEEP,
@@ -218,13 +285,30 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
     Ok(())
 }
 #[unsafe(no_mangle)]
-extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
+extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *const u8) -> ! {
+    set_env(envp as usize);
     // SAFETY: _start is entered directly by the ELF loader.
     let words = match unsafe { arguments(argc, argv) } {
         Ok(v) if argc > 0 => v,
         _ => exit(2),
     };
     let name = words[0].rsplit('/').next().unwrap_or("");
+    if name == "env" {
+        for index in 0..256 {
+            // SAFETY: the ELF loader terminates envp and each string with NUL.
+            let p = unsafe { *envp.add(index) };
+            if p.is_null() {
+                break;
+            }
+            // SAFETY: p points into the loader-owned environment area.
+            let value = unsafe { core::ffi::CStr::from_ptr(p.cast()) };
+            if write(1, value.to_bytes()).is_err() {
+                exit(1);
+            }
+            print!("\n");
+        }
+        exit(0);
+    }
     if let Err(e) = run(name, &words[1..argc]) {
         if e != EPIPE {
             error!("{name}: {}\n", reason(e));
@@ -310,3 +394,7 @@ fn check() -> Result<()> {
     print!("ok  pipe EOF / failed exec preserves process\n");
     Ok(())
 }
+
+#[path = "../verify.rs"]
+mod verify;
+use verify::verify011;

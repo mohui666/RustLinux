@@ -44,11 +44,15 @@ unsafe extern "C" {
     static vectors: [u64; 34];
 }
 
-static mut GDT: [u64; 7] = [0; 7];
+static mut GDT: [u64; 9] = [0; 9];
 static mut IDT: [u128; 256] = [0; 256];
 static mut TSS: [u8; 104] = [0; 104];
 
 pub fn init() {
+    // SAFETY: the QEMU x86_64 CPU supports FXSAVE and OSFXSR.
+    unsafe {
+        asm!("mov rax,cr4","or rax,0x600","mov cr4,rax","fninit",out("rax") _);
+    }
     let tss = addr_of_mut!(TSS) as u64;
     // SAFETY: single CPU, interrupts disabled. These tables stay resident and
     // supervisor-only. The hardware trap stack ends below the VGA/BIOS region.
@@ -63,9 +67,12 @@ pub fn init() {
             0x00affa000000ffff,
             103 | ((tss & 0xffffff) << 16) | (0x89 << 40) | ((tss >> 24 & 255) << 56),
             tss >> 32,
+            // i386 compatibility selectors, base 1 GiB, limit 64 MiB.
+            0x40c0fa0000003fff,
+            0x40c0f20000003fff,
         ];
         load_gdt(&Descriptor {
-            limit: 55,
+            limit: 71,
             base: addr_of_mut!(GDT) as u64,
         });
         for (i, &addr) in vectors.iter().enumerate() {
@@ -167,6 +174,11 @@ fn send(byte: u8) {
     }
     out8(0x3f8, byte);
 }
+pub fn raw_write(buf: &[u8]) {
+    for &b in buf {
+        send(b);
+    }
+}
 pub fn serial_write(buf: &[u8]) {
     for &b in buf {
         if b == b'\n' {
@@ -203,4 +215,30 @@ extern "C" fn fatal_trap(vector: usize, code: usize, ip: usize) -> ! {
         fault_address()
     ));
     poweroff()
+}
+
+#[repr(align(16))]
+#[derive(Clone, Copy)]
+pub struct Fpu([u8; 512]);
+impl Default for Fpu {
+    fn default() -> Self {
+        let mut state = Self([0; 512]);
+        state.0[..2].copy_from_slice(&0x37fu16.to_le_bytes());
+        state.0[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+        state
+    }
+}
+impl Fpu {
+    pub fn run(&mut self, frame: &mut Frame, root: usize) {
+        // SAFETY: 16-byte aligned private FXSAVE area. Native kernel code
+        // uses the soft-float ABI and does not touch user floating registers.
+        unsafe {
+            asm!("fxrstor64 [{}]",in(reg) self.0.as_ptr(),options(nostack));
+        }
+        run(frame, root);
+        // SAFETY: the same task still owns this 512-byte, aligned buffer.
+        unsafe {
+            asm!("fxsave64 [{}]",in(reg) self.0.as_mut_ptr(),options(nostack));
+        }
+    }
 }

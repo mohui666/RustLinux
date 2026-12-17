@@ -16,7 +16,16 @@ check:
 	cargo clippy --locked --release --target x86_64-unknown-none -p kernel -p user -- -D warnings
 	cargo test --locked -p shared -p tools
 
-smoke: build
-	cargo run --locked --quiet -p tools --bin smoke
+smoke:
+	BUILD_FLAGS=--features=coverage ./scripts/build.sh
+	cargo run --locked --quiet -p tools --bin smoke -- --coverage
 
 test: check smoke
+
+.PHONY: legacy test-legacy
+legacy:
+	./run --legacy
+
+test-legacy: build
+	./scripts/legacy.sh --prepare
+	cargo run --locked --quiet -p tools --bin smoke -- --legacy

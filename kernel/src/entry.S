@@ -46,6 +46,11 @@ enter:
     push r15
     push rdi
     mov [rip+saved_rsp], rsp
+    mov ax, [rdi+168]
+    mov ds,ax
+    mov es,ax
+    mov fs,ax
+    mov gs,ax
     mov rsp, rdi
     pop r15
     pop r14
@@ -106,6 +111,12 @@ trap_common:
     push r13
     push r14
     push r15
+    mov ax, 16
+    mov ds,ax
+    mov es,ax
+    xor eax,eax
+    mov fs,ax
+    mov gs,ax
     mov rsi, rsp
     mov rsp, [rip+saved_rsp]
     pop rdi
