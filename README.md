@@ -107,3 +107,7 @@ shutdown
 0.11 内核参考 [Linux 0.11 源码包](https://www.kernel.org/pub/linux/kernel/Historic/old-versions/linux-0.11.tar.gz)，SHA-256 为 `660997a6b1f03ee5aadce0ac806ffa653dedf1dea6d82c6731f9c9ddf0092673`。
 
 [启动脚本](scripts/legacy.sh) 从 Princeton OldLinux 镜像下载 [rootimage-0.11.Z](https://mirror.math.princeton.edu/pub/oldlinux/Linux.old/Linux-0.11/images/) 和 [sed.Z](https://mirror.math.princeton.edu/pub/oldlinux/Linux.old/Linux-0.11/binaries/usr.bin/)，校验解压后的 SHA-256。该根盘含后期整理过的程序。盘内 sed 的代码段有连续空块，[镜像工具](tools/src/bin/legacy.rs) 在工作副本中换入同一归档单独发布的 sed，加入 `/etc/rustinit`，保留下载原件。仓库不包含这些第三方二进制文件。
+
+## 许可证
+
+RustLinux 的原创代码和文档采用 [MIT 许可证](LICENSE)。启动脚本下载的历史根盘和第三方程序沿用各自的许可条款。
