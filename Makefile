@@ -11,6 +11,7 @@ fresh:
 	./run --fresh
 
 check:
+	./scripts/check-layout
 	cargo fmt --all -- --check
 	cargo clippy --locked --all-targets -- -D warnings
 	cargo clippy --locked --release --target x86_64-unknown-none -p kernel -p user -- -D warnings

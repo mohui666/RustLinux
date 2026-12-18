@@ -5,7 +5,7 @@ export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/usr/local/opt/llvm/bin
 source scripts/version.sh
 target=x86_64-unknown-none
 mkdir -p "$out"
-clang -target i386-none-elf -c boot/bios.S -o $out/bios.o
+clang -target i386-none-elf -c crates/kernel/boot/bios.S -o $out/bios.o
 ld.lld -m elf_i386 --image-base=0 -Ttext=0x7c00 --oformat=binary -e boot $out/bios.o -o $out/bios.bin
 cargo build --locked --release --target "$target" -p kernel -p user ${version_flags[@]+"${version_flags[@]}"} ${BUILD_FLAGS:-}
 llvm-objcopy -O binary "target/$target/release/kernel" $out/kernel.bin

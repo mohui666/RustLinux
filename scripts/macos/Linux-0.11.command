@@ -1,4 +1,4 @@
 #!/bin/bash
 set -eu
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/../.."
 exec ./run --legacy

@@ -6,12 +6,12 @@
 
 | 版本 | Mac 入口 | 历史用户环境 | 原生 Rust 环境 |
 | --- | --- | --- | --- |
-| 0.12 | [Linux-0.12.command](../Linux-0.12.command) | `./run --012 --legacy` | `./run --012` |
-| 0.11 | [Linux-0.11.command](../Linux-0.11.command) | `./run --legacy` | `./run` |
+| 0.12 | [Linux-0.12.command](../scripts/macos/Linux-0.12.command) | `./run --012 --legacy` | `./run --012` |
+| 0.11 | [Linux-0.11.command](../scripts/macos/Linux-0.11.command) | `./run --legacy` | `./run` |
 
 ## 启动 Linux 0.12 用户环境
 
-双击 [Linux-0.12.command](../Linux-0.12.command)。首次启动会下载并校验历史根盘。看到 `#` 后逐行输入
+双击 [Linux-0.12.command](../scripts/macos/Linux-0.12.command)。首次启动会下载并校验历史根盘。看到 `#` 后逐行输入
 
 ```sh
 echo RustLinux > /tmp/note
@@ -37,7 +37,7 @@ fg
 
 ### 启动 Linux 0.11 用户环境
 
-在已配置工具链的 Mac 上双击 [Linux-0.11.command](../Linux-0.11.command)，或在项目目录运行 `./run --legacy`。首次启动下载并校验两份历史文件。看到 `[/usr/root]#` 后可依次输入
+在已配置工具链的 Mac 上双击 [Linux-0.11.command](../scripts/macos/Linux-0.11.command)，或在项目目录运行 `./run --legacy`。首次启动下载并校验两份历史文件。看到 `[/usr/root]#` 后可依次输入
 
 ```sh
 ls -l /bin
@@ -60,7 +60,7 @@ BIOS 从软驱 A 读入内核，Rust 的软驱驱动通过 ISA DMA 从软驱 B �
 
 ### 启动 0.11 原生 Rust 用户环境
 
-双击 [RustLinux.command](../RustLinux.command) 或运行 `./run`。看到 `rl:/ $` 后输入
+双击 [RustLinux.command](../scripts/macos/RustLinux.command) 或运行 `./run`。看到 `rl:/ $` 后输入
 
 ```sh
 help
@@ -88,6 +88,13 @@ shutdown
 
 持久盘只在首次启动时创建。重新构建内核会保留已有用户文件和盘内的程序。旧版 `disks/root.img` 保留在原处。需要重建某张持久盘时，先关机并把该盘移到备份位置。
 
+## 文件放在哪里
+
+- [crates](../crates/) 收纳工作区成员。内核和引导代码放在 `kernel/`，用户态放在 `user/`，共用接口放在 `shared/`，镜像与验收工具放在 `tools/`。
+- [scripts](../scripts/) 收纳维护脚本和 [Mac 启动器](../scripts/macos/)。根目录保留 `./run` 和 `Makefile` 两个操作入口。
+- 文档、截图放在 `docs/`。构建产物、临时镜像与日志放在 `target/`，持久盘只放在 `disks/`，两者均不提交。
+- 新增顶层条目前运行 [目录检查](../scripts/check-layout)。如确实需要新入口，在同一次提交中更新 [AGENTS.md](../AGENTS.md) 中的允许列表并说明用途。
+
 ## 构建和验证
 
 需要 rustup、Clang、LLD、llvm-objcopy、QEMU、Bash、curl、gzip 和 shasum。[工具链清单](../rust-toolchain.toml) 指定 Rust 和裸机编译目标。四个 Cargo 包只依赖本地代码。安装 rustup 后，macOS 可用 `brew install llvm lld qemu` 补齐构建工具。
@@ -108,7 +115,7 @@ shutdown
 
 0.11 内核参考 [Linux 0.11 源码包](https://www.kernel.org/pub/linux/kernel/Historic/old-versions/linux-0.11.tar.gz)，SHA-256 为 `660997a6b1f03ee5aadce0ac806ffa653dedf1dea6d82c6731f9c9ddf0092673`。
 
-[启动脚本](../scripts/legacy.sh) 从 Princeton OldLinux 镜像下载 [rootimage-0.11.Z](https://mirror.math.princeton.edu/pub/oldlinux/Linux.old/Linux-0.11/images/) 和 [sed.Z](https://mirror.math.princeton.edu/pub/oldlinux/Linux.old/Linux-0.11/binaries/usr.bin/)，校验解压后的 SHA-256。该根盘含后期整理过的程序。盘内 sed 的代码段有连续空块，[镜像工具](../tools/src/bin/legacy.rs) 在工作副本中换入同一归档单独发布的 sed，加入 `/etc/rustinit`，保留下载原件。仓库不包含这些第三方二进制文件。
+[启动脚本](../scripts/legacy.sh) 从 Princeton OldLinux 镜像下载 [rootimage-0.11.Z](https://mirror.math.princeton.edu/pub/oldlinux/Linux.old/Linux-0.11/images/) 和 [sed.Z](https://mirror.math.princeton.edu/pub/oldlinux/Linux.old/Linux-0.11/binaries/usr.bin/)，校验解压后的 SHA-256。该根盘含后期整理过的程序。盘内 sed 的代码段有连续空块，[镜像工具](../crates/tools/src/bin/legacy.rs) 在工作副本中换入同一归档单独发布的 sed，加入 `/etc/rustinit`，保留下载原件。仓库不包含这些第三方二进制文件。
 
 ## 许可证
 

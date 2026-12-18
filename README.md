@@ -3,7 +3,7 @@
 <p align="center">
   <a href="docs/guide.md"><b>启动指南</b></a> ·
   <a href="docs/guide.md#构建和验证"><b>兼容性验证</b></a> ·
-  <a href="kernel/src">内核源码</a> ·
+  <a href="crates/kernel/src">内核源码</a> ·
   <a href="https://github.com/mohui666/RustLinux/tags">版本记录</a> ·
   <a href="LICENSE">MIT</a>
 </p>
@@ -44,10 +44,10 @@ rl:/ $ shutdown
 
 | 步骤 | 源码入口 |
 | --- | --- |
-| 从上电到用户态 | [引导扇区](boot/bios.S) → [内核入口](kernel/src/main.rs) → [Shell](user/src/bin/sh.rs) |
-| 创建进程并加载命令 | [系统调用](kernel/src/syscall.rs) → [进程管理](kernel/src/process.rs) → [程序加载](kernel/src/elf.rs) |
-| 打开文件、读写管道 | [文件系统](kernel/src/vfs.rs) · [输入输出](kernel/src/io.rs) · [终端](kernel/src/tty.rs) |
-| 查看命令实现 | [原生用户工具](user/src/bin/box.rs) · [用户态接口](user/src/lib.rs) |
+| 从上电到用户态 | [引导扇区](crates/kernel/boot/bios.S) → [内核入口](crates/kernel/src/main.rs) → [Shell](crates/user/src/bin/sh.rs) |
+| 创建进程并加载命令 | [系统调用](crates/kernel/src/syscall.rs) → [进程管理](crates/kernel/src/process.rs) → [程序加载](crates/kernel/src/elf.rs) |
+| 打开文件、读写管道 | [文件系统](crates/kernel/src/vfs.rs) · [输入输出](crates/kernel/src/io.rs) · [终端](crates/kernel/src/tty.rs) |
+| 查看命令实现 | [原生用户工具](crates/user/src/bin/box.rs) · [用户态接口](crates/user/src/lib.rs) |
 
 ## 验证与扩展
 

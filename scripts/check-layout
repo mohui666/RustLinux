@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Read the first column of the root allowlist in AGENTS.md.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+entries=()
+while IFS='`' read -r prefix entry rest; do
+    if [[ $prefix == '| ' && -n $entry ]]; then
+        entries+=("$entry")
+    elif (( ${#entries[@]} )); then
+        break
+    fi
+done < AGENTS.md
+if (( ${#entries[@]} == 0 )); then
+    echo 'Missing root allowlist in AGENTS.md' >&2
+    exit 1
+fi
+
+# Inspect the actual root too, so ignored files and empty directories are checked.
+check_paths() {
+    local path root entry failed=0
+    while IFS= read -r -d '' path; do
+        root=${path%%/*}
+        if [[ $path == */* ]]; then root+=/; fi
+        for entry in "${entries[@]}"; do
+            if [[ $root == "$entry" ]]; then continue 2; fi
+        done
+        printf 'Unexpected root entry: %q (see AGENTS.md)\n' "$path" >&2
+        failed=1
+    done
+    return "$failed"
+}
+
+shopt -s dotglob nullglob
+for path in *; do
+    if [[ -d $path && ! -L $path ]]; then path+=/; fi
+    case "$path" in
+        .git|.git/|.DS_Store|.ohmyrust/|target/|disks/) continue ;;
+    esac
+    printf '%s\0' "$path"
+done | check_paths
+
+# Local exceptions must never enter the index, even with git add -f.
+if [[ -e .git ]]; then
+    git ls-files -z --cached | check_paths
+fi
