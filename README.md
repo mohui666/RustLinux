@@ -1,10 +1,10 @@
 ![RustLinux · 用 Rust 重写的早期 Linux 内核](docs/hero.svg)
 
 <p align="center">
-  <a href="docs/guide.md"><b>启动指南</b></a>　·　
-  <a href="docs/guide.md#构建和验证"><b>兼容性验证</b></a>　·　
-  <a href="kernel/src">内核源码</a>　·　
-  <a href="https://github.com/mohui666/RustLinux/tags">版本记录</a>　·　
+  <a href="docs/guide.md"><b>启动指南</b></a> ·
+  <a href="docs/guide.md#构建和验证"><b>兼容性验证</b></a> ·
+  <a href="kernel/src">内核源码</a> ·
+  <a href="https://github.com/mohui666/RustLinux/tags">版本记录</a> ·
   <a href="LICENSE">MIT</a>
 </p>
 
@@ -24,7 +24,6 @@
 rl:/ $ echo hello > /home/note
 rl:/ $ cat /home/note | wc
 1 1 6
-rl:/ $ ps
 rl:/ $ shutdown
 ```
 
@@ -32,10 +31,10 @@ rl:/ $ shutdown
 
 ## 换一套用户环境
 
-| 入口 | 可以做什么 | 关机 |
-| --- | --- | --- |
-| `./run --fresh` | 在原生 Shell 里试用管道、进程和挂载 | `shutdown` |
-| `./run --legacy --fresh` | 从双软盘引导，运行历史根盘里的程序 | `exit 99` |
+| 启动命令 | 用户环境 |
+| --- | --- |
+| `./run --fresh` | 在原生 Shell 里试用管道、进程和挂载，输入 `shutdown` 关机。 |
+| `./run --legacy --fresh` | 从双软盘引导，运行历史根盘里的程序，输入 `exit 99` 关机。 |
 
 首次启动历史环境会下载并校验根盘。macOS 可追加 `--gui` 打开 VGA 窗口。各代系统的启动参数、实际截图、功能差异和磁盘位置见[启动指南](docs/guide.md)。
 
