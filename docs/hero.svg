@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 300" width="1120" height="300" role="img" aria-labelledby="title">
+<title id="title">RustLinux · OPERATING SYSTEM</title>
+<defs>
+  <radialGradient id="bg" cx="72%" cy="50%" r="60%"><stop stop-color="#0a3440"/><stop offset="1" stop-color="#0a111d"/></radialGradient>
+  <linearGradient id="surface" x2="1" y2="1"><stop stop-color="#109d9e"/><stop offset=".7" stop-color="#0a3440"/><stop offset="1" stop-color="#121824"/></linearGradient>
+  <pattern id="grid" patternUnits="userSpaceOnUse" width="24" height="24"><circle cx="1" cy="1" r="1" fill="#bcd1e0" opacity=".19"/></pattern>
+  <pattern id="lines" patternUnits="userSpaceOnUse" width="100" height="50"><path d="M0 0L100 50M100 0L0 50" stroke="#69f8d7" opacity=".1" fill="none"/></pattern>
+</defs>
+<rect width="1120" height="300" rx="16" fill="url(#bg)"/>
+<rect width="1120" height="300" fill="url(#grid)"/>
+<path d="M800 0H1120V300H800L500 150Z" fill="url(#lines)"/>
+<path d="M65 69l8-15m3 15 8-15m3 15 8-15" stroke="#69f8d7" stroke-width="5"/>
+<g font-family="Menlo,Consolas,monospace" font-weight="bold">
+<text x="112" y="68" font-size="18" fill="#69f8d7" letter-spacing="3">OPERATING SYSTEM</text>
+<text x="59" y="181" font-family="Arial,Helvetica,sans-serif" font-size="92" font-weight="700" fill="#f3f7fe" letter-spacing="-4">Rust<tspan fill="#69f8d7">Linux</tspan></text>
+<text x="65" y="241" fill="#bdcddd" font-size="19" letter-spacing="2" xml:space="preserve">BIOS  /  KERNEL  /  SHELL</text>
+</g>
+<path d="M589 81h67l36 18 M1011 219h-67l-36-18" stroke="#109d9e" opacity=".57" fill="none"/><circle cx="589" cy="81" r="2.5" fill="#69f8d7"/><circle cx="1011" cy="219" r="2.5" fill="#69f8d7"/><path d="M575 98h67l36 18 M1025 202h-67l-36-18" stroke="#109d9e" opacity=".57" fill="none"/><circle cx="575" cy="98" r="2.5" fill="#69f8d7"/><circle cx="1025" cy="202" r="2.5" fill="#69f8d7"/><path d="M561 115h67l36 18 M1039 185h-67l-36-18" stroke="#109d9e" opacity=".57" fill="none"/><circle cx="561" cy="115" r="2.5" fill="#69f8d7"/><circle cx="1039" cy="185" r="2.5" fill="#69f8d7"/><path d="M547 132h67l36 18 M1053 168h-67l-36-18" stroke="#109d9e" opacity=".57" fill="none"/><circle cx="547" cy="132" r="2.5" fill="#69f8d7"/><circle cx="1053" cy="168" r="2.5" fill="#69f8d7"/>
+<path d="M800 115v119m-108-88v48m216-48v48M800 40v48" stroke-dasharray="3 6" stroke="#cbfff2"/><g transform="translate(800 196)" stroke="#109d9e" stroke-width="1.6" stroke-linejoin="round">
+<path d="M-137 0v12l137 62 137 -62V0" fill="#0a3440"/>
+<path d="M0 62v12"/><path d="M0 -62L137 0 0 62 -137 0Z" fill="url(#surface)"/>
+</g><path d="M680 211l42 19m154 -5l26 -12" stroke="#109d9e" stroke-width="3" stroke-dasharray="3 5"/>
+<path d="M800 149l103 47 -103 47 -103 -47Z" fill="none" stroke="#109d9e" stroke-opacity=".6"/><g transform="translate(800 148)" stroke="#69f8d7" stroke-width="1.6" stroke-linejoin="round">
+<path d="M-137 0v12l137 62 137 -62V0" fill="#0a3440"/>
+<path d="M0 62v12"/><path d="M0 -62L137 0 0 62 -137 0Z" fill="url(#surface)"/>
+</g><path d="M680 163l42 19m154 -5l26 -12" stroke="#69f8d7" stroke-width="3" stroke-dasharray="3 5"/>
+<path d="M800 101l103 47 -103 47 -103 -47Z" fill="none" stroke="#69f8d7" stroke-opacity=".6"/><g transform="translate(800 100)" stroke="#cbfff2" stroke-width="1.6" stroke-linejoin="round">
+<path d="M-137 0v12l137 62 137 -62V0" fill="#0a3440"/>
+<path d="M0 62v12"/><path d="M0 -62L137 0 0 62 -137 0Z" fill="url(#surface)"/>
+</g><path d="M680 115l42 19m154 -5l26 -12" stroke="#cbfff2" stroke-width="3" stroke-dasharray="3 5"/>
+<path d="M800 53l103 47 -103 47 -103 -47Z" fill="none" stroke="#cbfff2" stroke-opacity=".6"/><path d="M756 94l33 15 -14 12m19-3 32-15" stroke="#cbfff2" stroke-width="7" fill="none" transform="translate(2 -6)" />
+</svg>
