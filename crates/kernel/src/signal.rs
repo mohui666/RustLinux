@@ -1,4 +1,4 @@
-//! 0.11-style signal masks and handler frames. i386 libc supplies the
+//! Linux signal masks and handler frames. i386 libc supplies the
 //! restorer. For native handlers SIGRETURN restores a kernel-saved context.
 use crate::{
     arch::Frame,
@@ -7,7 +7,7 @@ use crate::{
 use shared::abi::*;
 const NOMASK: u32 = 1 << 30;
 const ONESHOT: u32 = 1 << 31;
-const UNBLOCKABLE: u32 = (1 << 8) | if V012 { 1 << 18 } else { 0 };
+const UNBLOCKABLE: u32 = (1 << 8) | (1 << 18);
 const STOP_MASK: u32 = 15 << 18;
 const CHILD: usize = 17;
 #[derive(Default, Clone, Copy)]
@@ -61,18 +61,16 @@ impl Task {
         if !(1..=32).contains(&sig) || matches!(self.state, State::Free | State::Zombie(_)) {
             return;
         }
-        if V012 {
-            if sig == 18 || sig == 9 {
-                self.signals.pending &= !STOP_MASK;
-                if matches!(self.state, State::Stopped(_)) {
-                    self.state = State::Ready;
-                }
-                if sig == 18 && self.signals.actions[17].handler == 0 {
-                    return;
-                }
-            } else if (19..=22).contains(&sig) {
-                self.signals.pending &= !(1 << 17);
+        if sig == 18 || sig == 9 {
+            self.signals.pending &= !STOP_MASK;
+            if matches!(self.state, State::Stopped(_)) {
+                self.state = State::Ready;
             }
+            if sig == 18 && self.signals.actions[17].handler == 0 {
+                return;
+            }
+        } else if (19..=22).contains(&sig) {
+            self.signals.pending &= !(1 << 17);
         }
         let a = self.signals.actions[sig - 1];
         if a.handler == 1 || (sig == CHILD && a.handler == 0) {
@@ -82,7 +80,7 @@ impl Task {
         if self.signals.next().is_some() && !matches!(self.state, State::Stopped(_)) {
             if matches!(self.state, State::Wait(_) | State::Io)
                 && sig != CHILD
-                && !(V012 && (19..=22).contains(&sig))
+                && !(19..=22).contains(&sig)
             {
                 self.tty_wait = None;
                 self.select_until = None;
@@ -147,7 +145,7 @@ impl Kernel<'_> {
                 Ok(old as usize)
             }
             SIGNAL | SIGACTION => {
-                if !(1..=32).contains(&a) || a == 9 || (V012 && a == 19) {
+                if !(1..=32).contains(&a) || a == 9 || a == 19 {
                     return Err(EINVAL);
                 }
                 let old = s.actions[a - 1];
@@ -236,7 +234,7 @@ impl Kernel<'_> {
             return Ok(());
         }
         if a.handler == 0 {
-            if V012 && (19..=22).contains(&sig) {
+            if (19..=22).contains(&sig) {
                 t.state = State::Stopped(sig);
                 let parent = t.ppid;
                 if let Some(p) = self.tasks.iter_mut().find(|p| p.pid == parent) {
@@ -249,18 +247,7 @@ impl Kernel<'_> {
                 }
                 return Ok(());
             }
-            let status = if !V012
-                && self.tasks[i].ppid != 0
-                && self
-                    .tasks
-                    .iter()
-                    .any(|x| x.pid == self.tasks[i].ppid && x.space.compat)
-            {
-                1i32 << (sig - 1)
-            } else {
-                sig as i32
-            };
-            return self.terminate(i, status);
+            return self.terminate(i, sig as i32);
         }
         if a.flags & ONESHOT != 0 {
             s.actions[sig - 1] = Action::default();

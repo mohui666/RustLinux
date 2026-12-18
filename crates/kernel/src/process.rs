@@ -89,9 +89,7 @@ pub struct Kernel<'a> {
 pub fn boot() -> Result<()> {
     let fs = disk::load()?;
     let mut mem = Memory::new();
-    if V012 {
-        mem.swap.start()?;
-    }
+    mem.swap.start()?;
     let legacy = fs.lookup(ROOT, "/etc/rustinit").ok();
     let executable = legacy.unwrap_or(fs.lookup(ROOT, "/bin/sh")?);
     let (space, frame) = elf::image(&fs, executable, &mut mem, &Args::shell())?;
@@ -133,14 +131,7 @@ pub fn boot() -> Result<()> {
     init.fds[..3].copy_from_slice(&[Some(0), Some(1), Some(1)]);
     init.space = space;
     init.frame = frame;
-    kernel.terminals[0].output(if V012 {
-        b"RustLinux | x86_64 | 16 MiB | 100 Hz\n"
-    } else {
-        b"RustLinux | x86_64 | 64 MiB | 100 Hz\n"
-    });
-    if V012 {
-        kernel.terminals[0].output(b"Linux 0.12 ABI\n");
-    }
+    kernel.terminals[0].output(b"RustLinux | x86_64 | 16 MiB | 100 Hz\n");
     if legacy.is_some() {
         init.name[..4].copy_from_slice(b"init");
         kernel.terminals[0].output(b"root: Minix v1 on fd1 | init: /etc/rustinit | i386 a.out\n");
@@ -232,7 +223,7 @@ impl Kernel<'_> {
                 self.current = next;
             }
             let i = self.current;
-            if V012 && self.mem.free_pages() < 120 {
+            if self.mem.free_pages() < 120 {
                 for j in 1..=SLOTS {
                     if self.tasks[(i + j) % SLOTS]
                         .space

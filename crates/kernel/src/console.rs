@@ -288,7 +288,7 @@ impl Console {
             match code {
                 56 => self.alt = true,
                 184 => self.alt = false,
-                59..=66 if shared::abi::V012 && self.alt => {
+                59..=66 if self.alt => {
                     self.switch = Some((code - 59) as usize);
                     return None;
                 }

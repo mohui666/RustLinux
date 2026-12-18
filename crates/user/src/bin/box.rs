@@ -156,11 +156,11 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
         },
         "wc" => wc(input(args.first())?)?,
         "ls" => ls(args.first().copied().unwrap_or("."))?,
-        "ln" if V012 && args.len() == 3 && args[0] == "-s" => {
+        "ln" if args.len() == 3 && args[0] == "-s" => {
             let dest = cstring(args[2])?;
             path_call(SYMLINK, args[1], dest.as_ptr() as usize)?;
         }
-        "readlink" if V012 && args.len() == 1 => {
+        "readlink" if args.len() == 1 => {
             let name = cstring(args[0])?;
             let mut buf = [0u8; MAX_PATH];
             let len = cvt(syscall(
@@ -172,7 +172,7 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
             write(1, &buf[..len])?;
             print!("\n");
         }
-        "hostname" if V012 && args.len() <= 1 => {
+        "hostname" if args.len() <= 1 => {
             if let Some(name) = args.first() {
                 cvt(syscall(SETHOSTNAME, name.as_ptr() as usize, name.len(), 0))?;
             } else {
@@ -186,7 +186,7 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
                 );
             }
         }
-        "groups" if V012 => {
+        "groups" => {
             let mut ids = [0u16; 32];
             let n = cvt(syscall(GETGROUPS, 32, ids.as_mut_ptr() as usize, 0))?;
             print!("{}", syscall(GETEGID, 0, 0, 0));
@@ -299,9 +299,9 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
             path_call(CHROOT, args[0], 0)?;
             exec(args[1], &args[1..])?;
         }
-        "test012" if V012 => verify::verify012()?,
-        "swaptest" if V012 => verify::swaptest()?,
-        "test011" => verify011()?,
+        "systest" => verify::system_interfaces()?,
+        "swaptest" => verify::swaptest()?,
+        "abitest" => verify::process_and_files()?,
 
         "sleep" if args.len() == 1 => {
             let duration = number(args[0])?.checked_mul(HZ).ok_or(EINVAL)?;
@@ -444,4 +444,3 @@ fn check() -> Result<()> {
 
 #[path = "../verify.rs"]
 mod verify;
-use verify::verify011;

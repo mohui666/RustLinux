@@ -32,7 +32,7 @@ impl Args {
             "HOME=/root",
             "PATH=/bin:/usr/bin:/etc",
             "TERM=console",
-            "PS1=linux011# ",
+            "PS1=linux# ",
         ] {
             a.offsets[a.total] = a.used;
             a.data[a.used..a.used + arg.len()].copy_from_slice(arg.as_bytes());

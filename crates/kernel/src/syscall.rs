@@ -31,13 +31,6 @@ impl Kernel<'_> {
         } else {
             (f.rax, f.rdi, f.rsi, f.rdx)
         };
-        // Several utilities on the archived root disk use the later
-        // oldlstat entry. Minix v1 here has no symbolic links.
-        let op = if !V012 && f.cs == 0x3b && op == 84 && self.fs.root_dev == crate::vfs::ROOT_FD {
-            STAT
-        } else {
-            op
-        };
         if f.cs == 0x3b && op >= SYSCALL_COUNT {
             if cfg!(feature = "trace") {
                 crate::arch::log(format_args!(
@@ -45,7 +38,7 @@ impl Kernel<'_> {
                     self.tasks[i].pid
                 ));
             }
-            // Linux 0.11 bad_sys_call. Native extensions use a separate ABI.
+            // Native extensions use a separate ABI.
             self.tasks[i].frame.rax = u32::MAX as usize;
             return;
         }
@@ -87,9 +80,6 @@ impl Kernel<'_> {
     }
     fn syscall(&mut self, op: usize, a: usize, b: usize, c: usize) -> Result<usize> {
         let i = self.current;
-        if !V012 && (72..87).contains(&op) {
-            return Err(ENOSYS);
-        }
         match op {
             SELECT => self.select(a),
             USELIB => self.uselib(a),
@@ -213,7 +203,7 @@ impl Kernel<'_> {
             )
             .map_err(|_| EIO)?;
         }
-        if V012 && op == MEMINFO {
+        if op == MEMINFO {
             writeln!(
                 out,
                 "swap: {} pages out, {} in",

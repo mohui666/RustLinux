@@ -1,4 +1,4 @@
-// As in 0.11, a task which slept retains half of its remaining budget
+// As in early Linux, a task which slept retains half of its remaining budget
 // on a refill. A tie goes to the last slot in the task table.
 #[derive(Clone, Copy, Default)]
 pub struct Budget {

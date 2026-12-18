@@ -201,21 +201,15 @@ impl Kernel<'_> {
             }
             UNAME => {
                 let mut data = [0u8; 45];
-                let strings = if V012 && t.space.compat {
-                    ["Linux", "", "0", "0.12", "i386"]
-                } else if V012 {
-                    ["RustLinux", "", "0.12", "0.3", "x86_64"]
-                } else if t.space.compat {
-                    ["linux .0", "nodename", "release ", "version ", "machine "]
+                let strings = if t.space.compat {
+                    ["Linux", "", "0", ABI_RELEASE, "i386"]
                 } else {
-                    ["RustLinux", "rust", "0.11", "0.2", "x86_64"]
+                    ["RustLinux", "", ABI_RELEASE, "0.3", "x86_64"]
                 };
                 for (slot, s) in data.as_chunks_mut::<9>().0.iter_mut().zip(strings) {
                     slot[..s.len()].copy_from_slice(s.as_bytes());
                 }
-                if V012 {
-                    data[9..18].copy_from_slice(&self.hostname);
-                }
+                data[9..18].copy_from_slice(&self.hostname);
                 t.space.write(&mut self.mem, a, &data)?;
             }
             _ => return Err(ENOSYS),

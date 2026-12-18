@@ -1,7 +1,6 @@
 use shared::{abi::*, fs::*};
 use std::{env, fs, process::ExitCode};
 
-use tools::newer;
 fn populate(fs: &mut Fs<'_>, sh: &[u8], commands: &[u8]) -> Result<()> {
     for dir in ["/bin", "/etc", "/tmp", "/home", "/dev", "/mnt"] {
         fs.create(ROOT, dir, DIR | 0o755)?;
@@ -35,25 +34,17 @@ fn populate(fs: &mut Fs<'_>, sh: &[u8], commands: &[u8]) -> Result<()> {
     for name in [
         "echo", "cat", "ls", "pwd", "mkdir", "rmdir", "rm", "ln", "cp", "touch", "ps", "sleep",
         "kill", "wc", "uname", "uptime", "free", "sync", "check", "yes", "head", "stat", "mount",
-        "umount", "chmod", "chown", "date", "id", "mknod", "chroot", "env", "test011",
+        "umount", "chmod", "chown", "date", "id", "mknod", "chroot", "env", "abitest", "hostname",
+        "readlink", "systest", "swaptest", "groups",
     ] {
         fs.link(ROOT, "/bin/box", &format!("/bin/{name}"))?;
     }
-    if newer() {
-        for name in ["hostname", "readlink", "test012", "swaptest", "groups"] {
-            fs.link(ROOT, "/bin/box", &format!("/bin/{name}"))?;
-        }
-        tools::terminals(fs)?;
-    }
+    tools::terminals(fs)?;
     let motd = fs.create(ROOT, "/etc/motd", FILE | 0o644)?;
     fs.write(
         motd,
         0,
-        if newer() {
-            b"RustLinux 0.12  |  x86_64  |  type help to begin\n"
-        } else {
-            b"RustLinux 0.11  |  x86_64  |  type help to begin\n"
-        },
+        format!("RustLinux {ABI_RELEASE}  |  x86_64  |  type help to begin\n").as_bytes(),
     )?;
     Ok(())
 }
@@ -82,16 +73,14 @@ fn run() -> std::io::Result<()> {
         std::path::Path::new(&argv[3]).with_file_name("floppy.img"),
         fd,
     )?;
-    if newer() {
-        use std::io::Write;
-        let mut swap = fs::File::create(std::path::Path::new(&argv[3]).with_file_name("swap.img"))?;
-        let mut map = [0u8; PAGE];
-        map[..SWAP_SLOTS / 8].fill(0xff);
-        map[0] &= !1;
-        map[PAGE - 10..].copy_from_slice(b"SWAP-SPACE");
-        swap.write_all(&map)?;
-        swap.set_len((SWAP_SLOTS * PAGE) as u64)?;
-    }
+    use std::io::Write;
+    let mut swap = fs::File::create(std::path::Path::new(&argv[3]).with_file_name("swap.img"))?;
+    let mut map = [0u8; PAGE];
+    map[..SWAP_SLOTS / 8].fill(0xff);
+    map[0] &= !1;
+    map[PAGE - 10..].copy_from_slice(b"SWAP-SPACE");
+    swap.write_all(&map)?;
+    swap.set_len((SWAP_SLOTS * PAGE) as u64)?;
     fs::write(&argv[3], disk)
 }
 fn main() -> ExitCode {

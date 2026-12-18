@@ -137,11 +137,10 @@ impl Kernel<'_> {
             let channel = match m.device {
                 0x500 => task.channel,
                 0x400 => self.active,
-                0x401..=0x408 if V012 => usize::from(m.device - 0x401),
-                0x440..=0x441 if V012 => usize::from(m.device - 0x440) + 8,
-                0x480..=0x483 if V012 => usize::from(m.device - 0x480) + 10,
-                0x4c0..=0x4c3 if V012 => usize::from(m.device - 0x4c0) + 14,
-                0x401..=0x402 => usize::from(m.device - 0x401) + 8,
+                0x401..=0x408 => usize::from(m.device - 0x401),
+                0x440..=0x441 => usize::from(m.device - 0x440) + 8,
+                0x480..=0x483 => usize::from(m.device - 0x480) + 10,
+                0x4c0..=0x4c3 => usize::from(m.device - 0x4c0) + 14,
                 _ => return Err(ENODEV),
             };
             if task.leader && !task.has_tty && flags & 0o400 == 0 {
@@ -265,8 +264,7 @@ impl Kernel<'_> {
             Kind::Console | Kind::Terminal(_, _) => {
                 let channel = f.kind.channel();
                 let tty = &mut self.terminals[channel];
-                if V012
-                    && task.space.compat
+                if task.space.compat
                     && task.has_tty
                     && task.channel == channel
                     && task.group != tty.pgrp
@@ -364,8 +362,7 @@ impl Kernel<'_> {
             Kind::Console | Kind::Terminal(_, _) => {
                 let channel = f.kind.channel();
                 let tty = &mut self.terminals[channel];
-                if V012
-                    && task.space.compat
+                if task.space.compat
                     && task.has_tty
                     && task.channel == channel
                     && task.group != tty.pgrp

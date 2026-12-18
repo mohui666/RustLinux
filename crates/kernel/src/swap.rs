@@ -1,4 +1,4 @@
-//! Secondary ATA master. Slot zero holds the Linux 0.12 swap bitmap.
+//! Secondary ATA master. Slot zero holds the Linux swap bitmap.
 //! The launcher provides a private snapshot, never a host device.
 use crate::arch::{in8, in16, out8, out16};
 use shared::abi::*;

@@ -9,3 +9,4 @@ jobs:
       - uses: actions/checkout@v6
       - run: ./scripts/check-layout
       - run: ./scripts/check-readme
+      - run: ./scripts/check-mainline

@@ -1,4 +1,4 @@
-//! Ring-3 checks for the Linux 0.11 calling convention and process state.
+//! Ring-3 checks for the Linux calling convention and process state.
 use core::sync::atomic::{AtomicUsize, Ordering};
 use user::*;
 static RECEIVED: AtomicUsize = AtomicUsize::new(0);
@@ -59,7 +59,7 @@ fn identity() -> Result<()> {
     Ok(())
 }
 fn files() -> Result<()> {
-    let p = c"/tmp/.probe011".as_ptr() as usize;
+    let p = c"/tmp/.abiprobe".as_ptr() as usize;
     let fd = cvt(syscall(OPEN, p, CREAT | EXCL | RDWR, 0o644))?;
     // The exclusive creation above reserves this pathname for the probe.
     close(cvt(syscall(SYS_CREAT, p, 0o600, 0))?)?;
@@ -114,7 +114,7 @@ fn files() -> Result<()> {
     print!("ok  fcntl / fstat / double indirect / termios\n");
     Ok(())
 }
-pub fn verify011() -> Result<()> {
+pub fn process_and_files() -> Result<()> {
     let mut now = 0u32;
     cvt(syscall(TIME, (&raw mut now) as usize, 0, 0))?;
     cvt(syscall(STIME, (&raw const now) as usize, 0, 0))?;
@@ -148,7 +148,7 @@ fn channel() -> Result<(usize, usize)> {
 }
 pub fn swaptest() -> Result<()> {
     // Three private heaps remain live until the parent has seen all three
-    // ready bytes. 4.5 MiB is larger than the 0.12 guest's frame pool.
+    // ready bytes. 4.5 MiB is larger than the guest's frame pool.
     let (ready, notify) = channel()?;
     let (gate, release) = channel()?;
     let mut pids = [0; 3];
@@ -201,7 +201,7 @@ pub fn swaptest() -> Result<()> {
     print!("ok  1152 private pages verified\n");
     Ok(())
 }
-pub fn verify012() -> Result<()> {
+pub fn system_interfaces() -> Result<()> {
     let pid = cvt(syscall(GETPID, 0, 0, 0))?;
     cvt(syscall(
         SIGNAL,
@@ -290,18 +290,18 @@ pub fn verify012() -> Result<()> {
     close(master)?;
     close(slave)?;
     print!("ok  select / pty\n");
-    let path = c"/tmp/lib012".as_ptr() as usize;
-    let link = c"/tmp/sym012".as_ptr() as usize;
+    let path = c"/tmp/libtmp".as_ptr() as usize;
+    let link = c"/tmp/symtmp".as_ptr() as usize;
     let fd = cvt(syscall(OPEN, path, CREAT | EXCL | RDWR, 0o600))?;
     cvt(syscall(LSEEK, fd, 1024, 0))?;
     write(fd, b"LIB")?;
     close(fd)?;
-    cvt(syscall(SYMLINK, c"lib012".as_ptr() as usize, link, 0))?;
+    cvt(syscall(SYMLINK, c"libtmp".as_ptr() as usize, link, 0))?;
     let mut stat = [0u8; 32];
     cvt(syscall(LSTAT, link, stat.as_mut_ptr() as usize, 0))?;
     let mut name = [0u8; 6];
     let n = cvt(syscall(READLINK, link, name.as_mut_ptr() as usize, 6))?;
-    if n != 6 || &name != b"lib012" || stat[5] & 0xf0 != 0xa0 {
+    if n != 6 || &name != b"libtmp" || stat[5] & 0xf0 != 0xa0 {
         return Err(EIO);
     }
     cvt(syscall(USELIB, link, 0, 0))?;

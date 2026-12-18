@@ -2,12 +2,12 @@
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/usr/local/opt/llvm/bin:$PATH"
-source scripts/version.sh
+out=target/images
 target=x86_64-unknown-none
 mkdir -p "$out"
 clang -target i386-none-elf -c crates/kernel/boot/bios.S -o $out/bios.o
 ld.lld -m elf_i386 --image-base=0 -Ttext=0x7c00 --oformat=binary -e boot $out/bios.o -o $out/bios.bin
-cargo build --locked --release --target "$target" -p kernel -p user ${version_flags[@]+"${version_flags[@]}"} ${BUILD_FLAGS:-}
+cargo build --locked --release --target "$target" -p kernel -p user ${BUILD_FLAGS:-}
 llvm-objcopy -O binary "target/$target/release/kernel" $out/kernel.bin
 test "$(wc -c < $out/bios.bin)" -eq 512
 test "$(wc -c < $out/kernel.bin)" -le 458752

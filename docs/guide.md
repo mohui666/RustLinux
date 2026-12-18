@@ -1,64 +1,15 @@
-# RustLinux 启动与兼容性指南
+# RustLinux 启动与验证指南
 
-[返回首页](../README.md) · [引导和系统调用对照](Linux-0.11.md) · [作业控制、终端和换页](Linux-0.12.md)
+[返回首页](../README.md) · [内核与系统调用](kernel.md) · [历史发布](https://github.com/mohui666/RustLinux/releases)
 
-用 Rust 重写 Linux 0.11 和 0.12 的内核功能。两个版本都能在 QEMU 从双软盘引导，运行历史根盘里的 32 位 Shell 和工具，也能启动原生 Rust 用户环境。
+主线只构建一个内核。默认启动 Rust 用户环境，`--legacy` 改用双软盘和历史 i386 用户程序。第一次运行请先[准备构建工具](#构建和验证)。
 
-| 版本 | Mac 入口 | 历史用户环境 | 原生 Rust 环境 |
+| 用户环境 | Mac 启动器 | 临时运行 | 保留文件 |
 | --- | --- | --- | --- |
-| 0.12 | [Linux-0.12.command](../scripts/macos/Linux-0.12.command) | `./run --012 --legacy` | `./run --012` |
-| 0.11 | [Linux-0.11.command](../scripts/macos/Linux-0.11.command) | `./run --legacy` | `./run` |
+| 原生 Rust | [RustLinux.command](../scripts/macos/RustLinux.command) | `./run --fresh` | `./run` |
+| 历史 i386 | [Legacy.command](../scripts/macos/Legacy.command) | `./run --legacy --fresh` | `./run --legacy` |
 
-## 启动 Linux 0.12 用户环境
-
-双击 [Linux-0.12.command](../scripts/macos/Linux-0.12.command)。首次启动会下载并校验历史根盘。看到 `#` 后逐行输入
-
-```sh
-echo RustLinux > /tmp/note
-ln -s note /tmp/link
-ls -l /tmp
-cat /tmp/link
-cat &
-jobs
-fg
-```
-
-最后一步把 cat 调回前台。按 Ctrl-Z 暂停，输入 `fg` 恢复，再按 Ctrl-C 结束。输入 `exit 99` 同步并关机。普通 `exit` 会重新登录。
-
-![0.12 历史 Shell 中的符号链接和作业控制](linux012.png)
-
-`./run --012 --legacy --gui` 打开 VGA 窗口。在 Shell 输入 `echo second > /dev/tty2`，再到 VGA 窗口按左 Alt-F2 查看第二屏，左 Alt-F1 返回。默认只有第一屏启动登录 Shell。
-
-`./run --012` 的原生 Shell 提供 `test012`、`swaptest` 和 `free`，可查看新增接口检查结果和实际换页计数。0.12 使用 16 MiB 客体内存、独立的 8 MiB 交换盘快照和 `disks/0.12/` 下的持久盘。加 `--fresh` 只在临时副本试用。详见 [0.12 功能和差异](Linux-0.12.md)。
-
-## Linux 0.11
-
-![QEMU 中运行历史根盘上的 Shell 和 a.out](linux011.png)
-
-### 启动 Linux 0.11 用户环境
-
-在已配置工具链的 Mac 上双击 [Linux-0.11.command](../scripts/macos/Linux-0.11.command)，或在项目目录运行 `./run --legacy`。首次启动下载并校验两份历史文件。看到 `[/usr/root]#` 后可依次输入
-
-```sh
-ls -l /bin
-cat hello.c
-./a.out
-cat /etc/rc | grep update
-sed s/world/Rust/ hello.c
-df
-vi /tmp/note
-```
-
-在 vi 里按 `i` 输入，按 Esc 后键入 `:wq` 并回车。用 `cat /tmp/note` 查看保存的内容。
-
-- `exit` 注销。PID 1 回收 Shell、同步文件系统并重新登录。
-- `exit 99` 同步并关机。这是为 QEMU 增加的退出方式。
-- `./run --legacy --fresh` 从干净的临时副本启动，退出后丢弃修改。
-- `./run --legacy --gui` 在 macOS 上显示 VGA 窗口，也可在终端操作。其他平台可设置 `RUSTLINUX_DISPLAY=gtk`。
-
-BIOS 从软驱 A 读入内核，Rust 的软驱驱动通过 ISA DMA 从软驱 B 读入根盘。Rust PID 1 先把 `/etc/rc` 接到旧版 `/bin/sh` 的标准输入，再创建会话、打开 `/dev/tty0`、启动登录 Shell。QEMU 使用单核 TCG、64 MiB 内存并关闭虚拟网卡。
-
-### 启动 0.11 原生 Rust 用户环境
+## 原生 Shell
 
 双击 [RustLinux.command](../scripts/macos/RustLinux.command) 或运行 `./run`。看到 `rl:/ $` 后输入
 
@@ -72,21 +23,51 @@ mount /dev/fd0 /mnt
 cat /mnt/hello
 umount /dev/fd0
 check
-test011
+abitest
+systest
+free
+swaptest
+free
 shutdown
 ```
 
-原生模式用 IDE 根盘及独立的 A 盘，支持 `mount /dev/ram /mnt`。用 `./run --fresh` 试用刚构建的用户程序。两种模式都可以用 `--no-build` 跳过构建。
+原生模式用 IDE 根盘及独立的 A 盘，支持 `mount /dev/ram /mnt`。用 `./run --fresh` 试用刚构建的用户程序。镜像构建完成后，两种用户环境都可以用 `--no-build` 跳过构建。
+
+`abitest` 验证进程、信号、权限和文件操作，`systest` 验证资源限制、伪终端、链接和库映射。`swaptest` 写入并读回 1,152 个私有页，可比较前后两次 `free` 的换页计数。
+
+## 历史 Shell
+
+双击 [Legacy.command](../scripts/macos/Legacy.command)。首次启动会下载并校验历史根盘。看到 `#` 后逐行输入
+
+```sh
+echo RustLinux > /tmp/note
+ln -s note /tmp/link
+ls -l /tmp
+cat /tmp/link
+cat &
+jobs
+fg
+```
+
+最后一步把 cat 调回前台。按 Ctrl-Z 暂停，输入 `fg` 恢复，再按 Ctrl-C 结束。输入 `exit 99` 同步并关机。普通 `exit` 会重新登录。
+
+![历史 Shell 中的符号链接和作业控制](jobs.png)
+
+`./run --legacy --gui` 打开 VGA 窗口。在 Shell 输入 `echo second > /dev/tty2`，再到 VGA 窗口按左 Alt-F2 查看第二屏，左 Alt-F1 返回。默认只有第一屏启动登录 Shell。
+
+## 持久盘和历史版本
+
+主线第一次持久启动时在 `disks/main/` 创建工作副本。重建内核保留已有磁盘和盘内程序。加 `--fresh` 使用新构建的临时快照，关机后丢弃修改。QEMU 使用 16 MiB 内存和 8 MiB 交换盘快照。
 
 | 文件 | 用途 |
 | --- | --- |
-| `disks/0.11/legacy.img` | 历史环境的可写 B 盘，1.44 MiB |
-| `disks/0.11/root.img` | 原生模式的可写 IDE 根盘，2 MiB |
-| `disks/0.11/floppy.img` | 原生模式的可写 A 盘，1.44 MiB |
+| `disks/main/root.img` | 原生 IDE 根盘 |
+| `disks/main/floppy.img` | 原生 A 盘 |
+| `disks/main/legacy.img` | 历史 B 盘 |
+| `target/images/` | 构建镜像、临时测试盘和串口日志 |
 | `target/reference/` | 校验过的下载缓存 |
-| `target/` 下的镜像 | 构建产物及测试副本 |
 
-持久盘只在首次启动时创建。重新构建内核会保留已有用户文件和盘内的程序。旧版 `disks/root.img` 保留在原处。需要重建某张持久盘时，先关机并把该盘移到备份位置。
+旧的 `disks/0.11/`、`disks/0.12/` 和 `disks/root.img` 保持原样。主线不自动读取或迁移它们。需要复现旧系统时，使用对应的 [v0.11.0](https://github.com/mohui666/RustLinux/releases/tag/v0.11.0) 或 [v0.12.0](https://github.com/mohui666/RustLinux/releases/tag/v0.12.0) 源码和随附说明。先关机并备份，使用磁盘副本。旧版启动参数已移除。
 
 ## 文件放在哪里
 
@@ -101,22 +82,16 @@ shutdown
 
 | 命令 | 核对内容 |
 | --- | --- |
-| `make test012` | 0.12 原生三次启动、87 个调用号、换页读回、软盘和链接持久化 |
-| `make test-legacy012` | 0.12 历史 Shell、符号链接、作业控制及重新登录 |
-| `make test-all` | 顺序运行两个版本的全部检查 |
-| `make test` | 格式、Clippy、宿主机测试和三次 QEMU 启动。核对用户态行为、系统调用返回、硬盘和软盘跨启动读写 |
-| `make test-legacy` | 双软盘引导、历史 i386 程序、管道、文件操作、脚本解释器和登录重启 |
+| `make test` | 主线规则、格式、Clippy、宿主单元测试、三次原生 QEMU 启动与系统调用覆盖 |
+| `make test-legacy` | 历史 i386 登录、管道、软硬链接、脚本、作业控制和重新登录 |
+| `make test-all` | 串行运行以上两组测试 |
 
-0.12 串口记录在 `target/012/boot-0.log` 至 `target/012/boot-3.log`。0.11 串口记录在 `target/boot-0.log` 至 `target/boot-3.log`。两套测试各自使用临时磁盘，顺序运行。原生测试启用 `coverage`，把实际执行的调用号分为成功路径和 `ENOSYS` 两组。编号 0 到 71 中，59 个有实现，13 个沿用原版错误返回。完整调用表和实现差异见 [Linux 0.11 对照表](Linux-0.11.md)。
+历史环境日志在 `target/images/boot-0.log`，原生启动日志为同目录下的 `boot-1.log` 至 `boot-3.log`。测试使用独立磁盘。系统调用范围与实测差异见[内核对照表](kernel.md)。
 
 ## 来源
 
-0.12 使用 [Linux 0.12 源码](https://www.kernel.org/pub/linux/kernel/Historic/old-versions/linux-0.12.tar.gz) 作参考，启动时使用 [OldLinux 0.12 根盘](https://mirror.math.princeton.edu/pub/oldlinux/Linux.old/Linux-0.12/images/)。校验值见 [0.12 对照表](Linux-0.12.md)。
-
-0.11 内核参考 [Linux 0.11 源码包](https://www.kernel.org/pub/linux/kernel/Historic/old-versions/linux-0.11.tar.gz)，SHA-256 为 `660997a6b1f03ee5aadce0ac806ffa653dedf1dea6d82c6731f9c9ddf0092673`。
-
-[启动脚本](../scripts/legacy.sh) 从 Princeton OldLinux 镜像下载 [rootimage-0.11.Z](https://mirror.math.princeton.edu/pub/oldlinux/Linux.old/Linux-0.11/images/) 和 [sed.Z](https://mirror.math.princeton.edu/pub/oldlinux/Linux.old/Linux-0.11/binaries/usr.bin/)，校验解压后的 SHA-256。该根盘含后期整理过的程序。盘内 sed 的代码段有连续空块，[镜像工具](../crates/tools/src/bin/legacy.rs) 在工作副本中换入同一归档单独发布的 sed，加入 `/etc/rustinit`，保留下载原件。仓库不包含这些第三方二进制文件。
+[下载脚本](../scripts/legacy.sh) 从 Princeton OldLinux 镜像获取历史根盘并核验 SHA-256。[镜像工具](../crates/tools/src/bin/legacy.rs) 只修改工作副本。原版内核和根盘来源见[参考文件](kernel.md#参考文件)。
 
 ## 许可证
 
-RustLinux 的原创代码和文档采用 [MIT 许可证](../LICENSE)。启动脚本下载的历史根盘和第三方程序沿用各自的许可条款。
+RustLinux 的原创代码和文档采用 [MIT 许可证](../LICENSE)。历史根盘和第三方程序沿用各自的许可条款。

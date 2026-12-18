@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Catch version selectors without blocking ABI metadata or pinned root images.
+set -eu
+cd "$(dirname "$0")/.."
+export LC_ALL=C
+for entry in scripts/macos/*.command; do
+    if [[ ${entry##*/} == *[0-9]* ]]; then
+        echo "Use a boot environment name for $entry (see AGENTS.md)" >&2
+        exit 1
+    fi
+done
+selector='RUSTLINUX_VERSION|(^|[^[:alnum:]_])(v[0-9]{3,}|(test|run)(-legacy)?[0-9]{3,})([^[:alnum:]_]|$)|--[0-9]{3,}|shared/v[0-9]|(target|disks)/[0-9]+([.][0-9]+)*(/|$)'
+if grep -rinE -- "$selector" Cargo.toml Makefile run scripts/*.sh scripts/macos crates; then
+    echo 'Keep release-specific selectors in historical tags. See AGENTS.md.' >&2
+    exit 1
+else
+    status=$?
+    [[ $status == 1 ]] || exit "$status"
+fi

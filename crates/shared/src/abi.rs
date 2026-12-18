@@ -1,4 +1,4 @@
-// Linux 0.11 syscall numbers, shared by i386 and native x86_64 programs.
+// Linux syscall numbers, shared by i386 and native x86_64 programs.
 // Numbers 100 and above are private to the native ABI.
 pub const SETUP: usize = 0;
 pub const EXIT: usize = 1;
@@ -73,8 +73,6 @@ pub const SSETMASK: usize = 69;
 pub const SETREUID: usize = 70;
 pub const SETREGID: usize = 71;
 
-pub const V012: bool = cfg!(feature = "v012");
-pub const SYSCALL_COUNT: usize = if V012 { 87 } else { 72 };
 pub const SIGSUSPEND: usize = 72;
 pub const SIGPENDING: usize = 73;
 pub const SETHOSTNAME: usize = 74;
@@ -90,6 +88,8 @@ pub const SYMLINK: usize = 83;
 pub const LSTAT: usize = 84;
 pub const READLINK: usize = 85;
 pub const USELIB: usize = 86;
+pub const SYSCALL_COUNT: usize = USELIB + 1;
+pub const ABI_RELEASE: &str = "0.12";
 pub const ELOOP: isize = -40;
 pub const GETCWD: usize = 100;
 pub const TASKS: usize = 101;

@@ -5,7 +5,7 @@ use core::ptr;
 use shared::abi::*;
 
 const FIRST: usize = 12 << 20;
-const COUNT: usize = (((if V012 { 16 } else { 64 }) << 20) - FIRST) / PAGE;
+const COUNT: usize = ((16 << 20) - FIRST) / PAGE;
 const SWAPPED: usize = 1 << 11;
 const VALID: usize = 1;
 const WRITE: usize = 2;
@@ -18,7 +18,7 @@ const NX: usize = 1 << 63;
 const ADDR: usize = 0x000f_ffff_ffff_f000;
 pub const STACK: usize = USER_END - 48 * PAGE;
 pub const COMPAT_END: usize = 64 << 20;
-pub const COMPAT_STACK: usize = if V012 { LIBRARY_OFFSET } else { COMPAT_END };
+pub const COMPAT_STACK: usize = LIBRARY_OFFSET;
 
 #[derive(Clone, Copy)]
 pub enum Access {
@@ -257,8 +257,7 @@ impl Space {
         Ok(end)
     }
     pub fn is_library(&self, va: usize) -> bool {
-        V012 && self.library != 0
-            && (self.base() + LIBRARY_OFFSET..self.base() + COMPAT_END).contains(&va)
+        self.library != 0 && (self.base() + LIBRARY_OFFSET..self.base() + COMPAT_END).contains(&va)
     }
     pub fn replace_library(&mut self, mem: &mut Memory, n: u16) -> u16 {
         for j in LIBRARY_OFFSET / (PAGE * 512)..32 {

@@ -286,9 +286,9 @@ impl Kernel<'_> {
                 continue;
             }
             if flags[12] & 1 != 0
-                && (b == flags[17] || b == flags[18] || (V012 && b == flags[27] && b != 0))
+                && (b == flags[17] || b == flags[18] || (b == flags[27] && b != 0))
             {
-                let group = if V012 && tty.pgrp > 1 {
+                let group = if tty.pgrp > 1 {
                     tty.pgrp
                 } else if let State::Wait(pid) = self.tasks[0].state {
                     self.tasks

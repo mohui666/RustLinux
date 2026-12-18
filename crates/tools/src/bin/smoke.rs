@@ -9,14 +9,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tools::newer;
+use shared::abi::{ABI_RELEASE, SYSCALL_COUNT};
 fn out(file: &str) -> String {
-    let dir = tools::output_dir();
-    format!("{dir}/{file}")
+    format!("{}/{file}", tools::IMAGES)
 }
-fn login() -> &'static str {
-    if newer() { "# " } else { "[/usr/root]# " }
-}
+const LOGIN: &str = "# ";
 const PROMPT: &str = " $ ";
 const TIMEOUT: Duration = Duration::from_secs(12);
 struct Guest {
@@ -89,7 +86,7 @@ impl Guest {
             log,
         };
         if number == 0 {
-            let banner = g.until(login())?;
+            let banner = g.until(LOGIN)?;
             ensure!(
                 banner.contains(" Ok.") && banner.contains("i386 a.out"),
                 "rc or login missing"
@@ -188,41 +185,28 @@ impl Drop for Guest {
 }
 fn legacy() -> io::Result<()> {
     let mut g = Guest::boot(0)?;
-    let checks: &[(&str, &str)] = if newer() {
-        &[
-            ("ls /bin", "mkswap"),
-            ("cat /etc/rc | grep update", "/etc/update &"),
-            ("echo linux012 > /tmp/sample", ""),
-            ("ln -s sample /tmp/sym", ""),
-            ("ls -l /tmp", "sym -> sample"),
-            ("cat /tmp/sym", "linux012"),
-            ("rm /tmp/sym", ""),
-            ("sed s/linux/Rust/ /tmp/sample", "Rust012"),
-            ("cat &", "[1]"),
-            ("jobs", "Stopped"),
-        ]
-    } else {
-        &[
-            ("ls -l /bin", "205828"),
-            ("./a.out", "Hello, world!"),
-            ("df", "/dev/fd1"),
-            ("cp hello.c /tmp/source", ""),
-            ("ln /tmp/source /tmp/copy", ""),
-            ("sed s/world/Rust/ /tmp/copy", "Hello, Rust!"),
-            ("du /usr/root", "/usr/root/"),
-            ("cat /etc/rc | grep update", "/etc/update &"),
-            ("echo legacy > /tmp/proof", ""),
-            ("cat /tmp/proof", "legacy"),
-            (r"echo '#'\!'/bin/sh' > /tmp/script", ""),
-            ("echo 'echo script-ok' >> /tmp/script", ""),
-            ("chmod 755 /tmp/script", ""),
-            ("/tmp/script", "script-ok"),
-            ("exit", "restarting"),
-        ]
-    };
+    let checks = &[
+        ("ls /bin", "mkswap"),
+        ("cat /etc/rc | grep update", "/etc/update &"),
+        ("echo linux-main > /tmp/sample", ""),
+        ("ln -s sample /tmp/sym", ""),
+        ("ls -l /tmp", "sym -> sample"),
+        ("cat /tmp/sym", "linux-main"),
+        ("rm /tmp/sym", ""),
+        ("sed s/linux/Rust/ /tmp/sample", "Rust-main"),
+        ("cp /tmp/sample /tmp/copy", ""),
+        ("ln /tmp/copy /tmp/hard", ""),
+        ("cat /tmp/hard", "linux-main"),
+        (r"echo '#'\!'/bin/sh' > /tmp/script", ""),
+        ("echo 'echo script-ok' >> /tmp/script", ""),
+        ("chmod 755 /tmp/script", ""),
+        ("/tmp/script", "script-ok"),
+        ("cat &", "[1]"),
+        ("jobs", "Stopped"),
+    ];
     for &(cmd, want) in checks {
         writeln!(g.input, "{cmd}")?;
-        let output = g.until(login())?;
+        let output = g.until(LOGIN)?;
         if cmd == "cat &" {
             thread::sleep(Duration::from_millis(120));
         }
@@ -232,32 +216,22 @@ fn legacy() -> io::Result<()> {
             .1;
         ensure!(body.contains(want) && !body.contains("ENOSYS"), output)?;
     }
-    if newer() {
-        writeln!(g.input, "fg")?;
-        g.until("cat\n")?;
-        writeln!(g.input, "job-control")?;
-        g.until("job-control\njob-control\n")?;
-        g.input.write_all(&[26])?;
-        let stop = g.until(login())?;
-        ensure!(stop.contains("Stopped"), stop)?;
-        writeln!(g.input, "fg")?;
-        g.until("cat\n")?;
-        g.input.write_all(&[3])?;
-        g.until(login())?;
-        writeln!(g.input, "exit")?;
-        ensure!(g.until(login())?.contains("restarting"), "no respawn")?;
-    }
+    writeln!(g.input, "fg")?;
+    g.until("cat\n")?;
+    writeln!(g.input, "job-control")?;
+    g.until("job-control\njob-control\n")?;
+    g.input.write_all(&[26])?;
+    let stop = g.until(LOGIN)?;
+    ensure!(stop.contains("Stopped"), stop)?;
+    writeln!(g.input, "fg")?;
+    g.until("cat\n")?;
+    g.input.write_all(&[3])?;
+    g.until(LOGIN)?;
+    writeln!(g.input, "exit")?;
+    ensure!(g.until(LOGIN)?.contains("restarting"), "no respawn")?;
     writeln!(g.input, "exit 99")?;
     g.finish()?;
-    if newer() {
-        println!(
-            "ok: 0.12 floppy login, symlinks, pipelines, jobs, fg, Ctrl-Z, Ctrl-C and respawn"
-        );
-    } else {
-        println!(
-            "ok: dual floppy boot, i386 login, a.out, ls/cp/ln/sed/du/df/cat/grep, shebang and respawn"
-        );
-    }
+    println!("ok: i386 login, links, shebang, pipelines, jobs, fg, Ctrl-Z, Ctrl-C and respawn");
     Ok(())
 }
 fn coverage() -> io::Result<()> {
@@ -276,7 +250,7 @@ fn coverage() -> io::Result<()> {
     let expected = [17, 26, 31, 32, 35, 38, 44, 51, 52, 53, 56, 58, 62]
         .iter()
         .fold(0u128, |n, i| n | (1u128 << i));
-    let total = if newer() { 87 } else { 72 };
+    let total = SYSCALL_COUNT;
     let missing: Vec<_> = (0..total)
         .filter(|i| (success | stubs) & (1u128 << i) == 0)
         .collect();
@@ -307,7 +281,7 @@ fn main() -> io::Result<()> {
     )?;
     println!("ok: ring 3, COW, preemption, waitpid, syscall pointers, dup, pipe EOF");
     g.verify_output(
-        "test011",
+        "abitest",
         concat!(
             "ok  signal return / mask / alarm / pause\n",
             "ok  credentials / permissions / process group / times\n",
@@ -316,42 +290,37 @@ fn main() -> io::Result<()> {
         ),
     )?;
     g.verify_output("umask", "022\n")?;
-    if newer() {
-        g.verify_output("uname", "RustLinux 0.12 x86_64\n")?;
-        g.verify_output("hostname rust12", "")?;
-        g.verify_output("hostname", "rust12\n")?;
-        g.verify_output(
-            "test012",
-            concat!(
-                "ok  sigsuspend / groups / limits / rusage / timeval\n",
-                "ok  select / pty\n",
-                "ok  symlink / lstat / readlink / uselib\n"
-            ),
-        )?;
-        g.verify_output("ln -s /tmp/cycle /tmp/cycle", "")?;
-        g.verify_output("cat /tmp/cycle", "cat: too many symbolic links\n")?;
-        g.verify_output("rm /tmp/cycle", "")?;
-        g.verify_output("ln -s /etc/motd /home/banner", "")?;
-        let before = g.command("free")?;
-        g.verify_output("swaptest", "ok  1152 private pages verified\n")?;
-        let after = g.command("free")?;
-        ensure!(
-            before.split_whitespace().next() == after.split_whitespace().next(),
-            "swap leaked frames"
-        )?;
-        ensure!(
-            after.contains("swap: ")
-                && !after.contains("swap: 0 pages")
-                && !after.contains(", 0 in"),
-            after
-        )?;
-        println!(
-            "ok: 0.12 signals, time, limits, pty, select, library, links, {}",
-            after.lines().last().unwrap_or("")
-        );
-    } else {
-        g.verify_output("uname", "RustLinux 0.11 x86_64\n")?;
-    }
+    g.verify_output("uname", &format!("RustLinux {ABI_RELEASE} x86_64\n"))?;
+    g.verify_output("hostname rust12", "")?;
+    g.verify_output("hostname", "rust12\n")?;
+    g.verify_output(
+        "systest",
+        concat!(
+            "ok  sigsuspend / groups / limits / rusage / timeval\n",
+            "ok  select / pty\n",
+            "ok  symlink / lstat / readlink / uselib\n"
+        ),
+    )?;
+    g.verify_output("ln -s /tmp/cycle /tmp/cycle", "")?;
+    g.verify_output("cat /tmp/cycle", "cat: too many symbolic links\n")?;
+    g.verify_output("rm /tmp/cycle", "")?;
+    g.verify_output("ln -s /etc/motd /home/banner", "")?;
+    let before = g.command("free")?;
+    g.verify_output("swaptest", "ok  1152 private pages verified\n")?;
+    let after = g.command("free")?;
+    ensure!(
+        before.split_whitespace().next() == after.split_whitespace().next(),
+        "swap leaked frames"
+    )?;
+    ensure!(
+        after.contains("swap: ") && !after.contains("swap: 0 pages") && !after.contains(", 0 in"),
+        after
+    )?;
+    println!(
+        "ok: signals, time, limits, pty, select, library, links, {}",
+        after.lines().last().unwrap_or("")
+    );
+
     g.verify_output("chroot / /bin/pwd", "/\n")?;
     g.verify_output("mknod /tmp/null c 1 3", "")?;
     g.verify_output("echo discard > /tmp/null", "")?;
@@ -418,14 +387,12 @@ fn main() -> io::Result<()> {
     g.shutdown()?;
     println!("ok: 72 successive execs without losing free frames; clean shutdown");
     let mut g = Guest::boot(2)?;
-    if newer() {
-        g.verify_output("readlink /home/banner", "/etc/motd\n")?;
-        g.verify_output(
-            "cat /home/banner",
-            "RustLinux 0.12  |  x86_64  |  type help to begin\n",
-        )?;
-        g.verify_output("rm /home/banner", "")?;
-    }
+    g.verify_output("readlink /home/banner", "/etc/motd\n")?;
+    g.verify_output(
+        "cat /home/banner",
+        &format!("RustLinux {ABI_RELEASE}  |  x86_64  |  type help to begin\n"),
+    )?;
+    g.verify_output("rm /home/banner", "")?;
     g.verify_output("mount /dev/fd0 /mnt", "")?;
     g.verify_output("cat /mnt/proof", "disk\n")?;
     g.verify_output("umount /dev/fd0", "")?;

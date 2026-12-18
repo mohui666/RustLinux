@@ -5,7 +5,8 @@ use user::*;
 
 const HELP: &str = "RustLinux shell\n\
   cd  help  wait  exit  shutdown  umask\n\
-  id  date  env  chmod  chown  chroot  mount  umount  mknod  test011\n\
+  id  date  env  chmod  chown  chroot  mount  umount  mknod  abitest\n\
+  ln -s  readlink  hostname  groups  systest  swaptest  fg PID  bg PID\n\
   ls  pwd  mkdir  rmdir  touch  stat  cat  cp  ln  rm  sync\n\
   echo  wc  head  yes  ps  kill  sleep  uptime  free  uname  check\n\
   Pipes |   Redirect < > >>   Background &   Recall Up   Stop Ctrl-C\n\
@@ -71,13 +72,8 @@ fn builtin(cmd: &Command<'_>) -> Result<bool> {
                 print!("{old:03o}\n");
             }
         }
-        "help" => {
-            print!("{HELP}");
-            if V012 {
-                print!("  ln -s  readlink  hostname  groups  test012  swaptest  fg PID  bg PID\n");
-            }
-        }
-        "fg" | "bg" if V012 && cmd.count == 2 => {
+        "help" => print!("{HELP}"),
+        "fg" | "bg" if cmd.count == 2 => {
             let pid = cmd.args[1].parse::<usize>().map_err(|_| EINVAL)?;
             if pid < 2 || pid > i32::MAX as usize {
                 return Err(EINVAL);
@@ -158,8 +154,8 @@ fn execute(p: &Pipeline<'_>) -> Result<()> {
         cvt(syscall(SLEEP, 1, 0, 0))?;
     } else {
         for &pid in &pids[..p.count] {
-            let (_, status) = wait(pid, if V012 { 2 } else { 0 })?;
-            if V012 && status & 255 == 127 {
+            let (_, status) = wait(pid, 2)?;
+            if status & 255 == 127 {
                 print!("[{pid}] stopped\n");
                 continue;
             }

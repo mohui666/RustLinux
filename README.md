@@ -4,7 +4,7 @@
   <a href="docs/guide.md"><b>启动指南</b></a> ·
   <a href="docs/guide.md#构建和验证"><b>兼容性验证</b></a> ·
   <a href="crates/kernel/src">内核源码</a> ·
-  <a href="https://github.com/mohui666/RustLinux/tags">版本记录</a> ·
+  <a href="https://github.com/mohui666/RustLinux/releases">历史发布</a> ·
   <a href="LICENSE">MIT</a>
 </p>
 
@@ -27,7 +27,7 @@ rl:/ $ cat /home/note | wc
 rl:/ $ shutdown
 ```
 
-`--fresh` 使用临时根盘。想保留文件，改用 `./run`。重新编译内核会保留已有的持久盘。
+`--fresh` 使用临时根盘。想保留文件，改用 `./run`。主线持久盘保存在 `disks/main/`。历史版本的磁盘留在原目录。
 
 ## 换一套用户环境
 
@@ -36,7 +36,7 @@ rl:/ $ shutdown
 | `./run --fresh` | 在原生 Shell 里试用管道、进程和挂载，输入 `shutdown` 关机。 |
 | `./run --legacy --fresh` | 从双软盘引导，运行历史根盘里的程序，输入 `exit 99` 关机。 |
 
-首次启动历史环境会下载并校验根盘。macOS 可追加 `--gui` 打开 VGA 窗口。各代系统的启动参数、实际截图、功能差异和磁盘位置见[启动指南](docs/guide.md)。
+首次启动历史环境会下载并校验根盘。macOS 可追加 `--gui` 打开 VGA 窗口。两种用户环境共用同一内核。启动参数、实际截图和磁盘位置见[启动指南](docs/guide.md)。
 
 ## 跟着一条命令读内核
 
@@ -51,7 +51,7 @@ rl:/ $ shutdown
 
 ## 验证与扩展
 
-`make test` 运行宿主机检查和 QEMU 启动测试，`make test-all` 还会覆盖不同历史环境及跨重启读写。测试使用独立磁盘。已实现的系统调用和已知差异见[兼容性记录](docs/guide.md#构建和验证)。
+`make test` 运行宿主机检查和 QEMU 启动测试，`make test-all` 还会验证历史用户环境中的作业控制和文件操作。测试使用独立磁盘。已实现的系统调用和已知差异见[兼容性记录](docs/guide.md#构建和验证)。
 
 想在 Shell 里编译 C 程序，可以从 [RustCC](https://github.com/mohui666/RustCC) 运行 `./scripts/guest`，启动带有编译器和示例源码的临时系统。
 

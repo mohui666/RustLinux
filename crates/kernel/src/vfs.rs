@@ -20,7 +20,7 @@ struct Mount {
     readonly: bool,
 }
 // Minix v1 stores only mtime on disk. Cache the other two timestamps
-// separately, as in the 32 resident inodes of the 0.11 kernel.
+// separately, as in the 32 resident inodes of early Linux.
 #[derive(Clone, Copy, Default)]
 pub struct Times {
     inode: u16,
@@ -212,10 +212,7 @@ impl Kernel<'_> {
             t.id.permit(self.fs.meta(n)?, 1)?;
             let parent = n;
             n = self.fs.step(n, part, t.root)?;
-            if V012
-                && (matches!(last, FinalLink::Follow)
-                    || parts.peek().is_some()
-                    || path.ends_with('/'))
+            if (matches!(last, FinalLink::Follow) || parts.peek().is_some() || path.ends_with('/'))
                 && self.fs.meta(n)?.mode & 0xf000 == LINK_MODE
             {
                 *links = links.checked_sub(1).ok_or(ELOOP)?;
