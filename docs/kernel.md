@@ -14,12 +14,14 @@ RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进�
 
 [入口汇编](../crates/kernel/src/entry.S) 通过 `syscall` 接收六个参数。RAX 传递调用号和返回值，寄存器顺序为 RDI、RSI、RDX、R10、R8、R9。处理器将返回地址和标志存入 RCX、R11，内核切换到受保护的栈，构造与中断一致的返回帧，再通过 `iretq` 返回。当前入口的栈暂存区仅适用于单核。
 
+[程序加载器](../crates/kernel/src/elf.rs) 识别原生 x86-64 的 ET_EXEC 和位置无关的 ET_DYN。用户栈按 16 字节对齐，启动参数包括 argc、argv、envp 和[辅助向量](https://man7.org/linux/man-pages/man3/getauxval.3.html)。PIE 和解释器使用独立随机装载地址。存在 PT_INTERP 时，先用进程的根目录、工作目录和执行权限解析解释器，再在新的地址空间里装载两个映像。初始 RIP 指向解释器，AT_ENTRY 保留主程序入口，AT_BASE 传递解释器基址。装载错误不替换旧进程。动态依赖库的查找、重定位由用户态加载器完成。默认根盘不附带 Linux 发行版的动态库。
+
 [分派器](../crates/kernel/src/syscall.rs) 采用 [Linux 6.18 的 x86-64 编号](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/arch/x86/entry/syscalls/syscall_64.tbl?h=linux-6.18.y)。映射、文件元数据、套接字和 `select` 使用原生寄存器和长整型布局。RustLinux 专用服务位于 `0x10000` 起的独立范围。未知调用返回 `ENOSYS`。
 
 [回归程序](../crates/tools/src/bin/smoke.rs) 合并三次启动的结果，核对 `NATIVE_CALLS` 里的每个调用号是否成功执行或取得规定的中断结果。它只统计走过的路径。信号、资源限制、调试接口、文件系统和进程模型仍有语义差异。以下各节记录实际能力和限制。
 
-- [进程表](../crates/kernel/src/process.rs) 允许 64 个槽位，每进程 20 个描述符。支持抢占调度、fork、exec、wait、进程组、前台作业、clone 和退出回收。
-- [信号](../crates/kernel/src/signal.rs) 包含掩码、用户处理函数、信号返回及间隔计时器。[调试接口](../crates/kernel/src/debug.rs) 面向受控子进程，并处理长模式下的权限和描述符操作。
+- [进程表](../crates/kernel/src/process.rs) 允许 64 个槽位，每进程最多 32 个描述符。支持抢占调度、fork、exec、wait、进程组、前台作业、clone 和退出回收。
+- [信号](../crates/kernel/src/signal.rs) 使用 64 位掩码、进程和线程待处理队列、备用栈及原生信号帧，保存通用与浮点寄存器。[调试接口](../crates/kernel/src/debug.rs) 面向受控子进程，并处理长模式下的权限和描述符操作。
 - [System V IPC](../crates/kernel/src/ipc.rs) 通过独立系统调用提供信号量组、消息队列和共享内存。标识符含代次，进程退出时处理 SEM_UNDO。消息类型与共享内存地址使用完整的 64 位。控制块按原生 x86-64 布局传递，未实现全部控制命令与命名空间。
 - [模块](../crates/kernel/src/modules.rs) 为可信的客体管理员提供四个 16 KiB 模块槽和原生入口，支持创建、初始化、符号查询及卸载。模块运行在内核权限，只用于可信代码的实验。
 
@@ -29,13 +31,15 @@ RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进�
 
 [ext2 读写器](../crates/shared/src/fs.rs) 与镜像制作工具共享表示，采用[单块组布局](https://www.nongnu.org/ext2-doc/ext2.html)。根盘为 128 MiB，块长 4 KiB，共 4096 个 inode。启动时读取块位图以及已分配的块。写入时用脏位图跟踪变化，刷盘只提交改过的块。目录项用变长记录，文件支持直接块、一级和二级间接块、稀疏区间、截断、硬链接及符号链接。名称最多 255 字节，系统路径缓冲区为 512 字节。仅挂载受支持的几何布局。没有日志恢复和多块组支持。
 
-[procfs](../crates/kernel/src/procfs.rs) 按读取时状态生成只读内容。用 `cat /proc/self/status` 查看调用者，用 `cat /proc/meminfo` 观察内存或交换，用 `ls /proc/net` 查找网络表。
+[按目录描述符访问文件](../crates/kernel/src/io/at.rs)的路径遍历支持 openat2 解析限制、符号链接、挂载点和根目录边界。文件信息可用 statx 或 fstat 读取。事件等待使用 [poll、epoll、eventfd 和 timerfd](../crates/kernel/src/io/events.rs)。
+
+[procfs](../crates/kernel/src/procfs.rs) 按读取时状态生成只读内容，提供 task、fd、fdinfo、maps、cmdline、exe、cwd 和 root 等条目。用 `cat /proc/self/status` 查看调用者，用 `cat /proc/meminfo` 观察内存或交换，用 `ls /proc/net` 查找网络表。
 
 ## 网络数据路径
 
 `/bin/box` → [用户套接字接口](../crates/user/src/net.rs) → [原生套接字调用与文件描述符适配](../crates/kernel/src/net.rs) → [RustNet](https://github.com/mohui666/RustNet) → [VirtIO Net](../crates/kernel/src/nic.rs)。
 
-RustLinux 负责校验地址、描述符生命周期、阻塞唤醒、select、时钟和网卡。独立协议栈负责本地套接字、回环、ARP、IPv4、ICMP、UDP 和 TCP。内核分配 24 个网络槽和 16 个本地槽。TCP 支持监听、主动连接、重传与关闭，一个连接同一时间保留一个未确认段。使用静态 IPv4 地址，未实现 DHCP、IPv6、完整拥塞控制和发送端分片。
+RustLinux 负责校验地址、描述符生命周期、阻塞唤醒、就绪通知、时钟和网卡。内核把 sendmsg、recvmsg 和批量收发的用户向量转换为协议栈的字节缓冲区，维护本地地址命名空间和对端身份。独立协议栈负责本地套接字、回环、ARP、IPv4、ICMP、UDP 和 TCP。内核分配 24 个网络槽和 16 个本地槽。TCP 支持监听、主动连接、重传与关闭，一个连接同一时间保留一个未确认段。使用静态 IPv4 地址，未实现 DHCP、IPv6、完整拥塞控制和发送端分片。
 
 [验收流程](guide.md#构建和验证) 同时覆盖用户态网络自测、宿主主动连接、客体主动连接和无网卡启动。图形回归通过 QMP 逐键输入、切换虚拟终端和点击窗口按钮，检查文字区恢复、关机标记及退出码。
 

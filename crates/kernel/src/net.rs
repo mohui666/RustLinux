@@ -1,5 +1,15 @@
 //! Native socket calls, descriptor adaptation and the network polling boundary.
 //! RustNet never receives a user pointer or performs a privileged instruction.
+mod address;
+mod batch;
+mod message;
+mod status;
+
+const INET_SOCKETS: usize = 24;
+const UNIX_SOCKETS: usize = 16;
+use address::ADDRESS_SIZE;
+pub use batch::Batch;
+
 use crate::{
     nic::Board,
     process::{Kernel, State},
@@ -21,7 +31,7 @@ enum Address {
     Unix(Name),
 }
 impl Address {
-    fn encode(&self, out: &mut [u8; 110]) -> usize {
+    fn encode(&self, names: &address::Namespace, out: &mut [u8; ADDRESS_SIZE]) -> usize {
         match self {
             Self::Inet(a) => {
                 out[0] = AF_INET as u8;
@@ -29,16 +39,7 @@ impl Address {
                 out[4..8].copy_from_slice(&a.ip.octets());
                 16
             }
-            Self::Unix(a) => {
-                out[0] = AF_UNIX as u8;
-                let p = a.path();
-                out[2..2 + p.len()].copy_from_slice(p);
-                if p.is_empty() {
-                    2
-                } else {
-                    (3 + p.len()).min(110)
-                }
-            }
+            Self::Unix(a) => names.encode(*a, out),
         }
     }
 }
@@ -76,8 +77,10 @@ fn local_kind(t: usize) -> Result<Kind> {
 
 pub struct Network {
     device: Board,
-    pub stack: Stack<24>,
-    unix: Local<16>,
+    pub stack: Stack<INET_SOCKETS>,
+    unix: Local<UNIX_SOCKETS>,
+    tracker: status::Tracker,
+    names: address::Namespace,
 }
 impl Network {
     pub fn new() -> Result<Self> {
@@ -89,6 +92,8 @@ impl Network {
             device,
             stack: Stack::new(config, seed),
             unix: Local::new(),
+            tracker: status::Tracker::new(),
+            names: address::Namespace::new(seed),
         })
     }
     pub fn poll(&mut self, ticks: usize) {
@@ -100,15 +105,11 @@ impl Network {
             Socket::Inet(h) => self.stack.close(h),
             Socket::Unix(h) => self.unix.close(h),
         }
-        .map_err(errno)
-    }
-    pub fn ready(&self, s: Socket) -> Result<[bool; 3]> {
-        let ready = match s {
-            Socket::Inet(h) => self.stack.ready(h),
-            Socket::Unix(h) => self.unix.ready(h),
-        }
         .map_err(errno)?;
-        Ok([ready.read, ready.write, ready.error])
+        if let Socket::Unix(h) = s {
+            self.names.close(h);
+        }
+        self.tracker.close(s)
     }
     fn kind(&self, s: Socket) -> Result<usize> {
         Ok(match s {
@@ -160,6 +161,17 @@ impl Network {
         }
         Ok(match (s, level, opt) {
             (_, SOL_SOCKET, SO_TYPE) => self.kind(s)? as i32,
+            (_, SOL_SOCKET, SO_ACCEPTCONN) => self.tracker.listening(s)? as i32,
+            (Socket::Unix(_), SOL_SOCKET, SO_DOMAIN) => AF_UNIX as i32,
+            (Socket::Inet(_), SOL_SOCKET, SO_DOMAIN) => AF_INET as i32,
+            (Socket::Unix(_), SOL_SOCKET, SO_PROTOCOL) => 0,
+            (Socket::Inet(h), SOL_SOCKET, SO_PROTOCOL) => {
+                match self.stack.info(h).map_err(errno)?.protocol {
+                    Protocol::Tcp => 6,
+                    Protocol::Udp => 17,
+                    Protocol::Icmp => 1,
+                }
+            }
             (Socket::Inet(h), SOL_SOCKET, SO_ERROR) => self
                 .stack
                 .take_error(h)
@@ -225,7 +237,7 @@ impl Network {
     }
 }
 impl Kernel<'_> {
-    fn net_addr(&self, p: usize, n: usize) -> Result<Address> {
+    fn net_addr(&mut self, s: Socket, p: usize, n: usize, bind: bool) -> Result<Address> {
         if !(2..=110).contains(&n) {
             return Err(EINVAL);
         }
@@ -237,8 +249,14 @@ impl Kernel<'_> {
                 u16::from_be_bytes([raw[2], raw[3]]),
             ))),
             AF_UNIX => {
-                let name = raw[2..n].split(|&b| b == 0).next().ok_or(EINVAL)?;
-                Ok(Address::Unix(Name::new(name).map_err(errno)?))
+                let Socket::Unix(h) = s else {
+                    return Err(EAFNOSUPPORT);
+                };
+                Ok(Address::Unix(self.net.local_address(
+                    h,
+                    &raw[2..n],
+                    bind,
+                )?))
             }
             AF_INET => Err(EINVAL),
             _ => Err(EAFNOSUPPORT),
@@ -258,15 +276,19 @@ impl Kernel<'_> {
     }
     fn write_address(&mut self, addr: Address, p: usize, count: usize, room: usize) -> Result<()> {
         let space = &mut self.tasks[self.current].space;
-        let mut raw = [0; 110];
-        let n = addr.encode(&mut raw);
+        let mut raw = [0; ADDRESS_SIZE];
+        let n = addr.encode(&self.net.names, &mut raw);
         space.write(&mut self.mem, p, &raw[..n.min(room)])?;
         space.write(&mut self.mem, count, &(n as u32).to_le_bytes())
     }
     fn wait_socket(&mut self, flags: usize, result: Result<usize>) -> Result<usize> {
         match result {
             Err(EAGAIN | EINPROGRESS | EALREADY) if flags & NONBLOCK == 0 => {
-                self.tasks[self.current].state = State::Io;
+                let task = &mut self.tasks[self.current];
+                if task.pending_signal() {
+                    return Err(EINTR);
+                }
+                task.state = State::Io;
                 Ok(0)
             }
             Err(EPIPE) => {
@@ -276,85 +298,29 @@ impl Kernel<'_> {
             other => other,
         }
     }
-    pub fn socket_io(
-        &mut self,
-        op: usize,
-        [fd, ptr, count, flags, p, size]: [usize; 6],
-    ) -> Result<usize> {
-        let (s, mode) = self.socket_fd(fd)?;
-        self.net.poll(self.ticks);
-        let mut buf = [0; 4096];
-        let i = self.current;
-        let n = count.min(buf.len());
-        let result = if op == SENDTO {
-            if flags != 0 {
-                return Err(EOPNOTSUPP);
-            }
-            if count > buf.len() && self.net.kind(s)? != STREAM {
-                return Err(EMSGSIZE);
-            }
-            self.tasks[i].space.read(ptr, &mut buf[..n])?;
-            let to = if p != 0 {
-                Some(self.net_addr(p, size)?)
-            } else {
-                None
-            };
-            match (s, to) {
-                (Socket::Inet(h), Some(Address::Inet(a))) => {
-                    self.net.stack.send(h, Some(a), &buf[..n])
-                }
-                (Socket::Inet(h), None) => self.net.stack.send(h, None, &buf[..n]),
-                (Socket::Unix(h), Some(Address::Unix(a))) => {
-                    self.net.unix.send(h, Some(a), &buf[..n])
-                }
-                (Socket::Unix(h), None) => self.net.unix.send(h, None, &buf[..n]),
-                _ => return Err(EAFNOSUPPORT),
-            }
-            .map_err(errno)
-        } else {
-            if flags & !PEEK != 0 {
-                return Err(EOPNOTSUPP);
-            }
-            let peek = if flags & PEEK != 0 {
-                Receive::Peek
-            } else {
-                Receive::Consume
-            };
-            self.tasks[i].space.check_write(&mut self.mem, ptr, n)?;
-            let room = if p != 0 {
-                Some(self.output_room(p, size, 110)?)
-            } else {
-                None
-            };
-            let msg = match s {
-                Socket::Inet(h) => self
-                    .net
-                    .stack
-                    .recv(h, &mut buf[..n], peek)
-                    .map(|(len, a)| (len, Address::Inet(a))),
-                Socket::Unix(h) => self
-                    .net
-                    .unix
-                    .recv(h, &mut buf[..n], peek)
-                    .map(|(len, a)| (len, Address::Unix(a))),
-            };
-            match msg {
-                Ok((len, from)) => {
-                    self.tasks[i].space.write(&mut self.mem, ptr, &buf[..len])?;
-                    if let Some(cap) = room {
-                        self.write_address(from, p, size, cap)?;
-                    }
-                    Ok(len)
-                }
-                Err(e) => Err(errno(e)),
-            }
-        };
-        self.net.poll(self.ticks);
-        self.wait_socket(mode, result)
+    fn socket_with_flags(&mut self, socket: Socket, flags: usize) -> Result<usize> {
+        // The caller reserves both descriptor and file slots before
+        // creating or accepting the protocol endpoint.
+        self.net.tracker.open(socket)?;
+        let fd = self.install_socket(socket)?;
+        self.set_descriptor_flags(fd, flags)?;
+        Ok(fd)
     }
     pub fn socket_call(&mut self, op: usize, args: [usize; 6]) -> Result<usize> {
         let i = self.current;
-        let [a, b, c, d, e, _] = args;
+        let [a, mut b, c, d, e, _] = args;
+        let flags = match op {
+            SOCKET | SOCKETPAIR => {
+                let flags = b & !15;
+                b &= 15;
+                flags
+            }
+            ACCEPT4 => d,
+            _ => 0,
+        };
+        if flags & !(NONBLOCK | CLOEXEC) != 0 {
+            return Err(EINVAL);
+        }
         match op {
             SOCKET => {
                 self.socket_slots(1)?;
@@ -376,7 +342,7 @@ impl Kernel<'_> {
                     }
                     _ => return Err(EAFNOSUPPORT),
                 };
-                return self.install_socket(s);
+                return self.socket_with_flags(s, flags);
             }
             SOCKETPAIR => {
                 if a != AF_UNIX || c != 0 {
@@ -385,24 +351,26 @@ impl Kernel<'_> {
                 self.socket_slots(2)?;
                 self.tasks[i].space.check_write(&mut self.mem, d, 8)?;
                 let mut out = [0; 8];
-                for (chunk, h) in out
-                    .chunks_mut(4)
-                    .zip(self.net.unix.pair(local_kind(b)?).map_err(errno)?)
-                {
-                    let fd = self.install_socket(Socket::Unix(h))?;
+                let handles = self.net.unix.pair(local_kind(b)?).map_err(errno)?;
+                for (chunk, h) in out.chunks_mut(4).zip(handles) {
+                    let fd = self.socket_with_flags(Socket::Unix(h), flags)?;
                     chunk.copy_from_slice(&(fd as u32).to_le_bytes());
                 }
+                self.net
+                    .tracker
+                    .pair(handles, b == STREAM, status::credentials(&self.tasks[i]))?;
                 self.tasks[i].space.write(&mut self.mem, d, &out)?;
                 return Ok(0);
             }
-            SENDTO | RECVFROM => return self.socket_io(op, args),
+            SENDTO | RECVFROM | SENDMSG | RECVMSG => return self.socket_io(op, args),
+            SENDMMSG | RECVMMSG => return self.socket_batch(op, args),
             _ => {}
         }
         let (s, mode) = self.socket_fd(a)?;
         self.net.poll(self.ticks);
         let result = match op {
             BIND | CONNECT => {
-                let addr = self.net_addr(b, c)?;
+                let addr = self.net_addr(s, b, c, op == BIND)?;
                 match (s, addr) {
                     (Socket::Inet(h), Address::Inet(addr)) if op == BIND => {
                         if (1..1024).contains(&addr.port) {
@@ -412,9 +380,24 @@ impl Kernel<'_> {
                     }
                     (Socket::Inet(h), Address::Inet(addr)) => self.net.stack.connect(h, addr),
                     (Socket::Unix(h), Address::Unix(addr)) if op == BIND => {
-                        self.net.unix.bind(h, addr)
+                        let result = self.net.unix.bind(h, addr);
+                        if result.is_ok() {
+                            self.net.names.activate(addr, h);
+                        }
+                        result
                     }
-                    (Socket::Unix(h), Address::Unix(addr)) => self.net.unix.connect(h, addr),
+                    (Socket::Unix(h), Address::Unix(addr)) => {
+                        let result = self.net.unix.connect(h, addr);
+                        if result.is_ok() {
+                            self.net.tracker.connect(
+                                &self.net.unix,
+                                h,
+                                self.net.names.owner(addr).ok_or(ECONNREFUSED)?,
+                                status::credentials(&self.tasks[i]),
+                            )?;
+                        }
+                        result
+                    }
                     _ => return Err(EAFNOSUPPORT),
                 }
             }
@@ -422,10 +405,10 @@ impl Kernel<'_> {
                 Socket::Inet(h) => self.net.stack.listen(h, b),
                 Socket::Unix(h) => self.net.unix.listen(h, b),
             },
-            ACCEPT => {
+            ACCEPT | ACCEPT4 => {
                 self.socket_slots(1)?;
                 let room = if b != 0 {
-                    Some(self.output_room(b, c, 110)?)
+                    Some(self.output_room(b, c, ADDRESS_SIZE)?)
                 } else {
                     None
                 };
@@ -446,13 +429,17 @@ impl Kernel<'_> {
                         if let Some(cap) = room {
                             self.write_address(addr, b, c, cap)?;
                         }
-                        return self.install_socket(child);
+                        let fd = self.socket_with_flags(child, flags)?;
+                        if let (Socket::Unix(listener), Socket::Unix(server)) = (s, child) {
+                            self.net.tracker.accept(listener, server)?;
+                        }
+                        return Ok(fd);
                     }
                     Err(err) => Err(err),
                 }
             }
             GETSOCKNAME | GETPEERNAME => {
-                let cap = self.output_room(b, c, 110)?;
+                let cap = self.output_room(b, c, ADDRESS_SIZE)?;
                 self.write_address(self.net.get_name(s, op)?, b, c, cap)?;
                 Ok(())
             }
@@ -478,11 +465,17 @@ impl Kernel<'_> {
                 Ok(())
             }
             GETSOCKOPT => {
-                let room = self.output_room(d, e, 4)?;
-                let value = self.net.option(s, b, c, None)?;
+                let peer = b == SOL_SOCKET && c == SO_PEERCRED;
+                let room = self.output_room(d, e, if peer { 12 } else { 4 })?;
+                let mut value = [0; 12];
+                if peer {
+                    value = self.net.tracker.peer_cred(s)?;
+                } else {
+                    value[..4].copy_from_slice(&self.net.option(s, b, c, None)?.to_le_bytes());
+                }
                 self.tasks[i]
                     .space
-                    .write(&mut self.mem, d, &value.to_le_bytes()[..room])?;
+                    .write(&mut self.mem, d, &value[..room])?;
                 self.tasks[i]
                     .space
                     .write(&mut self.mem, e, &(room as u32).to_le_bytes())?;
@@ -490,6 +483,16 @@ impl Kernel<'_> {
             }
             _ => return Err(EINVAL),
         };
+        if result.is_ok() {
+            match op {
+                SHUTDOWN => self.net.tracker.shutdown(s, (b + 1) as u8)?,
+                LISTEN => self
+                    .net
+                    .tracker
+                    .listen(s, status::credentials(&self.tasks[i]))?,
+                _ => {}
+            }
+        }
         self.net.poll(self.ticks);
         self.wait_socket(mode, result.map(|_| 0).map_err(errno))
     }

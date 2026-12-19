@@ -69,15 +69,10 @@ fn ls(path: &str) -> Result<()> {
         return Ok(());
     }
     let fd = open(path, RDONLY)?;
-    let mut data = [0; 11 + shared::fs::NAME];
+    let mut records = Directory::default();
     let mut first = true;
     let color = is_terminal(1);
-    loop {
-        let len = cvt(syscall(READDIR, fd, data.as_mut_ptr() as usize, 1))?;
-        if len == 0 {
-            break;
-        }
-        let name = core::str::from_utf8(&data[10..10 + len]).map_err(|_| EIO)?;
+    while let Some(name) = records.next_name(fd)? {
         if matches!(name, "." | "..") {
             continue;
         }
@@ -220,7 +215,7 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
             }
         }
         "groups" => {
-            let mut ids = [0u16; 32];
+            let mut ids = [0u32; 32];
             let n = cvt(syscall(GETGROUPS, 32, ids.as_mut_ptr() as usize, 0))?;
             print!("{}", syscall(GETEGID, 0, 0, 0));
             for group in &ids[..n] {
@@ -394,8 +389,8 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
     }
     Ok(())
 }
-#[unsafe(no_mangle)]
-extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *const u8) -> ! {
+user::entry!(start);
+extern "C" fn start(argc: usize, argv: *const *const u8, envp: *const *const u8) -> ! {
     set_env(envp as usize);
     // SAFETY: _start is entered directly by the ELF loader.
     let words = match unsafe { arguments(argc, argv) } {
@@ -505,9 +500,17 @@ fn check() -> Result<()> {
     Ok(())
 }
 
+#[path = "../atcheck.rs"]
+mod atcheck;
+#[path = "../eventcheck.rs"]
+mod eventcheck;
 #[path = "../kernelcheck.rs"]
 mod kernelcheck;
+#[path = "../nativecheck.rs"]
+mod nativecheck;
 #[path = "../network.rs"]
 mod network;
+#[path = "../signalcheck.rs"]
+mod signalcheck;
 #[path = "../verify.rs"]
 mod verify;

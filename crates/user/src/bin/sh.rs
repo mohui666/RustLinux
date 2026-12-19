@@ -300,8 +300,8 @@ fn interactive() -> Result<()> {
         };
     }
 }
-#[unsafe(no_mangle)]
-extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *const u8) -> ! {
+user::entry!(start);
+extern "C" fn start(argc: usize, argv: *const *const u8, envp: *const *const u8) -> ! {
     set_env(envp as usize);
     // SAFETY: this is the entry point of the ELF loader.
     let args = match unsafe { arguments(argc, argv) } {

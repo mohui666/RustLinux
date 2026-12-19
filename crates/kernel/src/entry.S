@@ -52,8 +52,8 @@ enter:
     mov ax, [rdi+168]
     mov ds,ax
     mov es,ax
-    mov fs,ax
-    mov gs,ax
+    # FS/GS bases were restored by arch::activate. Reloading a selector
+    # here would replace the TLS base with the descriptor's base.
     mov rsp, rdi
     pop r15
     pop r14

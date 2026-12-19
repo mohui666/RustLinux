@@ -2,7 +2,7 @@
 
 ## 第一次启动
 
-主线使用 x86-64 UEFI、Q35、现代 VirtIO PCI 和 TCG。宿主机需要 64 位环境，Apple Silicon 可以通过 QEMU 运行相同的客体镜像。请先安装 [rustup](https://rustup.rs/)、Git 和 Make。仓库的 [工具链文件](../rust-toolchain.toml) 会选择 Rust 编译器、裸机和 UEFI 目标。首次构建需要联网获取固定依赖。
+主线使用 x86-64 UEFI、Q35、现代 VirtIO PCI 和 TCG。宿主机需要 64 位环境，Apple Silicon 可以通过 QEMU 运行相同的客体镜像。请先安装 [rustup](https://rustup.rs/)、Git 和 Make。仓库的 [工具链文件](../rust-toolchain.toml) 会选择 Rust 编译器、裸机、UEFI 和 Linux musl 目标。首次构建需要联网获取固定依赖。
 
 ```sh
 # macOS
@@ -70,6 +70,14 @@ netstat
 | `make -j1 test-all` | 串行执行上述检查，再用 Python 3 标准库和 QMP 驱动键鼠，比较帧缓冲并验证关机 |
 
 日志在 `target/images/boot-*.log`。验收镜像包含调用覆盖统计，正常启动会重新生成日常使用的镜像。各子系统的限制见[内核设计](kernel.md)。
+
+### 对照 Linux 用户态
+
+`make smoke` 独立编译[标准库测试程序](../crates/user/linux/probe.rs)，同时测试固定地址和静态 PIE 两种 ELF64。它只使用 Rust 标准库，覆盖启动参数、环境、时钟、分配、跨页读写、目录项、删除后仍打开的文件以及 Unix 套接字。程序只写入测试盘。Linux 宿主可运行 `target/images/linux-probe alpha beta` 和 `target/images/linux-pie alpha beta` 进行对照。持续集成运行相同文件。
+
+如已准备好来自同一 x86-64 Alpine 发行版的 `busybox.static`、`busybox` 和 `ld-musl-x86_64.so.1`，把这三个已验证的文件放在同一临时目录，然后运行 `RUSTLINUX_ALPINE=/path/to/fixtures make -j1 smoke`。额外测试会让动态版 BusyBox 通过 musl 运行 Shell 管道。默认构建不下载或分发这些文件。
+
+在上游 Linux 源码树中找到 `arch/x86/entry/syscalls/syscall_64.tbl`。执行 `make smoke` 后运行 `scripts/check-uapi /path/to/syscall_64.tbl --missing`。工具核对名称、编号和三次启动的成功记录。分母包含 common 和 64 记录中的过时槽位，排除 x32。比例只描述调用入口的实测范围，无法代表系统功能完成度。
 
 ## 来源
 

@@ -89,15 +89,10 @@ fn file_calls() -> Result<()> {
     path_call(SYMLINK, "final", link.as_ptr() as usize)?;
     path_call(LSTAT, "sym", ptr)?;
     check(stat.mode & 0xf000 == 0o120000)?;
-    let mut entry = [0; 268];
+    let mut entries = Directory::default();
     let mut seen = false;
-    loop {
-        let n = call(READDIR, temp, entry.as_mut_ptr() as usize, 1)?;
-        if n == 0 {
-            break;
-        }
-        check(n == u16::from_le_bytes([entry[8], entry[9]]) as usize && entry[10 + n] == 0)?;
-        seen |= &entry[10..10 + n] == b"final";
+    while let Some(name) = entries.next_name(temp)? {
+        seen |= name == "final";
     }
     check(seen)?;
     close(fd)?;
@@ -141,9 +136,9 @@ fn machine() -> Result<()> {
     let mut log = [0; 1024];
     let n = call(SYSLOG, 3, log.as_mut_ptr() as usize, log.len())?;
     check(log[..n].windows(12).any(|s| s == b"swap enabled"))?;
-    let mut clock = [0u32; 12];
+    let mut clock = [0u64; 26];
     call(ADJTIMEX, clock.as_mut_ptr() as usize, 0, 0)?;
-    check(clock[11] == 1_000_000 / HZ as u32 && clock[10] < 1_000_000)?;
+    check(clock[11] == 1_000_000 / HZ as u64 && clock[10] < 1_000_000)?;
     check(call(REBOOT, 0, 0, 0) == Err(EINVAL))?;
     call(REBOOT, 0xfee1dead, 672274793, 0)?;
     call(REBOOT, 0xfee1dead, 672274793, 0x89abcdef)?;
@@ -154,24 +149,35 @@ static SIG: AtomicUsize = AtomicUsize::new(0);
 extern "C" fn receive(n: usize) {
     SIG.store(n, Ordering::SeqCst);
 }
+#[unsafe(naked)]
 extern "C" fn restorer() -> ! {
-    syscall(SIGRETURN, 0, 0, 0);
-    exit(99)
+    // SAFETY: the handler returned to the signal trampoline. Preserve RSP.
+    core::arch::naked_asm!("mov eax, {nr}", "syscall", "ud2",nr=const SIGRETURN);
 }
 fn timers() -> Result<()> {
-    let mut old = 0u32;
-    let mask = (1u32 << 8) | (1 << 18) | (1 << 13);
+    let mut old = 0usize;
+    let mask = (1usize << 8) | (1 << 18) | (1 << 13);
     let arg = (&raw const mask) as usize;
-    call(SIGPROCMASK, 0, arg, (&raw mut old) as usize)?;
-    check(syscall(SGETMASK, 0, 0, 0) == 1 << 13)?;
+    cvt(syscall5(SIGPROCMASK, 0, arg, (&raw mut old) as usize, 8, 0))?;
+    let mut current = 0usize;
+    cvt(syscall5(
+        SIGPROCMASK,
+        0,
+        0,
+        (&raw mut current) as usize,
+        8,
+        0,
+    ))?;
+    check(current == 1 << 13)?;
     let action = [
         receive as *const () as usize,
-        0,
+        0x0400_0000,
         restorer as *const () as usize,
+        0,
     ];
-    call(SIGACTION, 14, action.as_ptr() as usize, 0)?;
-    let mut timer = [0u32, 50_000, 0, 40_000];
-    let mut value = [0u32; 4];
+    cvt(syscall5(SIGACTION, 14, action.as_ptr() as usize, 0, 8, 0))?;
+    let mut timer = [0usize, 50_000, 0, 40_000];
+    let mut value = [0usize; 4];
     call(SETITIMER, 0, timer.as_ptr() as usize, 0)?;
     call(GETITIMER, 0, value.as_mut_ptr() as usize, 0)?;
     check(value[1] == 50_000 && value[3] <= 50_000)?;
@@ -179,7 +185,7 @@ fn timers() -> Result<()> {
     check(SIG.load(Ordering::SeqCst) == 0)?;
     timer.fill(0);
     call(SETITIMER, 0, timer.as_ptr() as usize, 0)?;
-    call(SIGPROCMASK, 2, (&raw const old) as usize, 0)?;
+    cvt(syscall5(SIGPROCMASK, 2, (&raw const old) as usize, 0, 8, 0))?;
     check(SIG.load(Ordering::SeqCst) == 14)?;
     print!("ok  interval timer / signal mask / delayed delivery\n");
     Ok(())
@@ -188,7 +194,7 @@ fn process_control() -> Result<()> {
     let pid = call(GETPID, 0, 0, 0)?;
     check(call(GETPGID, pid, 0, 0)? == call(GETPGRP, 0, 0, 0)?)?;
     call(SETPRIORITY, 0, 0, 3)?;
-    check(call(GETPRIORITY, 0, pid, 0)? == 12)?;
+    check(call(GETPRIORITY, 0, pid, 0)? == 17)?;
     call(SCHED_YIELD, 0, 0, 0)?;
     let child = call(CLONE, 17, 0, 0)?;
     if child == 0 {
@@ -203,11 +209,11 @@ fn process_control() -> Result<()> {
     }
     let (id, status) = wait(child, 0)?;
     check(id == child && status == 0x137f)?;
-    let mut rip = 0u32;
-    cvt(syscall5(PTRACE, 3, child, 48, (&raw mut rip) as usize, 0))?;
-    check((USER_BASE..USER_END).contains(&(rip as usize)))?;
+    let mut rip = 0usize;
+    cvt(syscall5(PTRACE, 3, child, 128, (&raw mut rip) as usize, 0))?;
+    check((USER_BASE..USER_END).contains(&rip))?;
     cvt(syscall5(PTRACE, 7, child, 0, 0, 0))?;
-    let mut usage = [0xffu8; 72];
+    let mut usage = [0xffu8; 144];
     let mut status = 0i32;
     let id = cvt(syscall5(
         WAIT4,
@@ -217,7 +223,7 @@ fn process_control() -> Result<()> {
         usage.as_mut_ptr() as usize,
         0,
     ))?;
-    check(id == child && status == 37 << 8 && usage[71] == 0)?;
+    check(id == child && status == 37 << 8 && usage[143] == 0)?;
     print!("ok  priority / clone / ptrace / wait4 / vhangup / yield\n");
     Ok(())
 }
@@ -284,7 +290,16 @@ pub fn run() -> Result<()> {
     cpu()?;
     mapping()?;
     communication()?;
-    modules()
+    modules()?;
+    crate::atcheck::run()?;
+    print!("ok  directory-relative operations / metadata / getdents64\n");
+    crate::signalcheck::run()?;
+    print!("ok  signal frames / masks / limits\n");
+    crate::eventcheck::run()?;
+    print!("ok  poll / eventfd / epoll / timerfd\n");
+    crate::nativecheck::run()?;
+    print!("ok  native TLS / clocks / vector IO / descriptor flags\n");
+    Ok(())
 }
 
 fn mmap(args: [usize; 6]) -> Result<usize> {

@@ -318,8 +318,48 @@ fn coverage() -> io::Result<()> {
     );
     Ok(())
 }
+fn prepare_test_disk(probe: bool, alpine: Option<&std::path::Path>) -> io::Result<()> {
+    use shared::fs::{FILE, Fs, ROOT};
+    if !probe && alpine.is_none() {
+        fs::copy(out("root.img"), out("test-root.img"))?;
+        return Ok(());
+    }
+    let mut disk = fs::read(out("root.img"))?;
+    let disk_error =
+        |errno| io::Error::other(format!("test program installation failed ({errno})"));
+    let mut volume = Fs::mount(&mut disk).map_err(disk_error)?;
+    let mut insert = |path: &str, bytes: Vec<u8>| -> io::Result<()> {
+        let ino = volume
+            .create(ROOT, path, FILE | 0o755)
+            .map_err(disk_error)?;
+        let size = volume.write(ino, 0, &bytes).map_err(disk_error)?;
+        ensure!(size == bytes.len(), format!("short write of {path}"))
+    };
+    if probe {
+        for (name, kind) in [("linux-probe", 2), ("linux-pie", 3)] {
+            let bytes = fs::read(out(name))?;
+            ensure!(
+                bytes.get(16..20) == Some(&[kind, 0, 62, 0]),
+                format!("wrong ELF type for {name}")
+            )?;
+            insert(&format!("/bin/{name}"), bytes)?;
+        }
+    }
+    if let Some(path) = alpine {
+        for (src, dst) in [
+            ("busybox.static", "/bin/busybox.static"),
+            ("busybox", "/bin/busybox"),
+            ("ld-musl-x86_64.so.1", "/lib/ld-musl-x86_64.so.1"),
+        ] {
+            insert(dst, fs::read(path.join(src))?)?;
+        }
+    }
+    fs::write(out("test-root.img"), disk)
+}
 fn main() -> io::Result<()> {
-    fs::copy(out("root.img"), out("test-root.img"))?;
+    let probe = std::env::args().any(|s| s == "--linux-probe");
+    let alpine = std::env::var_os("RUSTLINUX_ALPINE").map(std::path::PathBuf::from);
+    prepare_test_disk(probe, alpine.as_deref())?;
     let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
         .local_addr()?
         .port();
@@ -329,6 +369,25 @@ fn main() -> io::Result<()> {
         return g.shutdown();
     }
 
+    if probe {
+        for name in ["linux-probe", "linux-pie"] {
+            g.verify_output(
+                &format!("{name} alpha beta"),
+                "linux-std ok: argv, environment, clocks, heap, files, directories, Unix sockets\n",
+            )?;
+        }
+        println!("ok: unmodified Linux Rust std programs (ET_EXEC, static PIE)");
+    }
+    if alpine.is_some() {
+        g.verify_output("/bin/busybox.static echo static-ok", "static-ok\n")?;
+        g.verify_output("/bin/busybox echo dynamic-ok", "dynamic-ok\n")?;
+        g.verify_output(
+            "/bin/busybox sh -c 'echo hello | /bin/busybox wc -c'",
+            "6\n",
+        )?;
+        g.verify_output("/bin/busybox uname -m", "x86_64\n")?;
+        println!("ok: Alpine BusyBox, static PIE and dynamic PIE with musl PT_INTERP");
+    }
     g.verify_output(
         "check",
         concat!(
@@ -358,7 +417,11 @@ fn main() -> io::Result<()> {
             "ok  I/O bitmap / privilege / local descriptors\n",
             "ok  mmap / shared file / COW / mprotect / munmap\n",
             "ok  atomic semop / SEM_UNDO / message queue / shared memory\n",
-            "ok  module symbols / relocation / init / cleanup\n"
+            "ok  module symbols / relocation / init / cleanup\n",
+            "ok  directory-relative operations / metadata / getdents64\n",
+            "ok  signal frames / masks / limits\n",
+            "ok  poll / eventfd / epoll / timerfd\n",
+            "ok  native TLS / clocks / vector IO / descriptor flags\n"
         ),
     )?;
     g.verify_output(

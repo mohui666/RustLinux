@@ -144,17 +144,16 @@ fn complete(line: &mut Line, pos: usize) -> Result<usize> {
         }
     }
     let fd = open(base, RDONLY)?;
-    let mut entry = [0; 11 + shared::fs::NAME];
-    loop {
-        let count = syscall(READDIR, fd, entry.as_mut_ptr() as usize, 1);
-        if count <= 0 {
-            break;
+    let mut entries = Directory::default();
+    let result = loop {
+        match entries.next_name(fd) {
+            Ok(Some(name)) => consider(name),
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
         }
-        if let Ok(name) = core::str::from_utf8(&entry[10..10 + count as usize]) {
-            consider(name);
-        }
-    }
+    };
     close(fd)?;
+    result?;
     if matches == 0 || common < stem.len() {
         return Ok(pos);
     }

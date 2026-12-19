@@ -2,6 +2,7 @@
 //! User virtual addresses are always translated while running on the
 //! kernel's private identity mapping. Never dereference a user pointer.
 mod mapping;
+mod maps;
 mod tables;
 use core::ptr;
 use shared::abi::*;
@@ -95,6 +96,12 @@ impl Memory {
 #[derive(Default)]
 pub struct Space {
     root: usize,
+    pub cmdline: (usize, usize),
+    pub image: maps::Image,
+    pub interp: u16,
+    pub interp_name: crate::vfs::Name,
+    pub loader: maps::Image,
+    pub layout: [usize; 4],
     pub heap: usize,
     pub brk: usize,
     pub library: u16,

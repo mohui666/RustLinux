@@ -38,7 +38,7 @@ impl Perm {
             6
         } else if [self.group, self.gid]
             .iter()
-            .any(|g| *g == id.egid as u16 || id.groups[..id.count].contains(g))
+            .any(|g| *g == id.egid as u16 || id.groups[..id.count].contains(&u32::from(*g)))
         {
             3
         } else {

@@ -1,7 +1,8 @@
 //! Debugging a child process and maintaining the x86 task-local CPU state.
 use crate::{
     arch::Frame,
-    process::{Kernel, State},
+    memory::user_range,
+    process::{Kernel, State, Task},
 };
 use shared::abi::*;
 
@@ -15,33 +16,245 @@ pub struct Trace {
 
 #[derive(Clone, Copy)]
 pub struct Cpu {
+    pub fs_base: usize,
+    pub gs_base: usize,
     pub deny: [u8; 128],
     pub ldt: [u64; 32],
 }
 impl Default for Cpu {
     fn default() -> Self {
         Self {
+            fs_base: 0,
+            gs_base: 0,
             deny: [0xff; 128],
             ldt: [0; 32],
         }
     }
 }
-fn reg(f: &mut Frame, i: usize) -> Result<&mut usize> {
-    match i {
-        0 => Ok(&mut f.rbx),
-        1 => Ok(&mut f.rcx),
-        2 => Ok(&mut f.rdx),
-        3 => Ok(&mut f.rsi),
-        4 => Ok(&mut f.rdi),
-        5 => Ok(&mut f.rbp),
-        6 => Ok(&mut f.rax),
-        12 => Ok(&mut f.rip),
-        14 => Ok(&mut f.flags),
-        15 => Ok(&mut f.rsp),
-        _ => Err(EIO),
+
+const GETREGS: usize = 12;
+const SETREGS: usize = 13;
+const GETFPREGS: usize = 14;
+const SETFPREGS: usize = 15;
+const GETREGSET: usize = 0x4204;
+const SETREGSET: usize = 0x4205;
+const PRSTATUS: usize = 1;
+const FPREGSET: usize = 2;
+const GPRS: usize = 27;
+const USER_FLAGS: usize = 0x25_0dd5;
+
+impl Task {
+    // user_regs_struct, including orig_rax, the TLS bases, and the selectors
+    // actually loaded by the long-mode switch code in entry.S.
+    fn registers(&self) -> [usize; GPRS] {
+        let f = self.frame;
+        [
+            f.r15,
+            f.r14,
+            f.r13,
+            f.r12,
+            f.rbp,
+            f.rbx,
+            f.r11,
+            f.r10,
+            f.r9,
+            f.r8,
+            f.rax,
+            f.rcx,
+            f.rdx,
+            f.rsi,
+            f.rdi,
+            self.trace.original,
+            f.rip,
+            f.cs,
+            f.flags,
+            f.rsp,
+            f.ss,
+            self.cpu.fs_base,
+            self.cpu.gs_base,
+            f.ss,
+            f.ss,
+            0,
+            0,
+        ]
+    }
+    fn set_registers(&mut self, r: [usize; GPRS]) -> Result<()> {
+        let [
+            r15,
+            r14,
+            r13,
+            r12,
+            rbp,
+            rbx,
+            r11,
+            r10,
+            r9,
+            r8,
+            rax,
+            rcx,
+            rdx,
+            rsi,
+            rdi,
+            original,
+            rip,
+            cs,
+            flags,
+            rsp,
+            ss,
+            fs_base,
+            gs_base,
+            ds,
+            es,
+            fs,
+            gs,
+        ] = r;
+        // Validate every field before changing any part of the saved task.
+        // No selector changes, new IOPL, kernel pointers or noncanonical
+        // addresses can reach IRETQ or the MSR restore path.
+        if [cs, ss, ds, es, fs, gs] != [0x23, 0x1b, 0x1b, 0x1b, 0, 0]
+            || (flags ^ self.frame.flags) & !USER_FLAGS != 0
+            || flags & 0x202 != 0x202
+            || !user_range(rip, rip.saturating_add(1))
+            || !user_range(rsp.saturating_sub(1), rsp)
+            || fs_base >= 1 << 47
+            || gs_base >= 1 << 47
+        {
+            return Err(EIO);
+        }
+        self.frame = Frame {
+            r15,
+            r14,
+            r13,
+            r12,
+            rbp,
+            rbx,
+            r11,
+            r10,
+            r9,
+            r8,
+            rax,
+            rcx,
+            rdx,
+            rsi,
+            rdi,
+            rip,
+            flags,
+            rsp,
+            ..self.frame
+        };
+        self.trace.original = original;
+        self.cpu.fs_base = fs_base;
+        self.cpu.gs_base = gs_base;
+        Ok(())
+    }
+    pub(crate) fn validate_fpu(&self, image: &mut [u8; 512]) -> Result<()> {
+        // Use the current CPU's own FXSAVE mask. The mask supplied in
+        // the new image is user memory and cannot authorize new bits.
+        let mask = u32::from_le_bytes(self.fpu.0[28..32].try_into().map_err(|_| EFAULT)?);
+        let allowed = if mask == 0 { 0xffbf } else { mask & 0xffff };
+        let mxcsr = u32::from_le_bytes(image[24..28].try_into().map_err(|_| EFAULT)?);
+        if mxcsr & !allowed != 0 {
+            return Err(EINVAL);
+        }
+        image[28..32].copy_from_slice(&mask.to_le_bytes());
+        Ok(())
+    }
+    fn may_trace(&self, child: &Self) -> bool {
+        let id = child.id;
+        self.tgid != child.tgid
+            && (self.id.euid == 0
+                || [id.uid, id.euid, id.saved_uid] == [self.id.euid; 3]
+                    && [id.gid, id.egid, id.saved_gid] == [self.id.egid; 3])
     }
 }
 impl Kernel<'_> {
+    pub fn arch_prctl(&mut self, code: usize, addr: usize) -> Result<usize> {
+        let task = &mut self.tasks[self.current];
+        match code {
+            0x1001 | 0x1002 => {
+                if addr >= 1 << 47 {
+                    return Err(EPERM);
+                }
+                if code == 0x1002 {
+                    task.cpu.fs_base = addr;
+                } else {
+                    task.cpu.gs_base = addr;
+                }
+            }
+            0x1003 | 0x1004 => {
+                let base = if code == 0x1003 {
+                    task.cpu.fs_base
+                } else {
+                    task.cpu.gs_base
+                };
+                task.space.write(&mut self.mem, addr, &base.to_le_bytes())?;
+            }
+            _ => return Err(EINVAL),
+        }
+        Ok(0)
+    }
+
+    fn ptrace_regs(&mut self, j: usize, request: usize, addr: usize, data: usize) -> Result<usize> {
+        let set = matches!(request, SETREGS | SETFPREGS | SETREGSET);
+        let kind = match request {
+            GETREGS | SETREGS => PRSTATUS,
+            GETFPREGS | SETFPREGS => FPREGSET,
+            _ => addr,
+        };
+        let mut bytes = [0u8; 512];
+        let len = match kind {
+            PRSTATUS => {
+                for (out, n) in bytes
+                    .as_chunks_mut::<8>()
+                    .0
+                    .iter_mut()
+                    .zip(self.tasks[j].registers())
+                {
+                    *out = n.to_le_bytes();
+                }
+                8 * GPRS
+            }
+            FPREGSET => {
+                bytes = self.tasks[j].fpu.0;
+                bytes.len()
+            }
+            _ => return Err(EINVAL),
+        };
+        let vector = matches!(request, GETREGSET | SETREGSET);
+        let caller = &mut self.tasks[self.current].space;
+        let (base, count) = if vector {
+            let mut raw = [0; 16];
+            caller.read(data, &mut raw)?;
+            let w = raw.as_chunks::<8>().0;
+            let size = usize::from_le_bytes(w[1]);
+            if !size.is_multiple_of(8) {
+                return Err(EINVAL);
+            }
+            caller.check_write(&mut self.mem, data + 8, 8)?;
+            (usize::from_le_bytes(w[0]), size.min(len))
+        } else {
+            (data, len)
+        };
+        if set {
+            caller.read(base, &mut bytes[..count])?;
+            let child = &mut self.tasks[j];
+            if kind == PRSTATUS {
+                let words = bytes.as_chunks::<8>().0;
+                child.set_registers(core::array::from_fn(|n| usize::from_le_bytes(words[n])))?;
+            } else {
+                child.validate_fpu(&mut bytes)?;
+                child.fpu.0 = bytes;
+            }
+        } else {
+            caller.write(&mut self.mem, base, &bytes[..count])?;
+        }
+        if vector {
+            self.tasks[self.current]
+                .space
+                .write(&mut self.mem, data + 8, &count.to_le_bytes())?;
+        }
+        Ok(0)
+    }
     pub fn ptrace(
         &mut self,
         request: usize,
@@ -51,7 +264,15 @@ impl Kernel<'_> {
     ) -> Result<usize> {
         let i = self.current;
         if request == 0 {
-            if self.tasks[i].trace.attached || i == 0 {
+            let child = &self.tasks[i];
+            if child.trace.attached
+                || i == 0
+                || !self.tasks.iter().any(|p| {
+                    p.pid == child.ppid
+                        && !matches!(p.state, State::Free | State::Zombie(_))
+                        && p.may_trace(child)
+                })
+            {
                 return Err(EPERM);
             }
             self.tasks[i].trace.attached = true;
@@ -67,11 +288,10 @@ impl Kernel<'_> {
                     && !matches!(t.state, State::Free | State::Zombie(_))
             })
             .ok_or(ESRCH)?;
-        let uid = self.tasks[i].id.euid;
-        let child = &mut self.tasks[j];
-        if uid != 0 && (uid != child.id.uid || uid != child.id.euid) {
+        if !self.tasks[i].may_trace(&self.tasks[j]) {
             return Err(EPERM);
         }
+        let child = &mut self.tasks[j];
         if request == 16 {
             if child.trace.attached {
                 return Err(EPERM);
@@ -85,39 +305,34 @@ impl Kernel<'_> {
         }
         match request {
             1..=3 => {
-                let mut word = [0; 4];
+                let mut word = [0u8; 8];
                 if request == 3 {
-                    if !addr.is_multiple_of(4) {
+                    if !addr.is_multiple_of(8) {
                         return Err(EIO);
                     }
-                    let value = match addr / 4 {
-                        7..=10 | 16 => child.frame.ss,
-                        11 => child.trace.original,
-                        13 => child.frame.cs,
-                        v => *reg(&mut child.frame, v)?,
-                    };
-                    word = (value as u32).to_le_bytes();
+                    word = child.registers().get(addr / 8).ok_or(EIO)?.to_le_bytes();
                 } else {
-                    child.space.read(addr, &mut word)?;
+                    child.space.read(addr, &mut word).map_err(|_| EIO)?;
                 }
                 self.tasks[i].space.write(&mut self.mem, data, &word)?;
             }
             4 | 5 => child
                 .space
-                .write(&mut self.mem, addr, &(data as u32).to_le_bytes())?,
+                .write(&mut self.mem, addr, &data.to_le_bytes())
+                .map_err(|_| EIO)?,
             6 => {
-                if !addr.is_multiple_of(4) {
+                if !addr.is_multiple_of(8) {
                     return Err(EIO);
                 }
-                let slot = reg(&mut child.frame, addr / 4)?;
-                *slot = if addr / 4 == 14 {
-                    (*slot & !0xdd5) | (data & 0xdd5)
-                } else {
-                    data as u32 as usize
-                };
+                let mut regs = child.registers();
+                *regs.get_mut(addr / 8).ok_or(EIO)? = data;
+                child.set_registers(regs)?;
+            }
+            GETREGS | SETREGS | GETFPREGS | SETFPREGS | GETREGSET | SETREGSET => {
+                return self.ptrace_regs(j, request, addr, data);
             }
             7 | 9 | 17 | 24 => {
-                if data > 32 {
+                if data > 64 {
                     return Err(EIO);
                 }
                 child.trace.attached = request != 17;

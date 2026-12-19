@@ -34,7 +34,11 @@ impl Kernel<'_> {
         let f = &self.tasks[i].frame;
         let op = f.rax;
         let args = [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9];
-        if op == SIGRETURN && self.tasks[i].restore().is_ok() {
+        if op == SIGRETURN {
+            if self.tasks[i].restore().is_err() {
+                self.tasks[i].fault_signal(11, 0);
+                return;
+            }
             if cfg!(feature = "coverage") {
                 self.calls[op / 64] |= 1 << (op % 64);
             }
@@ -64,6 +68,7 @@ impl Kernel<'_> {
                 self.tasks[i].pid, op
             ));
         }
+        self.refresh_event_edges();
         let t = &mut self.tasks[i];
         if matches!(t.state, State::Wait(_) | State::Io) {
             // No bytes were consumed. Retry the two-byte SYSCALL on wakeup.
@@ -77,6 +82,7 @@ impl Kernel<'_> {
         let i = self.current;
         match op {
             GETPRIORITY | SETPRIORITY => self.priority(op, a, b, c),
+            SCHED_SETAFFINITY | SCHED_GETAFFINITY | GETCPU => self.affinity(op, a, b, c),
             SYSLOG => self.syslog(a, b, c),
             SYSINFO => self.sysinfo(a),
             GETRANDOM => self.getrandom(a, b, c),
@@ -106,18 +112,44 @@ impl Kernel<'_> {
             CREATE_MODULE | INIT_MODULE | DELETE_MODULE | GET_KERNEL_SYMS => {
                 self.module(op, a, b, c, d)
             }
-            SOCKET | BIND | CONNECT | LISTEN | ACCEPT | GETSOCKNAME | GETPEERNAME | SOCKETPAIR
-            | SENDTO | RECVFROM | SHUTDOWN | SETSOCKOPT | GETSOCKOPT => self.socket_call(op, args),
+            SENDMMSG | RECVMMSG | SENDMSG | RECVMSG | ACCEPT4 | SOCKET | BIND | CONNECT
+            | LISTEN | ACCEPT | GETSOCKNAME | GETPEERNAME | SOCKETPAIR | SENDTO | RECVFROM
+            | SHUTDOWN | SETSOCKOPT | GETSOCKOPT => self.socket_call(op, args),
             NETINFO => self.netinfo(a, b),
             GRAPHICS => self.graphics([a, b, c, d, e]),
             SELECT => self.select([a, b, c, d, e]),
             USELIB => self.uselib(a),
             SETITIMER | GETITIMER => self.interval(op, a, b, c),
-            SIGPROCMASK | SIGPENDING | SIGSUSPEND => self.signals(op, a, b, c),
+            PRLIMIT64 => self.prlimit(a, b, c, d),
+            KILL | TKILL | TGKILL | ALARM | PAUSE | SIGACTION | SIGPROCMASK | SIGPENDING
+            | SIGSUSPEND | SIGALTSTACK | SIGTIMEDWAIT | SIGQUEUEINFO | TGSIGQUEUEINFO => {
+                self.signals(op, a, b, c, d)
+            }
+            GETDENTS64 | OPENAT | MKDIRAT | MKNODAT | FCHOWNAT | NEWFSTATAT | UNLINKAT
+            | RENAMEAT | LINKAT | SYMLINKAT | READLINKAT | FCHMODAT | FACCESSAT | UTIMENSAT
+            | RENAMEAT2 | STATX | OPENAT2 | FACCESSAT2 | FCHMODAT2 => self.at_call(op, args),
+            POLL | EPOLL_CREATE | EPOLL_WAIT | EPOLL_CTL | PSELECT6 | PPOLL | EPOLL_PWAIT
+            | EVENTFD | EVENTFD2 | EPOLL_CREATE1 | EPOLL_PWAIT2 | TIMERFD_CREATE
+            | TIMERFD_SETTIME | TIMERFD_GETTIME => self.event_call(op, args),
+            ARCH_PRCTL => self.arch_prctl(a, b),
+            SET_TID_ADDRESS => {
+                self.tasks[i].clear_tid = a;
+                Ok(self.tasks[i].pid)
+            }
+            CLOCK_GETTIME | CLOCK_GETRES | NANOSLEEP | CLOCK_NANOSLEEP => self.time_call(op, args),
+            READV | WRITEV | PREAD64 | PWRITE64 => self.vector_io(op, args),
+            PIPE2 => self.pipe(a, b),
+            DUP3 => self.dup3(a, b, c),
+            FDATASYNC => self.file_op(FSYNC, a, 0, 0),
             SETHOSTNAME | SETRLIMIT | GETRLIMIT | GETRUSAGE | GETTIMEOFDAY | SETTIMEOFDAY
             | GETGROUPS | SETGROUPS | SETDOMAINNAME => self.accounting(op, a, b),
-            EXIT => {
-                self.terminate(i, ((a & 255) << 8) as i32)?;
+            EXIT | EXIT_GROUP => {
+                let status = ((a & 255) << 8) as i32;
+                if op == EXIT_GROUP {
+                    self.terminate_group(i, status)?;
+                } else {
+                    self.terminate(i, status)?;
+                }
                 Ok(0)
             }
             FORK => self.fork(0, 17),
@@ -164,7 +196,6 @@ impl Kernel<'_> {
                 }
             }
             FCHDIR | FCHMOD | FCHOWN | FTRUNCATE | FSTATFS | FSYNC => self.file_op(op, a, b, c),
-            READDIR => self.readdir(a, b),
             FSTAT => self.stat(None, a, b),
             FCNTL => self.fcntl(a, b, c),
             IOCTL => self.ioctl(a, b, c),
@@ -172,16 +203,15 @@ impl Kernel<'_> {
             LSEEK => self.seek(a, b, c),
             DUP => self.duplicate(a, None),
             DUP2 => self.duplicate(a, Some(b)),
-            PIPE => self.pipe(a),
+            PIPE => self.pipe(a, 0),
             WAIT4 => self.wait(a as i32 as isize as usize, b, c, d),
-            GETPID => Ok(self.tasks[i].pid),
+            GETPID => Ok(self.tasks[i].tgid),
+            GETTID => Ok(self.tasks[i].pid),
             GETPPID => Ok(self.tasks[i].ppid),
-            UNAME | GETPGID | SETPGID | GETPGRP | SETSID | SETUID | GETUID | TIME | STIME
-            | NICE | TIMES | SETGID | GETGID | GETEUID | GETEGID | UMASK | SETREUID | SETREGID => {
+            GETRESUID | GETRESGID | SETRESUID | SETRESGID => self.res_ids(op, a, b, c),
+            UNAME | GETSID | GETPGID | SETPGID | GETPGRP | SETSID | SETUID | GETUID | TIME
+            | TIMES | SETGID | GETGID | GETEUID | GETEGID | UMASK | SETREUID | SETREGID => {
                 self.system(op, a, b)
-            }
-            SIGNAL | KILL | ALARM | PAUSE | SIGACTION | SGETMASK | SSETMASK => {
-                self.signals(op, a, b, c)
             }
             TICKS => Ok(self.ticks),
             SLEEP => {

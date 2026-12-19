@@ -1,10 +1,14 @@
 //! Inode handles reserve the upper three bits for the volume index.
 //! Paths are traversed component by component, including mount crossings.
+mod name;
+mod path;
 use crate::{
     disk,
     process::{Kernel, State},
     procfs,
 };
+pub use name::Name;
+pub use path::{IN_ROOT, Location};
 use shared::{abi::*, fs::*};
 
 pub const RAM: u16 = 0x0101;
@@ -166,71 +170,13 @@ impl<'a> Vfs<'a> {
         Ok(next)
     }
 }
-enum FinalLink {
-    Follow,
-    Preserve,
-}
 impl Kernel<'_> {
-    pub fn resolve(&self, path: &str) -> Result<u16> {
-        self.resolve_from(
-            self.tasks[self.current].cwd,
-            path,
-            FinalLink::Follow,
-            &mut 16,
-        )
-    }
-    pub fn nofollow(&self, path: &str) -> Result<u16> {
-        self.resolve_from(
-            self.tasks[self.current].cwd,
-            path,
-            FinalLink::Preserve,
-            &mut 16,
-        )
-    }
-    fn resolve_from(
-        &self,
-        start: u16,
-        path: &str,
-        last: FinalLink,
-        links: &mut usize,
-    ) -> Result<u16> {
-        if path.is_empty() {
-            return Err(ENOENT);
-        }
-        let t = &self.tasks[self.current];
-        let mut n = if path.starts_with('/') { t.root } else { start };
-        let mut parts = path.split('/').filter(|p| !p.is_empty()).peekable();
-        while let Some(part) = parts.next() {
-            if !self.fs.is_dir(n)? {
-                return Err(ENOTDIR);
-            }
-            t.id.permit(self.fs.meta(n)?, 1)?;
-            let parent = n;
-            n = if procfs::virtual_node(n) {
-                self.proc_step(n, part)?
-            } else {
-                self.fs.step(n, part, t.root)?
-            };
-            if (matches!(last, FinalLink::Follow) || parts.peek().is_some() || path.ends_with('/'))
-                && self.fs.meta(n)?.mode & 0xf000 == LINK_MODE
-            {
-                *links = links.checked_sub(1).ok_or(ELOOP)?;
-                let mut buf = [0u8; BLOCK];
-                let len = self.fs.read(n, 0, &mut buf)?;
-                let raw = &buf[..len];
-                let target = core::str::from_utf8(raw.split(|b| *b == 0).next().ok_or(EINVAL)?)
-                    .map_err(|_| EINVAL)?;
-                n = self.resolve_from(parent, target, FinalLink::Follow, links)?;
-            }
-        }
-        if path.ends_with('/') && !self.fs.is_dir(n)? {
-            return Err(ENOTDIR);
-        }
-        Ok(n)
-    }
     pub fn cwd(&self, out: &mut [u8]) -> Result<usize> {
+        self.dir_path(self.tasks[self.current].cwd, out)
+    }
+    pub fn dir_path(&self, mut n: u16, out: &mut [u8]) -> Result<usize> {
         let t = &self.tasks[self.current];
-        let mut n = t.cwd;
+        self.in_root(n)?;
         let mut p = out.len();
         if n == t.root {
             *out.first_mut().ok_or(ENAMETOOLONG)? = b'/';
@@ -261,26 +207,44 @@ impl Kernel<'_> {
         out.copy_within(p.., 0);
         Ok(out.len() - p)
     }
-    fn parent<'b>(&self, path: &'b str) -> Result<(u16, &'b str)> {
-        let (d, name) = match path.rsplit_once('/') {
-            Some(("", n)) => (self.tasks[self.current].root, n),
-            Some((dir, n)) => (self.resolve(dir)?, n),
-            None => (self.tasks[self.current].cwd, path),
+    fn parent_at<'b>(&self, start: u16, path: &'b str) -> Result<(u16, &'b str)> {
+        if path.is_empty() {
+            return Err(ENOENT);
+        }
+        let (dir, name) = match path.rsplit_once('/') {
+            Some(("", name)) => (self.tasks[self.current].root, name),
+            Some((parent, name)) => (self.resolve_at(start, parent, 0)?, name),
+            None => (start, path),
         };
+        self.check_parent(dir, name)?;
+        Ok((dir, name))
+    }
+    fn check_parent(&self, d: u16, name: &str) -> Result<()> {
         if matches!(name, "" | "." | "..") {
             return Err(EINVAL);
         }
-        if !self.fs.is_dir(d)? {
-            return Err(ENOTDIR);
+        if name.len() > NAME {
+            return Err(ENAMETOOLONG);
         }
+        self.in_root(d)?;
         self.tasks[self.current].id.permit(self.fs.meta(d)?, 3)?;
-        self.fs.writable(d)?;
-        Ok((d, name))
+        self.fs.writable(d)
     }
-    pub fn create_node(&mut self, path: &str, mode: u16, device: u16) -> Result<u16> {
-        let (d, name) = self.parent(path)?;
+    pub fn create_at(&mut self, start: u16, path: &str, mode: u16, device: u16) -> Result<u16> {
+        let (dir, name) = self.parent_at(start, path)?;
+        self.insert_node(dir, name, mode, device)
+    }
+    pub fn create_child(&mut self, dir: u16, name: &str, mode: u16) -> Result<u16> {
+        self.check_parent(dir, name)?;
+        self.insert_node(dir, name, mode, 0)
+    }
+    fn insert_node(&mut self, d: u16, name: &str, mode: u16, device: u16) -> Result<u16> {
         let id = self.tasks[self.current].id;
-        let mode = mode & !id.mask;
+        let mode = if mode & 0xf000 == LINK_MODE {
+            mode
+        } else {
+            mode & !id.mask
+        };
         let v = volume(d);
         let n = encode(v, self.fs.disks[v].create(d & MASK, name, mode)?);
         let mut m = self.fs.meta(n)?;
@@ -295,27 +259,36 @@ impl Kernel<'_> {
         Ok(n)
     }
     pub fn symlink(&mut self, target: &str, new: &str) -> Result<usize> {
+        self.symlink_at(target, self.tasks[self.current].cwd, new)
+    }
+    pub fn symlink_at(&mut self, target: &str, dir: u16, new: &str) -> Result<usize> {
         if target.is_empty() {
             return Err(ENOENT);
         }
-        let n = self.create_node(new, LINK_MODE | 0o777, 0)?;
+        let n = self.create_at(dir, new, LINK_MODE | 0o777, 0)?;
         let result = self.fs.write(n, 0, target.as_bytes());
         if result != Ok(target.len()) {
-            self.remove(new, UNLINK)?;
+            self.remove_at(dir, new, UNLINK)?;
             return Err(result.err().unwrap_or(ENOSPC));
         }
         Ok(0)
     }
     pub fn readlink(&mut self, path: &str, addr: usize, count: usize) -> Result<usize> {
+        self.readlink_node(self.nofollow(path)?, addr, count)
+    }
+    pub fn readlink_node(&mut self, n: u16, addr: usize, count: usize) -> Result<usize> {
         if count == 0 {
             return Err(EINVAL);
         }
-        let n = self.nofollow(path)?;
         if self.fs.meta(n)?.mode & 0xf000 != LINK_MODE {
             return Err(EINVAL);
         }
         let mut data = [0; BLOCK];
-        let len = self.fs.read(n, 0, &mut data[..count.min(BLOCK)])?;
+        let len = if procfs::is_link(n) {
+            self.proc_readlink(n, &mut data)?.min(count)
+        } else {
+            self.fs.read(n, 0, &mut data[..count.min(BLOCK)])?
+        };
         let len = data[..len].iter().position(|b| *b == 0).unwrap_or(len);
         self.tasks[self.current]
             .space
@@ -323,8 +296,14 @@ impl Kernel<'_> {
         Ok(len)
     }
     pub fn hard_link(&mut self, old: &str, new: &str) -> Result<usize> {
-        let n = self.resolve(old)?;
-        let (d, name) = self.parent(new)?;
+        let n = self.nofollow(old)?;
+        self.link_at(n, self.tasks[self.current].cwd, new)
+    }
+    pub fn link_at(&mut self, n: u16, dir: u16, new: &str) -> Result<usize> {
+        let (d, name) = self.parent_at(dir, new)?;
+        if self.fs.meta(n)?.links == 0 {
+            return Err(ENOENT);
+        }
         if volume(d) != volume(n) {
             return Err(EXDEV);
         }
@@ -346,14 +325,26 @@ impl Kernel<'_> {
         Ok(())
     }
     pub fn rename(&mut self, old: &str, new: &str) -> Result<usize> {
-        let (src, from) = self.parent(old)?;
-        let (dst, to) = self.parent(new)?;
+        let cwd = self.tasks[self.current].cwd;
+        self.rename_at(cwd, old, cwd, new, 0)
+    }
+    pub fn rename_at(
+        &mut self,
+        old_dir: u16,
+        old: &str,
+        new_dir: u16,
+        new: &str,
+        flags: usize,
+    ) -> Result<usize> {
+        let (src, from) = self.parent_at(old_dir, old)?;
+        let (dst, to) = self.parent_at(new_dir, new)?;
         if volume(src) != volume(dst) {
             return Err(EXDEV);
         }
-        let n = self.nofollow(old)?;
+        let n = self.resolve_at(src, from, AT_SYMLINK_NOFOLLOW)?;
         self.may_replace(src, n)?;
-        match self.nofollow(new) {
+        match self.resolve_at(dst, to, AT_SYMLINK_NOFOLLOW) {
+            Ok(_) if flags & 1 != 0 => return Err(EEXIST),
             Ok(m) if m == n => return Ok(0),
             Ok(m) => {
                 self.may_replace(dst, m)?;
@@ -379,6 +370,8 @@ impl Kernel<'_> {
                 self.fs.reclaim(m)?;
             }
         }
+        self.update_names(dst, to, None);
+        self.update_names(src, from, Some(Name::new(dst, to)?));
         let now = self.now() as u32;
         for d in [src, dst] {
             self.fs.touch(d, now, true)?;
@@ -387,8 +380,20 @@ impl Kernel<'_> {
         Ok(0)
     }
     pub fn remove(&mut self, path: &str, op: usize) -> Result<()> {
-        let (d, name) = self.parent(path)?;
-        let n = self.nofollow(path)?;
+        self.remove_at(self.tasks[self.current].cwd, path, op)
+    }
+    pub fn remove_at(&mut self, start: u16, path: &str, op: usize) -> Result<()> {
+        if path.ends_with('/') {
+            self.resolve_at(start, path, 0)?;
+            if op == UNLINK {
+                return Err(EISDIR);
+            }
+            if path.trim_end_matches('/').is_empty() {
+                return Err(EBUSY);
+            }
+        }
+        let (d, name) = self.parent_at(start, path.trim_end_matches('/'))?;
+        let n = self.resolve_at(d, name, AT_SYMLINK_NOFOLLOW)?;
         if volume(n) != volume(d)
             || n & MASK == ROOT
             || (op == RMDIR
@@ -409,6 +414,7 @@ impl Kernel<'_> {
                 Remove::File
             },
         )?;
+        self.update_names(d, name, None);
         let now = self.now() as u32;
         self.fs.touch(n, now, false)?;
         self.fs.touch(d, now, true)?;

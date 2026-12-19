@@ -31,6 +31,13 @@ impl Source {
             end: 0,
         })
     }
+    pub fn seed(&mut self) -> Result<[u8; 16]> {
+        let mut seed = [0; 16];
+        if self.read(&mut seed, false)? != seed.len() {
+            return Err(EIO);
+        }
+        Ok(seed)
+    }
     pub fn read(&mut self, out: &mut [u8], nonblock: bool) -> Result<usize> {
         let mut written = 0;
         let start = timer::counter();

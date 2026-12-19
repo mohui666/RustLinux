@@ -1,5 +1,7 @@
 //! Read-only process, memory, and network information. No snapshots go to
 //! the disk. An open descriptor pins the PID it observed, not just its slot.
+mod status;
+mod tasks;
 use crate::{
     process::{Kernel, State, Task},
     syscall::Text,
@@ -7,14 +9,16 @@ use crate::{
 use core::fmt::Write;
 use shared::{
     abi::*,
-    fs::{DIR, FILE, Meta},
+    fs::{DIR, FILE, LINK_MODE, Meta},
 };
+use tasks::*;
 
 pub const ENTRY: usize = 16;
 pub const ROOT: u16 = 0xe001;
 const NET: u16 = 0xe002;
+pub const SELF: u16 = ROOT + 11;
+pub const THREAD_SELF: u16 = ROOT + 12;
 const PROCESS: u16 = 0xe100;
-const PID_STEP: u16 = 8;
 const TOP: &[(&str, u16)] = &[
     ("net", NET),
     ("version", ROOT + 2),
@@ -28,17 +32,25 @@ const TOP: &[(&str, u16)] = &[
     ("interrupts", ROOT + 10),
 ];
 const NETWORK: &[&str] = &["dev", "tcp", "udp", "arp", "route", "sockstat"];
-const TASK: &[&str] = &["stat", "status", "cmdline", "statm"];
 const NET_BASE: u16 = ROOT + 32;
 pub fn virtual_node(node: u16) -> bool {
     node >= ROOT
 }
 pub fn is_dir(n: u16) -> bool {
-    n == ROOT || n == NET || (n >= PROCESS && (n - PROCESS).is_multiple_of(PID_STEP))
+    n == ROOT || n == NET || (n >= PROCESS && matches!(part(n), 0 | FD_DIR | INFO_DIR | TASK_DIR))
+}
+pub fn is_link(n: u16) -> bool {
+    matches!(n, SELF | THREAD_SELF) || link(n)
 }
 pub fn meta(n: u16) -> Meta {
     Meta {
-        mode: if is_dir(n) { DIR | 0o555 } else { FILE | 0o444 },
+        mode: if is_dir(n) {
+            DIR | 0o555
+        } else if is_link(n) {
+            LINK_MODE | 0o777
+        } else {
+            FILE | 0o444
+        },
         links: if is_dir(n) { 2 } else { 1 },
         ..Meta::default()
     }
@@ -73,6 +85,21 @@ fn directory_entry(out: &mut [u8; 4096], at: &mut usize, ino: u16, name: &[u8]) 
     Ok(())
 }
 impl Kernel<'_> {
+    fn leader_id(&self, i: usize) -> Result<u16> {
+        let tgid = self.tasks[i].tgid;
+        self.tasks
+            .iter()
+            .position(|t| t.state != State::Free && t.pid == tgid)
+            .map(task_id)
+            .ok_or(ENOENT)
+    }
+    pub fn proc_self(&self, n: u16) -> Result<u16> {
+        if n == THREAD_SELF {
+            Ok(thread_id(self.current))
+        } else {
+            self.leader_id(self.current)
+        }
+    }
     pub fn proc_id(&self, n: u16) -> Result<usize> {
         if n < PROCESS {
             return Ok(0);
@@ -82,6 +109,7 @@ impl Kernel<'_> {
             .get(task_index(n))
             .filter(|t| t.state != State::Free)
             .ok_or(ENOENT)?;
+        self.proc_access(n, task)?;
         Ok(task.pid)
     }
     pub fn proc_step(&self, n: u16, part: &str) -> Result<u16> {
@@ -92,16 +120,27 @@ impl Kernel<'_> {
             if n == self.tasks[self.current].root {
                 return Ok(n);
             }
-            return Ok(if n == ROOT { shared::fs::ROOT } else { ROOT });
+            return Ok(if n == ROOT {
+                shared::fs::ROOT
+            } else if fd_dir(n) || task_dir(n) {
+                n - tasks::part(n)
+            } else if is_thread(n) {
+                self.leader_id(task_index(n))? + TASK_DIR
+            } else {
+                ROOT
+            });
         }
         if n == ROOT {
             if part == "self" {
-                return Ok(task_id(self.current));
+                return Ok(SELF);
+            }
+            if part == "thread-self" {
+                return Ok(THREAD_SELF);
             }
             if let Some((_, node)) = TOP.iter().find(|(name, _)| *name == part) {
                 return Ok(*node);
             }
-            let pid = part.parse::<usize>().map_err(|_| ENOENT)?;
+            let pid = number(part)?;
             return self
                 .tasks
                 .iter()
@@ -109,11 +148,25 @@ impl Kernel<'_> {
                 .map(task_id)
                 .ok_or(ENOENT);
         }
+        if fd_dir(n) {
+            return self.proc_descriptor(n, part);
+        }
+        if task_dir(n) {
+            self.proc_id(n)?;
+            let group = self.tasks[task_index(n)].tgid;
+            let tid = number(part)?;
+            return self
+                .tasks
+                .iter()
+                .position(|t| t.state != State::Free && t.tgid == group && t.pid == tid)
+                .map(thread_id)
+                .ok_or(ENOENT);
+        }
         let (names, base) = if n == NET {
             (NETWORK, NET_BASE)
         } else {
             self.proc_id(n)?;
-            (TASK, n + 1)
+            (task_names(n), n + 1)
         };
         names
             .iter()
@@ -125,6 +178,7 @@ impl Kernel<'_> {
         match n {
             ROOT => out.write_str("proc"),
             NET => out.write_str("net"),
+            _ if fd_dir(n) || task_dir(n) => out.write_str(TASK[usize::from(part(n) - 1)]),
             _ => write!(out, "{}", self.proc_id(n)?),
         }
         .map_err(|_| EIO)
@@ -137,22 +191,37 @@ impl Kernel<'_> {
             for &(name, id) in TOP {
                 directory_entry(out, &mut pos, id, name.as_bytes())?;
             }
-            directory_entry(out, &mut pos, task_id(self.current), b"self")?;
+            directory_entry(out, &mut pos, SELF, b"self")?;
+            directory_entry(out, &mut pos, THREAD_SELF, b"thread-self")?;
+        }
+        if n == ROOT || task_dir(n) {
+            let group = if n == ROOT {
+                None
+            } else {
+                Some(self.tasks[task_index(n)].tgid)
+            };
             for (i, t) in self
                 .tasks
                 .iter()
                 .enumerate()
-                .filter(|(_, t)| t.state != State::Free)
+                .filter(|(_, t)| t.state != State::Free && t.tgid == group.unwrap_or(t.pid))
             {
                 let mut value = Text::new();
                 write!(value, "{}", t.pid).map_err(|_| EIO)?;
-                directory_entry(out, &mut pos, task_id(i), value.as_bytes())?;
+                let node = if group.is_some() {
+                    thread_id(i)
+                } else {
+                    task_id(i)
+                };
+                directory_entry(out, &mut pos, node, value.as_bytes())?;
             }
+        } else if fd_dir(n) {
+            self.proc_descriptors(n, out, &mut pos)?;
         } else {
             let (names, base) = if n == NET {
                 (NETWORK, NET_BASE)
             } else {
-                (TASK, n + 1)
+                (task_names(n), n + 1)
             };
             for (i, name) in names.iter().enumerate() {
                 directory_entry(out, &mut pos, base + i as u16, name.as_bytes())?;
@@ -163,6 +232,11 @@ impl Kernel<'_> {
     pub fn proc_read(&self, node: u16, pid: usize, offset: usize, dst: &mut [u8]) -> Result<usize> {
         if self.proc_id(node)? != pid {
             return Err(ENOENT);
+        }
+        if node >= PROCESS
+            && let Some(count) = self.proc_data(node, offset, dst)?
+        {
+            return Ok(count);
         }
         let mut raw = [0u8; 4096];
         let mut text = Text::new();
@@ -180,44 +254,7 @@ impl Kernel<'_> {
     }
     fn proc_text(&self, n: u16, out: &mut Text) -> core::fmt::Result {
         if n >= PROCESS {
-            let t = &self.tasks[task_index(n)];
-            let name = label(t);
-            let state = state(t);
-            let [resident, swapped, shared] = t.space.pages(&self.mem);
-            return match (n - PROCESS) % PID_STEP {
-                1 => writeln!(
-                    out,
-                    "{} ({name}) {state} {} {} {} 0 0 0 0 0 0 0 {} {} {} {} {} {} 0 0 0 {} {}",
-                    t.pid,
-                    t.ppid,
-                    t.group,
-                    t.session,
-                    t.ticks,
-                    t.system_ticks,
-                    t.child_ticks,
-                    t.child_system,
-                    t.priority,
-                    15 - t.priority as i32,
-                    (resident + swapped) * PAGE,
-                    resident
-                ),
-                2 => writeln!(
-                    out,
-                    "Name:\t{name}\nState:\t{state} ({})\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\nGid:\t{}\t{}\nVmRSS:\t{} kB\nVmSwap:\t{} kB",
-                    t.state.name(),
-                    t.pid,
-                    t.ppid,
-                    t.id.uid,
-                    t.id.euid,
-                    t.id.gid,
-                    t.id.egid,
-                    resident * 4,
-                    swapped * 4
-                ),
-                3 => write!(out, "{name}\0"),
-                4 => writeln!(out, "{} {resident} {shared} 0 0 0 0", resident + swapped),
-                _ => Err(core::fmt::Error),
-            };
+            return self.task_text(n, out);
         }
         let ticks = self.ticks;
         let [total, free, shared] = self.mem.usage();

@@ -1,0 +1,293 @@
+//! Native event descriptors. All persistent state is indexed by open file
+//! description, not by a process's fd. dup and fork therefore share counters,
+//! timer expirations, and epoll interests until the last reference is closed.
+mod epoll;
+mod ready;
+use super::*;
+use epoll::Interests;
+use ready::{IN, OUT};
+
+const NANOS_PER_SECOND: u64 = 1_000_000_000;
+const EFD_SEMAPHORE: usize = 1;
+const TFD_TIMER_ABSTIME: usize = 1;
+
+#[derive(Clone, Copy)]
+enum Event {
+    Counter { value: u64, semaphore: bool },
+    Timer(Timer),
+    Epoll { cursor: usize },
+}
+
+pub(super) struct Events {
+    objects: [Option<Event>; FILES],
+    interests: Interests,
+}
+
+impl Events {
+    pub(super) fn new() -> Self {
+        Self {
+            objects: [None; FILES],
+            interests: Interests::new(),
+        }
+    }
+    pub(super) fn proc_name(&self, index: usize) -> Option<&'static str> {
+        Some(match self.objects.get(index)?.as_ref()? {
+            Event::Counter { .. } => "[eventfd]",
+            Event::Timer(_) => "[timerfd]",
+            Event::Epoll { .. } => "[eventpoll]",
+        })
+    }
+    pub(super) fn close(&mut self, index: usize) {
+        self.objects[index] = None;
+        self.interests.close(index);
+    }
+}
+
+// Expirations are calculated from the original deadline. An interval that
+// fires during a delayed reader's time slice is neither lost nor rescheduled
+// relative to the read.
+#[derive(Clone, Copy)]
+struct Timer {
+    clock: usize,
+    absolute: bool,
+    deadline: Option<u64>,
+    period: u64,
+}
+
+fn put_time(data: &mut [u8], ns: u64, unit: u64) {
+    data[..8].copy_from_slice(&(ns / NANOS_PER_SECOND).to_le_bytes());
+    data[8..16].copy_from_slice(&((ns % NANOS_PER_SECOND) / unit).to_le_bytes());
+}
+
+impl Timer {
+    fn now(self, kernel: &Kernel<'_>) -> Result<u64> {
+        // Relative realtime timers are insensitive to wall clock changes.
+        kernel.clock_ns(if self.clock == 0 && !self.absolute {
+            1
+        } else {
+            self.clock
+        })
+    }
+    fn pending(self, now: u64) -> u64 {
+        let Some(elapsed) = self.deadline.and_then(|at| now.checked_sub(at)) else {
+            return 0;
+        };
+        elapsed
+            .checked_div(self.period)
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+    fn next(self, now: u64) -> Option<u64> {
+        let at = self.deadline?;
+        if at > now {
+            return Some(at);
+        }
+        if self.period == 0 {
+            return None;
+        }
+        now.checked_add(self.period - (now - at) % self.period)
+    }
+    fn remaining(self, now: u64) -> [u8; 32] {
+        let mut data = [0; 32];
+        put_time(&mut data[..16], self.period, 1);
+        put_time(&mut data[16..], self.next(now).unwrap_or(now) - now, 1);
+        data
+    }
+}
+
+impl Kernel<'_> {
+    pub fn event_call(&mut self, op: usize, args: [usize; 6]) -> Result<usize> {
+        let [a, b, c, d, ..] = args;
+        match op {
+            POLL | PPOLL | PSELECT6 | EPOLL_WAIT | EPOLL_PWAIT | EPOLL_PWAIT2 => {
+                self.event_wait(op, args)
+            }
+            EPOLL_CREATE | EPOLL_CREATE1 => {
+                if op == EPOLL_CREATE && a as i32 <= 0 {
+                    return Err(EINVAL);
+                }
+                let flags = if op == EPOLL_CREATE1 { a } else { 0 };
+                if flags & !CLOEXEC != 0 {
+                    return Err(EINVAL);
+                }
+                self.install_event(Event::Epoll { cursor: 0 }, flags)
+            }
+            EPOLL_CTL => self.epoll_ctl(a, b, c, d),
+            EVENTFD | EVENTFD2 => {
+                let flags = if op == EVENTFD2 { b } else { 0 };
+                if flags & !(EFD_SEMAPHORE | NONBLOCK | CLOEXEC) != 0 {
+                    return Err(EINVAL);
+                }
+                self.install_event(
+                    Event::Counter {
+                        value: u64::from(a as u32),
+                        semaphore: flags & EFD_SEMAPHORE != 0,
+                    },
+                    flags,
+                )
+            }
+            TIMERFD_CREATE => {
+                if !matches!(a, 0 | 1 | 7) || b & !(NONBLOCK | CLOEXEC) != 0 {
+                    return Err(EINVAL);
+                }
+                self.install_event(
+                    Event::Timer(Timer {
+                        clock: a,
+                        absolute: false,
+                        deadline: None,
+                        period: 0,
+                    }),
+                    b,
+                )
+            }
+            TIMERFD_GETTIME | TIMERFD_SETTIME => self.timer_control(op, a, b, c, d),
+            _ => Err(ENOSYS),
+        }
+    }
+
+    fn install_event(&mut self, event: Event, flags: usize) -> Result<usize> {
+        let fd = self.free_fd()?;
+        let index = self.files.available()?;
+        self.files.events.objects[index] = Some(event);
+        self.files.table[index] = File {
+            kind: Kind::Event,
+            flags: RDWR | (flags & NONBLOCK),
+            refs: 1,
+            ..File::default()
+        };
+        let task = &mut self.tasks[self.current];
+        task.fds[fd] = Some(index);
+        if flags & CLOEXEC != 0 {
+            task.cloexec |= 1 << fd;
+        }
+        Ok(fd)
+    }
+
+    fn timer_control(
+        &mut self,
+        op: usize,
+        fd: usize,
+        b: usize,
+        c: usize,
+        d: usize,
+    ) -> Result<usize> {
+        let index = self.file(fd)?;
+        let Some(Event::Timer(mut timer)) = self.files.events.objects[index] else {
+            return Err(EINVAL);
+        };
+        let old = timer.remaining(timer.now(self)?);
+        if op == TIMERFD_GETTIME {
+            self.tasks[self.current]
+                .space
+                .write(&mut self.mem, b, &old)?;
+            return Ok(0);
+        }
+        if b & !TFD_TIMER_ABSTIME != 0 {
+            return Err(EINVAL);
+        }
+        let mut raw = [0; 32];
+        self.tasks[self.current].space.read(c, &mut raw)?;
+        let times = raw.as_chunks::<16>().0;
+        timer.period = crate::time::decode(times[0])?;
+        let ns = crate::time::decode(times[1])?;
+        timer.absolute = b & TFD_TIMER_ABSTIME != 0;
+        timer.deadline = if ns == 0 {
+            None
+        } else if timer.absolute {
+            Some(ns)
+        } else {
+            Some(timer.now(self)?.saturating_add(ns))
+        };
+        if d != 0 {
+            self.tasks[self.current]
+                .space
+                .write(&mut self.mem, d, &old)?;
+        }
+        self.files.events.objects[index] = Some(Event::Timer(timer));
+        self.files.events.interests.notify(index, IN);
+        Ok(0)
+    }
+
+    fn block_event_io(&mut self, index: usize) -> Result<usize> {
+        if self.files.table[index].flags & NONBLOCK != 0 {
+            return Err(EAGAIN);
+        }
+        let task = &mut self.tasks[self.current];
+        if task.pending_signal() {
+            return Err(EINTR);
+        }
+        task.state = State::Io;
+        Ok(0)
+    }
+
+    pub(super) fn event_io(
+        &mut self,
+        index: usize,
+        addr: usize,
+        count: usize,
+        op: usize,
+    ) -> Result<usize> {
+        if count < 8 {
+            return Err(EINVAL);
+        }
+        let mut event = self.files.events.objects[index].ok_or(EBADF)?;
+        let output = match &mut event {
+            Event::Counter { value, semaphore } if op == READ => {
+                if *value == 0 {
+                    return self.block_event_io(index);
+                }
+                let n = if *semaphore { 1 } else { *value };
+                *value -= n;
+                Some(n)
+            }
+            Event::Counter { value, .. } => {
+                if count != 8 {
+                    return Err(EINVAL);
+                }
+                let mut buf = [0; 8];
+                self.tasks[self.current].space.read(addr, &mut buf)?;
+                let n = u64::from_le_bytes(buf);
+                if n == u64::MAX {
+                    return Err(EINVAL);
+                }
+                if n >= u64::MAX - *value {
+                    return self.block_event_io(index);
+                }
+                *value += n;
+                None
+            }
+            Event::Timer(timer) if op == READ => {
+                let now = timer.now(self)?;
+                let n = timer.pending(now);
+                if n == 0 {
+                    return self.block_event_io(index);
+                }
+                timer.deadline = timer.next(now);
+                Some(n)
+            }
+            _ => return Err(EINVAL),
+        };
+        if let Some(n) = output {
+            self.tasks[self.current]
+                .space
+                .write(&mut self.mem, addr, &n.to_le_bytes())?;
+        }
+        self.files.events.objects[index] = Some(event);
+        let wake = match event {
+            Event::Counter { .. } if op == READ => OUT,
+            _ => IN,
+        };
+        self.files.events.interests.notify(index, wake);
+        Ok(8)
+    }
+
+    fn event_ready(&self, index: usize) -> Result<u32> {
+        match self.files.events.objects[index].ok_or(EBADF)? {
+            Event::Counter { value, .. } => {
+                Ok((u32::from(value != 0) * IN) | (u32::from(value < u64::MAX - 1) * OUT))
+            }
+            Event::Timer(timer) => Ok(u32::from(timer.pending(timer.now(self)?) != 0) * IN),
+            Event::Epoll { .. } => self.epoll_ready(index),
+        }
+    }
+}

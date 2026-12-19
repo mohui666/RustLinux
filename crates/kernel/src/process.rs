@@ -12,7 +12,7 @@ use shared::{
 };
 
 pub const SLOTS: usize = 64;
-const PRIORITY: u16 = 15;
+const PRIORITY: u16 = 20;
 #[derive(Default, Clone, Copy, PartialEq)]
 pub enum State {
     #[default]
@@ -47,19 +47,25 @@ pub struct Task {
     pub has_tty: bool,
     pub channel: usize,
     pub select_until: Option<usize>,
-    pub limits: [[u32; 2]; 6],
+    pub limits: [[u64; 2]; 16],
+    pub tgid: usize,
+    pub clear_tid: usize,
+    pub delay: Option<crate::time::Delay>,
+    pub batch: Option<crate::net::Batch>,
     pub sem_wait: Option<(usize, usize, bool)>,
     pub tty_wait: Option<(usize, usize)>,
     pub priority: u16,
     pub root: u16,
     pub cloexec: u32,
     pub signals: crate::signal::Signals,
+    pub start_ticks: usize,
     pub system_ticks: usize,
     pub child_ticks: usize,
     pub child_system: usize,
     pub fpu: arch::Fpu,
     pub pid: usize,
     pub exe: u16,
+    pub exe_name: crate::vfs::Name,
     pub ppid: usize,
     pub exit_signal: usize,
     pub group: usize,
@@ -109,9 +115,17 @@ pub fn boot() -> Result<()> {
     let mut mem = Memory::new();
     mem.swap.start()?;
     let executable = fs.lookup(ROOT, "/bin/sh")?;
-    let (space, frame) = elf::image(&fs, executable, &mut mem, &Args::shell())?;
+    let mut entropy = crate::entropy::Source::open()?;
+    let start = elf::Startup {
+        path: "/bin/sh",
+        id: crate::system::Credentials::default(),
+        random: entropy.seed()?,
+    };
+    let fs = crate::vfs::Vfs::new(fs, device)?;
+    let init = elf::Program::parse(&fs, executable, 0, false)?;
+    let (space, frame) = elf::image(&fs, &init, None, &mut mem, &Args::shell(), &start)?;
     let mut kernel = Kernel {
-        fs: crate::vfs::Vfs::new(fs, device)?,
+        fs,
         hostname: initial_name(),
         domain: initial_name(),
         machine: crate::info::Machine::new(),
@@ -120,7 +134,7 @@ pub fn boot() -> Result<()> {
         epoch: crate::system::rtc(),
         setup_done: false,
         calls: [0; COVERAGE_WORDS],
-        entropy: crate::entropy::Source::open()?,
+        entropy,
         net: crate::net::Network::new()?,
         ipc: crate::ipc::Ipc::default(),
         modules: crate::modules::Modules::new(),
@@ -139,8 +153,9 @@ pub fn boot() -> Result<()> {
     };
     let init = &mut kernel.tasks[0];
     init.pid = 1;
+    init.tgid = 1;
     init.exit_signal = 17;
-    init.limits = [[0x7fffffff; 2]; 6];
+    init.limits = crate::system::initial_limits();
     init.exe = executable;
     init.priority = PRIORITY;
     init.root = ROOT;
@@ -155,6 +170,7 @@ pub fn boot() -> Result<()> {
     init.fds[..3].copy_from_slice(&[Some(0), Some(1), Some(1)]);
     init.space = space;
     init.frame = frame;
+    kernel.tasks[0].exe_name = kernel.file_name(ROOT, "/bin/sh", executable)?;
     kernel.terminals[0].output(b"RustLinux | x86_64 UEFI | 32 MiB page pool | 100 Hz\n");
     kernel.terminals[0].output(b"root: ext2 on vda | init: /bin/sh (pid 1, ring 3)\n");
     use core::fmt::Write;
@@ -217,7 +233,7 @@ impl Kernel<'_> {
             && !self
                 .tasks
                 .iter()
-                .any(|t| t.exe == n || t.space.library == n)
+                .any(|t| t.exe == n || t.space.library == n || t.space.interp == n)
     }
     fn pick(&mut self) -> Option<usize> {
         let mut budgets: [Budget; SLOTS] = core::array::from_fn(|i| Budget {
@@ -275,8 +291,9 @@ impl Kernel<'_> {
                     }
                 }
             }
+            self.finish_delay(i);
             if self.deliver(i).is_err() {
-                self.terminate(i, 11)?;
+                self.terminate_group(i, 11)?;
             }
             if self.tasks[i].state != State::Ready {
                 continue;
@@ -329,7 +346,7 @@ impl Kernel<'_> {
                                     t.frame.error
                                 ));
                             }
-                            self.tasks[i].post(11);
+                            self.tasks[i].fault_signal(11, arch::fault_address());
                         }
                     }
                 }
@@ -341,19 +358,22 @@ impl Kernel<'_> {
                         arch::fault_address(),
                         task.frame.error
                     ));
-                    self.tasks[i].post(match trap {
-                        0 | 16 | 19 => 8,
-                        1 | 3 => 5,
-                        6 => 4,
-                        _ => 11,
-                    });
+                    let ip = task.frame.rip;
+                    task.fault_signal(
+                        match trap {
+                            0 | 16 | 19 => 8,
+                            1 | 3 => 5,
+                            6 => 4,
+                            _ => 11,
+                        },
+                        ip,
+                    );
                 }
             }
         }
     }
     pub fn fork(&mut self, stack: usize, flags: usize) -> Result<usize> {
-        // Linux uses child ESP first, then COPYVM | exit_signal.
-        if flags & !0x1ff != 0 || flags & 255 > 32 {
+        if flags & !0x1ff != 0 || flags & 255 > 64 {
             return Err(EINVAL);
         }
         let slot = self
@@ -380,14 +400,21 @@ impl Kernel<'_> {
         }
         self.tasks[slot] = Task {
             pid,
+            tgid: pid,
+            clear_tid: 0,
+            delay: None,
+            batch: None,
             exe: parent.exe,
+            exe_name: parent.exe_name,
             id: parent.id,
             cpu: crate::debug::Cpu {
+                fs_base: parent.cpu.fs_base,
+                gs_base: parent.cpu.gs_base,
                 ldt: parent.cpu.ldt,
                 ..crate::debug::Cpu::default()
             },
             trace: crate::debug::Trace::default(),
-            signals: parent.signals.fork(),
+            signals: parent.signals.fork(shared),
             session: parent.session,
             leader: false,
             priority: parent.priority,
@@ -399,6 +426,7 @@ impl Kernel<'_> {
             select_until: None,
             limits: parent.limits,
             root: parent.root,
+            start_ticks: self.ticks,
             system_ticks: 0,
             child_ticks: 0,
             child_system: 0,
@@ -426,6 +454,7 @@ impl Kernel<'_> {
         let i = self.current;
         self.flush_maps()?;
         let mut n = self.resolve(path)?;
+        let mut exe_name = self.file_name(self.tasks[i].cwd, path, n)?;
         let mut args = Args::copy(&self.tasks[i].space, argv, env)?;
         let id = self.tasks[i].id;
         id.permit(self.fs.meta(n)?, 1)?;
@@ -442,11 +471,50 @@ impl Kernel<'_> {
             };
             args.script(exe.rsplit('/').next().ok_or(ENOEXEC)?, opt, path)?;
             n = self.resolve(exe)?;
+            exe_name = self.file_name(self.tasks[i].cwd, exe, n)?;
         }
         let m = self.fs.meta(n)?;
         id.permit(m, 1)?;
-        let (vol, local) = self.fs.split(n);
-        let (mut space, frame) = elf::image(vol, local, &mut self.mem, &args)?;
+        let random = self.entropy.seed()?;
+        let seed =
+            |i: usize| u32::from_le_bytes([random[i], random[i + 1], random[i + 2], random[i + 3]]);
+        let program = elf::Program::parse(&self.fs, n, seed(0), false)?;
+        let mut buf = [0; MAX_PATH];
+        let loader = if let Some(path) = program.interpreter(&self.fs, &mut buf)? {
+            let loader = self.resolve(path)?;
+            if self.fs.is_dir(loader)? {
+                return Err(EISDIR);
+            }
+            id.permit(self.fs.meta(loader)?, 1)?;
+            let name = self.file_name(self.tasks[i].cwd, path, loader)?;
+            let image = elf::Program::parse(&self.fs, loader, seed(4), true).map_err(|e| {
+                if e == ENOEXEC || e == EINVAL {
+                    ELIBBAD
+                } else {
+                    e
+                }
+            })?;
+            Some((image, name))
+        } else {
+            None
+        };
+        let mut start = elf::Startup {
+            path,
+            id,
+            random: self.entropy.seed()?,
+        };
+        if !self.tasks[i].trace.attached {
+            if m.mode & 0o4000 != 0 {
+                start.id.euid = m.uid;
+            }
+            if m.mode & 0o2000 != 0 {
+                start.id.egid = m.gid;
+            }
+        }
+        start.id.saved_uid = start.id.euid;
+        start.id.saved_gid = start.id.egid;
+        let (mut space, frame) =
+            elf::image(&self.fs, &program, loader, &mut self.mem, &args, &start)?;
         for fd in 0..FD_COUNT {
             if self.tasks[i].cloexec & (1 << fd) != 0 {
                 self.close(i, fd)?;
@@ -455,6 +523,9 @@ impl Kernel<'_> {
         self.release_screen(i);
         let t = &mut self.tasks[i];
         t.signals.reset_exec();
+        t.clear_tid = 0;
+        t.delay = None;
+        t.batch = None;
         t.cpu = crate::debug::Cpu::default();
         if t.trace.attached {
             t.post(5);
@@ -462,15 +533,12 @@ impl Kernel<'_> {
         if i != 0 && t.leader && t.has_tty {
             self.terminals[t.channel].set_group(t.group);
         }
+        let old_interp = t.space.interp;
         let old = t.exe;
         t.exe = n;
+        t.exe_name = exe_name;
         t.fpu = arch::Fpu::default();
-        if !t.trace.attached && m.mode & 0o4000 != 0 {
-            t.id.euid = m.uid;
-        }
-        if !t.trace.attached && m.mode & 0o2000 != 0 {
-            t.id.egid = m.gid;
-        }
+        t.id = start.id;
         space.library = t.space.library;
         core::mem::replace(&mut t.space, space).destroy(&mut self.mem);
         t.frame = frame;
@@ -480,12 +548,38 @@ impl Kernel<'_> {
         t.name[..count].copy_from_slice(&name.as_bytes()[..count]);
         self.reap_mappings()?;
         self.ipc.collect(&mut self.mem);
+        if old_interp != 0 && old_interp != old && self.unused(old_interp) {
+            self.fs.reclaim(old_interp)?;
+        }
         if old != n && self.unused(old) {
             self.fs.reclaim(old)?;
         }
         Ok(0)
     }
+    pub fn terminate_group(&mut self, i: usize, status: i32) -> Result<()> {
+        let tgid = self.tasks[i].tgid;
+        for j in 0..SLOTS {
+            if j != i
+                && self.tasks[j].tgid == tgid
+                && !matches!(self.tasks[j].state, State::Free | State::Zombie(_))
+            {
+                self.terminate(j, status)?;
+            }
+        }
+        self.terminate(i, status)
+    }
     pub fn terminate(&mut self, i: usize, status: i32) -> Result<()> {
+        let clear = self.tasks[i].clear_tid;
+        if clear != 0
+            && self.tasks[i]
+                .space
+                .write(&mut self.mem, clear, &0i32.to_le_bytes())
+                .is_err()
+        {
+            // clear_child_tid is best-effort. An unmapped address must not
+            // keep the exiting task alive or trigger a second exit.
+            self.tasks[i].clear_tid = 0;
+        }
         self.release_screen(i);
         self.flush_maps()?;
         if i == 0 {
@@ -506,16 +600,20 @@ impl Kernel<'_> {
             }
         }
         let t = &mut self.tasks[i];
+        let interp = t.space.interp;
         let library = t.space.library;
         core::mem::take(&mut t.space).destroy(&mut self.mem);
         t.state = State::Zombie(status);
-        let (pid, ppid, exit_signal) = (t.pid, t.ppid, t.exit_signal);
+        let (pid, ppid, exit_signal, uid) = (t.pid, t.ppid, t.exit_signal, t.id.uid);
         let session = t.leader.then_some(t.session);
         let old = core::mem::take(&mut t.exe);
         self.reap_mappings()?;
         self.ipc.exit(&mut self.mem, pid);
         if self.unused(old) {
             self.fs.reclaim(old)?;
+        }
+        if interp != 0 && interp != old && interp != library && self.unused(interp) {
+            self.fs.reclaim(interp)?;
         }
         if library != 0 && library != old && self.unused(library) {
             self.fs.reclaim(library)?;
@@ -525,7 +623,7 @@ impl Kernel<'_> {
                 other.post(1);
             }
             if other.pid == ppid {
-                other.post(exit_signal);
+                other.post_exit(exit_signal, pid, uid, status);
             }
             if other.ppid == pid {
                 if other.trace.attached {

@@ -1,3 +1,6 @@
+mod at;
+mod events;
+mod vector;
 use crate::{
     arch,
     process::{Kernel, State},
@@ -9,7 +12,7 @@ use shared::{
     fs::{BLK, BLOCK, CHAR, DIR, FILE, MAX_FILE, Meta, NAME},
 };
 
-const FILES: usize = 64;
+const FILES: usize = 128;
 const PIPES: usize = 8;
 const CHUNK: usize = 4096;
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -22,6 +25,7 @@ enum Kind {
     Reader(usize),
     Writer(usize),
     Socket(crate::net::Socket),
+    Event,
 }
 #[derive(Clone, Copy, Default)]
 struct File {
@@ -49,14 +53,18 @@ impl Pipe {
     };
 }
 pub struct Files {
+    pub(crate) names: [crate::vfs::Name; FILES],
     table: [File; FILES],
     pipes: [Pipe; PIPES],
+    events: events::Events,
 }
 impl Files {
     pub fn new() -> Self {
         let mut files = Self {
+            names: [crate::vfs::Name::EMPTY; FILES],
             table: [File::default(); FILES],
             pipes: [Pipe::EMPTY; PIPES],
+            events: events::Events::new(),
         };
         files.table[0].refs = 1;
         files.table[1].refs = 2;
@@ -83,9 +91,11 @@ impl Files {
 }
 
 impl Kernel<'_> {
+    fn fd_limit(&self) -> usize {
+        (self.tasks[self.current].limits[7][0] as usize).min(FD_COUNT)
+    }
     fn free_fd(&self) -> Result<usize> {
-        self.tasks[self.current]
-            .fds
+        self.tasks[self.current].fds[..self.fd_limit()]
             .iter()
             .position(Option::is_none)
             .ok_or(EMFILE)
@@ -99,26 +109,23 @@ impl Kernel<'_> {
             .ok_or(EBADF)
     }
     pub fn open(&mut self, path: &str, flags: usize, mode: usize) -> Result<usize> {
+        self.open_at(AT_FDCWD, path, flags, mode, 0)
+    }
+    fn open_node(&mut self, n: u16, new: bool, flags: usize) -> Result<usize> {
         let fd = self.free_fd()?;
         let idx = self.files.available()?;
         let i = self.current;
-        if flags & 3 == 3 {
+        let path_only = flags & O_PATH != 0;
+        if !path_only && flags & 3 == 3 {
             return Err(EINVAL);
         }
-        let (n, new) = match self.resolve(path) {
-            Err(ENOENT) if flags & CREAT != 0 => (
-                self.create_node(path, FILE | (mode as u16 & 0o777), 0)?,
-                true,
-            ),
-            Ok(_) if flags & (CREAT | EXCL) == CREAT | EXCL => return Err(EEXIST),
-            other => (other?, false),
-        };
         let m = self.fs.meta(n)?;
         let kind = m.mode & 0xf000;
-        if !new {
-            self.tasks[i].id.permit(m, [4, 2, 6, 0][flags & 3])?;
+        if !new && !path_only {
+            let need = [4, 2, 6, 0][flags & 3] | if flags & TRUNC != 0 { 2 } else { 0 };
+            self.tasks[i].id.permit(m, need)?;
         }
-        if flags & 3 != RDONLY {
+        if !path_only && (flags & 3 != RDONLY || flags & TRUNC != 0) {
             if kind == DIR {
                 return Err(EISDIR);
             }
@@ -134,16 +141,18 @@ impl Kernel<'_> {
                 }
             }
         }
-        if kind == BLK && m.device == MEDIA {
+        if !path_only && kind == BLK && m.device == MEDIA {
             self.fs.media()?;
             if flags & 3 != RDONLY || flags & TRUNC != 0 {
                 return Err(EROFS);
             }
         }
-        if kind == CHAR && m.device == 0x500 && !self.tasks[i].has_tty {
+        if !path_only && kind == CHAR && m.device == 0x500 && !self.tasks[i].has_tty {
             return Err(EPERM);
         }
-        let kind = if kind == CHAR && matches!(m.device >> 8, 4 | 5) {
+        let kind = if path_only {
+            Kind::Disk(n)
+        } else if kind == CHAR && matches!(m.device >> 8, 4 | 5) {
             let task = &mut self.tasks[i];
             let channel = match m.device {
                 0x500 => task.channel,
@@ -167,12 +176,19 @@ impl Kernel<'_> {
         };
         self.files.table[idx] = File {
             kind,
-            flags,
+            flags: if path_only {
+                flags & (O_PATH | NOFOLLOW | DIRECTORY)
+            } else {
+                flags & !(CLOEXEC | CREAT | EXCL | TRUNC)
+            },
             proc_pid: self.proc_id(n)?,
             refs: 1,
             pos: 0,
         };
         self.tasks[i].fds[fd] = Some(idx);
+        if flags & CLOEXEC != 0 {
+            self.tasks[i].cloexec |= 1 << fd;
+        }
         Ok(fd)
     }
     pub fn close(&mut self, i: usize, fd: usize) -> Result<usize> {
@@ -185,6 +201,8 @@ impl Kernel<'_> {
         let file = &mut self.files.table[idx];
         file.refs -= 1;
         if file.refs == 0 {
+            self.files.events.close(idx);
+            self.files.names[idx] = crate::vfs::Name::EMPTY;
             match file.kind {
                 Kind::Disk(n) | Kind::Terminal(n, _) | Kind::Device(n, _) => {
                     if self.unused(n) {
@@ -194,7 +212,7 @@ impl Kernel<'_> {
                 Kind::Reader(p) => self.files.pipes[p].reader = false,
                 Kind::Writer(p) => self.files.pipes[p].writer = false,
                 Kind::Socket(s) => self.net.close(s)?,
-                Kind::Console => {}
+                Kind::Console | Kind::Event => {}
             }
         }
         Ok(0)
@@ -202,7 +220,7 @@ impl Kernel<'_> {
     pub fn duplicate(&mut self, old: usize, target: Option<usize>) -> Result<usize> {
         let idx = self.file(old)?;
         let new = match target {
-            Some(n) if n < FD_COUNT => n,
+            Some(n) if n < self.fd_limit() || n == old => n,
             Some(_) => return Err(EBADF),
             None => self.free_fd()?,
         };
@@ -216,15 +234,27 @@ impl Kernel<'_> {
         self.tasks[self.current].fds[new] = Some(idx);
         Ok(new)
     }
-    pub fn pipe(&mut self, addr: usize) -> Result<usize> {
+    pub fn dup3(&mut self, old: usize, new: usize, flags: usize) -> Result<usize> {
+        if old == new || flags & !CLOEXEC != 0 {
+            return Err(EINVAL);
+        }
+        let fd = self.duplicate(old, Some(new))?;
+        if flags & CLOEXEC != 0 {
+            self.tasks[self.current].cloexec |= 1 << fd;
+        }
+        Ok(fd)
+    }
+    pub fn pipe(&mut self, addr: usize, flags: usize) -> Result<usize> {
+        if flags & !(CLOEXEC | NONBLOCK) != 0 {
+            return Err(EINVAL);
+        }
         let p = self
             .files
             .pipes
             .iter()
             .position(|q| !q.reader && !q.writer)
             .ok_or(EMFILE)?;
-        if self.tasks[self.current]
-            .fds
+        if self.tasks[self.current].fds[..self.fd_limit()]
             .iter()
             .filter(|fd| fd.is_none())
             .count()
@@ -242,12 +272,13 @@ impl Kernel<'_> {
             let idx = self.files.available()?;
             self.files.table[idx] = File {
                 kind,
-                flags: i,
+                flags: i | (flags & NONBLOCK),
                 proc_pid: 0,
                 refs: 1,
                 pos: 0,
             };
             self.tasks[self.current].fds[fd] = Some(idx);
+            self.set_descriptor_flags(fd, flags)?;
             result[i * 4..i * 4 + 4].copy_from_slice(&(fd as u32).to_le_bytes());
         }
         self.files.pipes[p] = Pipe {
@@ -263,6 +294,12 @@ impl Kernel<'_> {
     pub fn read(&mut self, fd: usize, addr: usize, count: usize) -> Result<usize> {
         let stamp = self.now() as u32;
         let idx = self.file(fd)?;
+        if self.files.table[idx].flags & O_PATH != 0 {
+            return Err(EBADF);
+        }
+        if self.files.table[idx].kind == Kind::Event {
+            return self.event_io(idx, addr, count, READ);
+        }
         if matches!(self.files.table[idx].kind, Kind::Socket(_)) {
             return self.socket_io(RECVFROM, [fd, addr, count, 0, 0, 0]);
         }
@@ -331,6 +368,9 @@ impl Kernel<'_> {
                 size
             }
             Kind::Disk(n) => {
+                if self.fs.is_dir(n)? {
+                    return Err(EISDIR);
+                }
                 self.mem.flush_pages(&mut self.fs, Some(n), stamp)?;
                 let size = self.fs.read(n, f.pos, &mut buf[..len])?;
                 if self.fs.writable(n).is_ok() {
@@ -366,6 +406,12 @@ impl Kernel<'_> {
     pub fn write(&mut self, fd: usize, addr: usize, count: usize) -> Result<usize> {
         let stamp = self.now() as u32;
         let idx = self.file(fd)?;
+        if self.files.table[idx].flags & O_PATH != 0 {
+            return Err(EBADF);
+        }
+        if self.files.table[idx].kind == Kind::Event {
+            return self.event_io(idx, addr, count, WRITE);
+        }
         if matches!(self.files.table[idx].kind, Kind::Socket(_)) {
             return self.socket_io(SENDTO, [fd, addr, count, 0, 0, 0]);
         }
@@ -437,7 +483,14 @@ impl Kernel<'_> {
                     f.pos = self.fs.len(n)?;
                 }
                 self.mem.flush_pages(&mut self.fs, Some(n), stamp)?;
-                let size = self.fs.write(n, f.pos, buf)?;
+                let limit = task.limits[1][0] as usize;
+                if f.pos >= limit {
+                    task.post(25);
+                    return Err(EFBIG);
+                }
+                let size = self
+                    .fs
+                    .write(n, f.pos, &buf[..buf.len().min(limit - f.pos)])?;
                 self.mem.refresh(&self.fs, n)?;
                 let mut m = self.fs.meta(n)?;
                 let now = stamp;
@@ -453,7 +506,7 @@ impl Kernel<'_> {
                     task.post(13);
                     return Err(EPIPE);
                 }
-                if q.len == CHUNK {
+                if q.len == CHUNK || count <= CHUNK && CHUNK - q.len < count {
                     if f.flags & NONBLOCK != 0 {
                         return Err(EAGAIN);
                     }
@@ -473,8 +526,11 @@ impl Kernel<'_> {
     pub fn seek(&mut self, fd: usize, delta: usize, origin: usize) -> Result<usize> {
         let idx = self.file(fd)?;
         let file = &mut self.files.table[idx];
+        if file.flags & O_PATH != 0 {
+            return Err(EBADF);
+        }
         let (Kind::Disk(n) | Kind::Device(n, _)) = file.kind else {
-            return Err(EINVAL);
+            return Err(ESPIPE);
         };
         let media =
             matches!(file.kind, Kind::Device(_, MEDIA)) && self.fs.meta(n)?.mode & 0xf000 == BLK;
@@ -490,13 +546,7 @@ impl Kernel<'_> {
             2 => self.fs.len(n)?,
             _ => return Err(EINVAL),
         };
-        let pos = base
-            .checked_add_signed(if media {
-                delta as isize
-            } else {
-                delta as i32 as isize
-            })
-            .ok_or(EINVAL)?;
+        let pos = base.checked_add_signed(delta as isize).ok_or(EINVAL)?;
         if pos > max {
             return Err(EINVAL);
         }
@@ -506,16 +556,15 @@ impl Kernel<'_> {
 
     pub fn fcntl(&mut self, fd: usize, op: usize, arg: usize) -> Result<usize> {
         let idx = self.file(fd)?;
+        let limit = self.fd_limit();
         let t = &mut self.tasks[self.current];
         match op {
-            0 => {
-                if arg >= FD_COUNT {
+            0 | 1030 => {
+                if arg >= limit {
                     return Err(EINVAL);
                 }
-                let slot = (arg..FD_COUNT)
-                    .find(|&k| t.fds[k].is_none())
-                    .ok_or(EMFILE)?;
-                self.duplicate(fd, Some(slot))
+                let slot = (arg..limit).find(|&k| t.fds[k].is_none()).ok_or(EMFILE)?;
+                self.dup3(fd, slot, if op == 1030 { CLOEXEC } else { 0 })
             }
             1 => Ok(((t.cloexec >> fd) & 1) as usize),
             2 => {
@@ -525,11 +574,14 @@ impl Kernel<'_> {
             3 => Ok(self.files.table[idx].flags),
             4 => {
                 let flags = &mut self.files.table[idx].flags;
+                if *flags & O_PATH != 0 {
+                    return Err(EBADF);
+                }
                 let mask = APPEND | NONBLOCK;
                 *flags = (*flags & !mask) | (arg & mask);
                 Ok(0)
             }
-            _ => Err(EPERM),
+            _ => Err(EINVAL),
         }
     }
     pub fn ioctl(&mut self, fd: usize, req: usize, ptr: usize) -> Result<usize> {
@@ -546,13 +598,12 @@ impl Kernel<'_> {
         let tty = &mut self.terminals[self.files.table[idx].kind.channel()];
         tty.control(&mut self.tasks[self.current].space, &mut self.mem, req, ptr)
     }
-    pub fn stat(&mut self, n: Option<u16>, fd: usize, addr: usize) -> Result<usize> {
+    fn stat_data(&self, n: Option<u16>, fd: usize) -> Result<Stat> {
         let (n, m, len) = match n.map(Kind::Disk) {
             Some(k) => k,
             None => self.files.table[self.file(fd)?].kind,
         }
         .info(&self.fs)?;
-        let task = &mut self.tasks[self.current];
         let blocks = if n == 0 || procfs::virtual_node(n) {
             0
         } else {
@@ -575,54 +626,14 @@ impl Kernel<'_> {
             ctime: m.changed.into(),
             ..Stat::default()
         };
-        task.space.write(&mut self.mem, addr, stat.as_bytes())?;
-        Ok(0)
+        Ok(stat)
     }
-    pub fn readdir(&mut self, fd: usize, addr: usize) -> Result<usize> {
-        let idx = self.file(fd)?;
-        let f = self.files.table[idx];
-        let Kind::Disk(n) = f.kind else {
-            return Err(ENOTDIR);
-        };
-        if !self.fs.is_dir(n)? {
-            return Err(ENOTDIR);
-        }
-        let mut entry = [0; procfs::ENTRY];
-        let (next, ino, name) = if procfs::virtual_node(n) {
-            if !f.pos.is_multiple_of(procfs::ENTRY) {
-                return Err(EINVAL);
-            }
-            match self.proc_read(n, f.proc_pid, f.pos, &mut entry)? {
-                0 => return Ok(0),
-                procfs::ENTRY => {}
-                _ => return Err(EIO),
-            }
-            let name = core::str::from_utf8(&entry[2..])
-                .map_err(|_| EIO)?
-                .trim_end_matches(char::from(0));
-            (
-                f.pos + procfs::ENTRY,
-                u16::from_le_bytes([entry[0], entry[1]]),
-                name,
-            )
-        } else {
-            let (volume, index) = self.fs.split(n);
-            let Some(record) = volume.next_entry(index, f.pos)? else {
-                return Ok(0);
-            };
-            record
-        };
-        let len = name.len();
-        let mut result = [0; 11 + NAME];
-        result[..2].copy_from_slice(&ino.to_le_bytes());
-        result[4..8].copy_from_slice(&(next as u32).to_le_bytes());
-        result[8..10].copy_from_slice(&(len as u16).to_le_bytes());
-        result[10..10 + len].copy_from_slice(name.as_bytes());
+    pub fn stat(&mut self, n: Option<u16>, fd: usize, addr: usize) -> Result<usize> {
+        let stat = self.stat_data(n, fd)?;
         self.tasks[self.current]
             .space
-            .write(&mut self.mem, addr, &result[..11 + len])?;
-        self.files.table[idx].pos = next;
-        Ok(len)
+            .write(&mut self.mem, addr, stat.as_bytes())?;
+        Ok(0)
     }
     pub fn statfs(&mut self, n: u16, addr: usize) -> Result<usize> {
         let virtual_node = procfs::virtual_node(n);
@@ -688,11 +699,15 @@ impl Kernel<'_> {
     }
     pub fn file_op(&mut self, op: usize, fd: usize, b: usize, c: usize) -> Result<usize> {
         let (n, flags) = self.disk_fd(fd)?;
+        if flags & O_PATH != 0 && !matches!(op, FCHDIR | FSTATFS) {
+            return Err(EBADF);
+        }
         let i = self.current;
         let id = self.tasks[i].id;
         match op {
             FSTATFS => return self.statfs(n, b),
             FCHDIR => {
+                self.in_root(n)?;
                 if !self.fs.is_dir(n)? {
                     return Err(ENOTDIR);
                 }
@@ -720,13 +735,6 @@ impl Kernel<'_> {
         let mut m = self.fs.meta(n)?;
         let mut atime = None;
         match op {
-            ACCESS => {
-                let mut real = id;
-                real.euid = id.uid;
-                real.egid = id.gid;
-                real.permit(m, b as u16 & 7)?;
-                return Ok(0);
-            }
             CHMOD | FCHMOD => {
                 id.owner(m)?;
                 m.mode = (m.mode & 0xf000) | (b as u16 & 0o7777);
@@ -766,16 +774,8 @@ impl Kernel<'_> {
         let i = self.current;
         let id = self.tasks[i].id;
         match op {
-            MKDIR => {
-                self.create_node(path, DIR | b as u16 & 0o777, 0)?;
-            }
-            MKNOD => {
-                id.root()?;
-                if !matches!(b as u16 & 0xf000, CHAR | BLK | FILE) {
-                    return Err(EINVAL);
-                }
-                self.create_node(path, b as u16, c as u16)?;
-            }
+            MKDIR | MKNOD => return self.create_special_at(op, AT_FDCWD, path, b, c),
+            ACCESS => return self.at_metadata(FACCESSAT, AT_FDCWD, path, [b, 0, 0]),
             CHDIR | CHROOT => {
                 let n = self.resolve(path)?;
                 if !self.fs.is_dir(n)? {
@@ -795,7 +795,7 @@ impl Kernel<'_> {
                 id.permit(self.fs.meta(n)?, 2)?;
                 return self.change_size(n, b);
             }
-            ACCESS | CHMOD | CHOWN | UTIME => {
+            CHMOD | CHOWN | UTIME => {
                 let n = self.resolve(path)?;
                 return self.attributes(op, n, b, c);
             }
@@ -850,97 +850,8 @@ impl Kind {
 }
 
 impl Kernel<'_> {
-    pub fn select(&mut self, [nfds, read, write, except, tv]: [usize; 5]) -> Result<usize> {
-        let t = &mut self.tasks[self.current];
-        if nfds > FD_COUNT {
-            return Err(EINVAL);
-        }
-        let mut sets = [0usize; 3];
-        let mut output = [0usize; 3];
-        for (slot, p) in sets.iter_mut().zip([read, write, except]) {
-            if p != 0 {
-                let mut value = [0; 8];
-                t.space.read(p, &mut value)?;
-                t.space.check_write(&mut self.mem, p, 8)?;
-                *slot = usize::from_le_bytes(value) & ((1 << nfds) - 1);
-            }
-        }
-        let mut end = usize::MAX;
-        if tv != 0 {
-            let mut data = [0u8; 16];
-            t.space.read(tv, &mut data)?;
-            t.space.check_write(&mut self.mem, tv, 16)?;
-            let words = data.as_chunks::<8>().0;
-            let sec = usize::from_le_bytes(words[0]);
-            let us = usize::from_le_bytes(words[1]);
-            if us >= 1_000_000 || sec > isize::MAX as usize {
-                return Err(EINVAL);
-            }
-            end = self
-                .ticks
-                .saturating_add(sec.saturating_mul(HZ))
-                .saturating_add(us.div_ceil(1_000_000 / HZ));
-        }
-        let end = t.select_until.take().unwrap_or(end);
-        let mut count = 0;
-        for fd in 0..nfds {
-            let bit = 1 << fd;
-            if (sets[0] | sets[1] | sets[2]) & bit == 0 {
-                continue;
-            }
-            let kind = self.files.table[t.fds[fd].ok_or(EBADF)?].kind;
-            let ready = match kind {
-                Kind::Socket(s) => self.net.ready(s)?,
-                Kind::Disk(_) => [true, true, false],
-                Kind::Reader(p) | Kind::Writer(p) => {
-                    let q = &self.files.pipes[p];
-                    [q.len != 0, q.len < CHUNK, !q.reader || !q.writer]
-                }
-                Kind::Console | Kind::Terminal(_, _) => {
-                    let tty = &self.terminals[kind.channel()];
-                    let ch = kind.channel();
-                    let writable = match ch {
-                        10..=13 => self.terminals[ch + 4].room() > 0,
-                        14..=17 => self.terminals[ch - 4].room() > 0,
-                        _ => !tty.stopped(),
-                    };
-                    [tty.has_input(), writable, false]
-                }
-                Kind::Device(n, _) if self.fs.meta(n)?.mode & 0xf000 == CHAR => [false; 3],
-                _ => return Err(EBADF),
-            };
-            for k in 0..3 {
-                if ready[k] && sets[k] & bit != 0 {
-                    output[k] |= bit;
-                    count += 1;
-                }
-            }
-        }
-        if count == 0 && self.ticks < end {
-            t.select_until = Some(end);
-            t.state = State::Io;
-            return Ok(0);
-        }
-        for (v, p) in output.iter().zip([read, write, except]) {
-            if p != 0 {
-                t.space.write(&mut self.mem, p, &v.to_le_bytes())?;
-            }
-        }
-        if tv != 0 {
-            let left = end.saturating_sub(self.ticks);
-            let mut data = [0; 16];
-            data[..8].copy_from_slice(&(left / HZ).to_le_bytes());
-            data[8..].copy_from_slice(&(left % HZ * (1_000_000 / HZ)).to_le_bytes());
-            t.space.write(&mut self.mem, tv, &data)?;
-        }
-        Ok(count)
-    }
-}
-
-impl Kernel<'_> {
     pub fn socket_slots(&self, count: usize) -> Result<()> {
-        if self.tasks[self.current]
-            .fds
+        if self.tasks[self.current].fds[..self.fd_limit()]
             .iter()
             .filter(|slot| slot.is_none())
             .count()
@@ -949,6 +860,14 @@ impl Kernel<'_> {
         {
             return Err(EMFILE);
         }
+        Ok(())
+    }
+    pub fn set_descriptor_flags(&mut self, fd: usize, flags: usize) -> Result<()> {
+        let idx = self.file(fd)?;
+        let file = &mut self.files.table[idx];
+        file.flags = (file.flags & !NONBLOCK) | (flags & NONBLOCK);
+        let task = &mut self.tasks[self.current];
+        task.cloexec = (task.cloexec & !(1 << fd)) | (u32::from(flags & CLOEXEC != 0) << fd);
         Ok(())
     }
     pub fn install_socket(&mut self, s: crate::net::Socket) -> Result<usize> {

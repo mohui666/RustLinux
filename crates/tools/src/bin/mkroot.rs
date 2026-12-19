@@ -2,7 +2,9 @@ use shared::{abi::*, fs::*};
 use std::{env, fs, process::ExitCode};
 
 fn populate(fs: &mut Fs<'_>, sh: &[u8], commands: &[u8]) -> Result<()> {
-    for dir in ["/bin", "/etc", "/tmp", "/home", "/dev", "/mnt", "/proc"] {
+    for dir in [
+        "/bin", "/lib", "/etc", "/tmp", "/home", "/dev", "/mnt", "/proc",
+    ] {
         fs.create(ROOT, dir, DIR | 0o755)?;
     }
     for (name, kind, device) in [

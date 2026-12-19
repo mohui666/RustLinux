@@ -185,6 +185,12 @@ impl Space {
         *mem.count(self.root) += 1;
         Self {
             root: self.root,
+            cmdline: self.cmdline,
+            image: self.image,
+            interp: self.interp,
+            interp_name: self.interp_name,
+            loader: self.loader,
+            layout: self.layout,
             heap: self.heap,
             brk: self.brk,
             library: self.library,
@@ -193,6 +199,12 @@ impl Space {
     }
     pub fn fork(&mut self, mem: &mut Memory) -> Result<Self> {
         let mut child = Self::new(mem)?;
+        child.cmdline = self.cmdline;
+        child.image = self.image;
+        child.interp = self.interp;
+        child.interp_name = self.interp_name;
+        child.loader = self.loader;
+        child.layout = self.layout;
         child.heap = self.heap;
         child.brk = self.brk;
         child.library = self.library;

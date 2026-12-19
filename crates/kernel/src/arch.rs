@@ -66,6 +66,8 @@ pub fn activate(cpu: &crate::debug::Cpu) {
         );
         addr_of_mut!(LDT).write(cpu.ldt);
     }
+    set_msr(0xc000_0100, cpu.fs_base as u64);
+    set_msr(0xc000_0101, cpu.gs_base as u64);
 }
 
 fn set_msr(index: u32, value: u64) {
@@ -251,7 +253,7 @@ extern "C" fn fatal_trap(vector: usize, code: usize, ip: usize) -> ! {
 
 #[repr(align(16))]
 #[derive(Clone, Copy)]
-pub struct Fpu([u8; 512]);
+pub struct Fpu(pub(crate) [u8; 512]);
 impl Default for Fpu {
     fn default() -> Self {
         let mut state = Self([0; 512]);

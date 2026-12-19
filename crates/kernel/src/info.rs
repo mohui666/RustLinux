@@ -58,15 +58,70 @@ impl Write for Machine {
         Ok(())
     }
 }
-pub fn usage(user: usize, system: usize) -> [u8; 72] {
-    let mut data = [0u8; 72];
-    for (slot, ticks) in data.as_chunks_mut::<8>().0.iter_mut().zip([user, system]) {
-        slot[..4].copy_from_slice(&((ticks / HZ) as u32).to_le_bytes());
-        slot[4..].copy_from_slice(&((ticks % HZ * (1_000_000 / HZ)) as u32).to_le_bytes());
+/// Two x86-64 timevals, shared by itimerval and the prefix of rusage.
+pub fn timevals(first: usize, second: usize) -> [u8; 32] {
+    let mut data = [0u8; 32];
+    for (slot, ticks) in data.as_chunks_mut::<16>().0.iter_mut().zip([first, second]) {
+        slot[..8].copy_from_slice(&(ticks / HZ).to_le_bytes());
+        slot[8..].copy_from_slice(&(ticks % HZ * (1_000_000 / HZ)).to_le_bytes());
     }
     data
 }
+
+pub fn usage(user: usize, system: usize) -> [u8; 144] {
+    let mut out = [0u8; 144];
+    out[..32].copy_from_slice(&timevals(user, system));
+    out
+}
 impl Kernel<'_> {
+    /// Single-CPU topology. The raw sched_getaffinity ABI returns the
+    /// number of bytes copied, unlike the libc wrapper.
+    pub fn affinity(&mut self, op: usize, pid: usize, size: usize, ptr: usize) -> Result<usize> {
+        let i = self.current;
+        if op == GETCPU {
+            let task = &mut self.tasks[i];
+            for p in [pid, size] {
+                if p != 0 {
+                    task.space.check_write(&mut self.mem, p, 4)?;
+                }
+            }
+            for p in [pid, size] {
+                if p != 0 {
+                    task.space.write(&mut self.mem, p, &0u32.to_le_bytes())?;
+                }
+            }
+            return Ok(0);
+        }
+        let size = size as u32 as usize;
+        if op == SCHED_GETAFFINITY && (size < 8 || !size.is_multiple_of(8)) {
+            return Err(EINVAL);
+        }
+        let target = if pid == 0 {
+            i
+        } else {
+            self.tasks
+                .iter()
+                .position(|t| t.pid == pid && t.state != State::Free)
+                .ok_or(ESRCH)?
+        };
+        let owner = self.tasks[target].id;
+        let task = &mut self.tasks[i];
+        if op == SCHED_GETAFFINITY {
+            task.space.write(&mut self.mem, ptr, &1u64.to_le_bytes())?;
+            return Ok(8);
+        }
+        if task.id.euid != 0 && task.id.euid != owner.uid && task.id.euid != owner.euid {
+            return Err(EPERM);
+        }
+        let mut data = [0u8; 8];
+        if size != 0 {
+            task.space.read(ptr, &mut data[..size.min(8)])?;
+        }
+        if data[0] & 1 == 0 {
+            return Err(EINVAL);
+        }
+        Ok(0)
+    }
     pub fn priority(&mut self, op: usize, which: usize, who: usize, value: usize) -> Result<usize> {
         if which > 2 {
             return Err(EINVAL);
@@ -79,17 +134,18 @@ impl Kernel<'_> {
             [current.pid, current.group, id.uid as usize][which]
         };
         let mut best = 0;
-        let new = (15i64 - i64::from(value as i32)).clamp(1, 32767) as u16;
+        // Linux raw getpriority encodes nice -20..19 as a positive 40..1.
+        let new = (20 - (value as i32).clamp(-20, 19)) as u16;
         for t in &mut self.tasks {
             if t.state == State::Free || [t.pid, t.group, t.id.uid as usize][which] != key {
                 continue;
             }
             best = best.max(t.priority);
             if op == SETPRIORITY {
-                if id.euid != 0 && t.id.uid != id.euid && t.id.uid != id.uid {
+                if id.euid != 0 && t.id.uid != id.euid && t.id.euid != id.euid {
                     return Err(EPERM);
                 }
-                if new > t.priority && id.euid != 0 {
+                if new > t.priority && id.euid != 0 && u64::from(new) > t.limits[13][0] {
                     return Err(EACCES);
                 }
                 t.priority = new;
@@ -134,18 +190,18 @@ impl Kernel<'_> {
     pub fn adjtimex(&mut self, addr: usize) -> Result<usize> {
         let now = self.now();
         let t = &mut self.tasks[self.current];
-        let mut data = [0; 48];
+        let mut data = [0u8; 208];
         t.space.read(addr, &mut data)?;
-        t.space.check_write(&mut self.mem, addr, 48)?;
-        let input = data.as_chunks::<4>().0;
-        let mode = u32::from_le_bytes(input[0]);
-        let offset = i32::from_le_bytes(input[1]);
-        let tick = u32::from_le_bytes(input[11]) as usize;
+        t.space.check_write(&mut self.mem, addr, data.len())?;
+        let input = data.as_chunks::<8>().0;
+        let mode = u64::from_le_bytes(input[0]) as u32;
+        let offset = i64::from_le_bytes(input[1]);
+        let tick = usize::from_le_bytes(input[11]);
         let old = self.machine.adjust;
         if mode != 0 {
             t.id.root()?;
             match mode {
-                0x8001 => self.machine.adjust = offset.into(),
+                0x8001 => self.machine.adjust = offset,
                 0x4000 if (900_000 / HZ..=1_100_000 / HZ).contains(&tick) => {
                     self.machine.tick = tick
                 }
@@ -153,12 +209,12 @@ impl Kernel<'_> {
             }
         }
         data[4..].fill(0);
-        data[4..8].copy_from_slice(&(old as i32).to_le_bytes());
-        data[28..32].copy_from_slice(&(self.machine.tick as u32).to_le_bytes());
-        data[36..40].copy_from_slice(&(now as u32).to_le_bytes());
+        data[8..16].copy_from_slice(&old.to_le_bytes());
+        data[56..64].copy_from_slice(&self.machine.tick.to_le_bytes());
+        data[72..80].copy_from_slice(&now.to_le_bytes());
         let us = (self.machine.elapsed + self.micros) % 1_000_000;
-        data[40..44].copy_from_slice(&(us as u32).to_le_bytes());
-        data[44..48].copy_from_slice(&(self.machine.tick as u32).to_le_bytes());
+        data[80..88].copy_from_slice(&us.to_le_bytes());
+        data[88..96].copy_from_slice(&self.machine.tick.to_le_bytes());
         t.space.write(&mut self.mem, addr, &data)?;
         Ok(0)
     }

@@ -2,7 +2,10 @@
 //! Bits 52..55 are ignored by the x86-64 MMU. COW remains separate from
 //! write permission, so mprotect cannot make a private fork page shared.
 use super::*;
-use crate::{process::Kernel, vfs::Vfs};
+use crate::{
+    process::Kernel,
+    vfs::{Name, Vfs},
+};
 use shared::fs::FILE;
 
 pub(super) const MAPPED: usize = 1 << 52;
@@ -11,11 +14,15 @@ const READ_ONLY: usize = 1 << 54;
 const SEGMENT: usize = 1 << 55;
 const FIXED: usize = 16;
 const ANON: usize = 32;
+const STACK_HINT: usize = 0x20000;
+const NORESERVE: usize = 0x4000;
+const POPULATE: usize = 0x8000;
 const CACHE: usize = 64;
 
 #[derive(Clone, Copy)]
 struct Backing {
     node: u16,
+    name: Name,
     offset: usize,
     frame: usize,
     writable: bool,
@@ -23,6 +30,7 @@ struct Backing {
 impl Backing {
     const EMPTY: Self = Self {
         node: 0,
+        name: Name::EMPTY,
         offset: 0,
         frame: 0,
         writable: false,
@@ -62,6 +70,20 @@ impl Cache {
     }
 }
 impl Memory {
+    pub fn mapping_names(&mut self) -> impl Iterator<Item = &mut Name> {
+        self.cache
+            .0
+            .iter_mut()
+            .filter(|b| b.node != 0)
+            .map(|b| &mut b.name)
+    }
+    pub(super) fn mapped_file(&self, frame: usize) -> Option<(u16, usize, &Name)> {
+        self.cache
+            .0
+            .iter()
+            .find(|b| b.node != 0 && b.frame == frame)
+            .map(|b| (b.node, b.offset, &b.name))
+    }
     pub fn mapped(&self, node: u16) -> bool {
         node != 0 && self.cache.0.iter().any(|b| b.node == node)
     }
@@ -92,6 +114,7 @@ impl Memory {
         &mut self,
         fs: &Vfs<'_>,
         node: u16,
+        name: &Name,
         offset: usize,
         shared: bool,
         writable: bool,
@@ -103,6 +126,11 @@ impl Memory {
                 .iter_mut()
                 .find(|b| b.node == node && b.offset == offset)
         {
+            // A shared frame can be reached through several hard links.
+            // Suppress ambiguous paths while retaining inode and offset.
+            if back.name != *name {
+                back.name = Name::EMPTY;
+            }
             back.writable |= writable;
             let frame = back.frame;
             *self.count(frame) += 1;
@@ -111,6 +139,7 @@ impl Memory {
         let frame = self.alloc()?;
         let back = Backing {
             node,
+            name: *name,
             offset,
             frame,
             writable,
@@ -342,7 +371,7 @@ impl Kernel<'_> {
         let space = &self.tasks[i].space;
         let [hint, len, prot, flags, fd, offset] = args;
         if !matches!(flags & 15, 1 | 2)
-            || flags & !63 != 0
+            || flags & !(63 | STACK_HINT | NORESERVE | POPULATE) != 0
             || prot & !7 != 0
             || !offset.is_multiple_of(PAGE)
             || len == 0
@@ -356,6 +385,9 @@ impl Kernel<'_> {
             (0, true)
         } else {
             let (n, mode) = self.disk_fd(fd)?;
+            if mode & O_PATH != 0 {
+                return Err(EBADF);
+            }
             if crate::procfs::virtual_node(n) || self.fs.meta(n)?.mode & 0xf000 != FILE {
                 return Err(ENODEV);
             }
@@ -366,6 +398,11 @@ impl Kernel<'_> {
             (n, mode & 3 == RDWR)
         };
         let space = &self.tasks[i].space;
+        let name = if node == 0 {
+            Name::EMPTY
+        } else {
+            self.files.names[self.tasks[i].fds[fd].ok_or(EBADF)?]
+        };
         space.reserve(&mut self.mem, addr, len)?;
         let range = space.bounds(addr, len)?;
         for (j, idx) in range.clone().enumerate() {
@@ -373,7 +410,7 @@ impl Kernel<'_> {
                 self.mem.alloc()
             } else {
                 self.mem
-                    .file_page(&self.fs, node, offset + j * PAGE, shared, writable)
+                    .file_page(&self.fs, node, &name, offset + j * PAGE, shared, writable)
             };
             let frame = match result {
                 Ok(frame) => frame,

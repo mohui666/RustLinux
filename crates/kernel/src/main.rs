@@ -26,6 +26,7 @@ mod signal;
 mod swap;
 mod syscall;
 mod system;
+mod time;
 mod timer;
 mod tty;
 mod vfs;

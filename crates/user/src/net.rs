@@ -5,9 +5,9 @@ pub use shared::socket::*;
 pub fn call(op: usize, args: &[usize]) -> Result<usize> {
     let count = match op {
         LISTEN | SHUTDOWN => 2,
-        SOCKET | BIND | CONNECT | ACCEPT | GETSOCKNAME | GETPEERNAME => 3,
-        SOCKETPAIR => 4,
-        SETSOCKOPT | GETSOCKOPT => 5,
+        SOCKET | BIND | CONNECT | ACCEPT | GETSOCKNAME | GETPEERNAME | SENDMSG | RECVMSG => 3,
+        SOCKETPAIR | ACCEPT4 | SENDMMSG => 4,
+        SETSOCKOPT | GETSOCKOPT | RECVMMSG => 5,
         SENDTO | RECVFROM => 6,
         _ => return Err(EINVAL),
     };

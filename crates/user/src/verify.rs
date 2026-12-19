@@ -5,26 +5,46 @@ static RECEIVED: AtomicUsize = AtomicUsize::new(0);
 extern "C" fn handler(sig: usize) {
     RECEIVED.store(sig, Ordering::SeqCst);
 }
+// SAFETY: this is entered by the handler's RET with the stack pointing
+// exactly one machine word beyond the native signal frame.
+#[unsafe(naked)]
 extern "C" fn restore() -> ! {
-    syscall(SIGRETURN, 0, 0, 0);
-    exit(98)
+    core::arch::naked_asm!("mov eax, {nr}", "syscall", "ud2", nr = const SIGRETURN);
+}
+fn catch(sig: usize) -> Result<usize> {
+    let action = [
+        handler as *const () as usize,
+        0x0400_0000,
+        restore as *const () as usize,
+        0,
+    ];
+    cvt(syscall5(SIGACTION, sig, action.as_ptr() as usize, 0, 8, 0))
+}
+fn set_mask(mask: usize) -> Result<usize> {
+    let mut old = 0usize;
+    cvt(syscall5(
+        SIGPROCMASK,
+        2,
+        (&raw const mask) as usize,
+        (&raw mut old) as usize,
+        8,
+        0,
+    ))?;
+    Ok(old)
 }
 fn verify_signals() -> Result<()> {
-    let catch = handler as *const () as usize;
-    let restorer = restore as *const () as usize;
     let pid = cvt(syscall(GETPID, 0, 0, 0))?;
-    cvt(syscall(SIGNAL, 10, catch, restorer))?;
-    cvt(syscall(SSETMASK, 512, 0, 0))?;
+    catch(10)?;
+    set_mask(512)?;
     cvt(syscall(KILL, pid, 10, 0))?;
-    if syscall(SGETMASK, 0, 0, 0) != 512 || RECEIVED.load(Ordering::SeqCst) != 0 {
+    if set_mask(512)? != 512 || RECEIVED.load(Ordering::SeqCst) != 0 {
         return Err(EINVAL);
     }
-    cvt(syscall(SSETMASK, 0, 0, 0))?;
+    set_mask(0)?;
     if RECEIVED.load(Ordering::SeqCst) != 10 {
         return Err(EINTR);
     }
-    let action = [catch, 0, restorer];
-    cvt(syscall(SIGACTION, 14, action.as_ptr() as usize, 0))?;
+    catch(14)?;
     cvt(syscall(ALARM, 1, 0, 0))?;
     if syscall(PAUSE, 0, 0, 0) != EINTR || RECEIVED.load(Ordering::SeqCst) != 14 {
         return Err(EINTR);
@@ -38,7 +58,13 @@ fn identity() -> Result<()> {
     if cvt(syscall(GETPGRP, 0, 0, 0))? != pid {
         return Err(EPERM);
     }
-    cvt(syscall(NICE, 2, 0, 0))?;
+    let priority = cvt(syscall(GETPRIORITY, 0, 0, 0))?;
+    cvt(syscall(
+        SETPRIORITY,
+        0,
+        0,
+        (22isize - priority as isize) as usize,
+    ))?;
     cvt(syscall(SETREGID, 41, 42, 0))?;
     cvt(syscall(SETGID, 43, 0, 0))?;
     cvt(syscall(SETREUID, 44, 45, 0))?;
@@ -117,7 +143,8 @@ fn files() -> Result<()> {
 pub fn process_and_files() -> Result<()> {
     let mut now = 0usize;
     cvt(syscall(TIME, (&raw mut now) as usize, 0, 0))?;
-    cvt(syscall(STIME, (&raw const now) as usize, 0, 0))?;
+    let tv = [now, 0];
+    cvt(syscall(SETTIMEOFDAY, tv.as_ptr() as usize, 0, 0))?;
     verify_signals()?;
     let pid = fork()?;
     if pid == 0 {
@@ -201,40 +228,36 @@ pub fn swaptest() -> Result<()> {
 }
 pub fn system_interfaces() -> Result<()> {
     let pid = cvt(syscall(GETPID, 0, 0, 0))?;
-    cvt(syscall(
-        SIGNAL,
-        10,
-        handler as *const () as usize,
-        restore as *const () as usize,
-    ))?;
-    cvt(syscall(SSETMASK, 512, 0, 0))?;
+    catch(10)?;
+    set_mask(512)?;
     cvt(syscall(KILL, pid, 10, 0))?;
-    let mut pending = 0u32;
-    cvt(syscall(SIGPENDING, (&raw mut pending) as usize, 0, 0))?;
+    let mut pending = 0usize;
+    let empty = 0usize;
+    cvt(syscall(SIGPENDING, (&raw mut pending) as usize, 8, 0))?;
     if pending != 512
-        || syscall(SIGSUSPEND, 0, 0, 0) != EINTR
+        || syscall(SIGSUSPEND, (&raw const empty) as usize, 8, 0) != EINTR
         || RECEIVED.load(Ordering::SeqCst) != 10
-        || syscall(SSETMASK, 0, 0, 0) != 512
+        || set_mask(0)? != 512
     {
         return Err(EINTR);
     }
-    let mut limits = [0x1234u32, 0x5678];
+    let mut limits = [0x1234u64, 0x5678];
     cvt(syscall(SETRLIMIT, 1, limits.as_ptr() as usize, 0))?;
     limits.fill(0);
     cvt(syscall(GETRLIMIT, 1, limits.as_mut_ptr() as usize, 0))?;
-    let mut usage = [0xffu8; 72];
+    let mut usage = [0xffu8; 144];
     cvt(syscall(GETRUSAGE, 0, usage.as_mut_ptr() as usize, 0))?;
-    let mut groups = [11u16, 36, 42];
+    let mut groups = [11u32, 36, 0x1_002a];
     cvt(syscall(SETGROUPS, 3, groups.as_ptr() as usize, 0))?;
     groups.fill(0);
     if cvt(syscall(GETGROUPS, 3, groups.as_mut_ptr() as usize, 0))? != 3
-        || groups != [11, 36, 42]
+        || groups != [11, 36, 0x1_002a]
         || limits != [0x1234, 0x5678]
-        || usage[16..] != [0; 56]
+        || usage[32..] != [0; 112]
     {
         return Err(EINVAL);
     }
-    let mut time = [0u32; 2];
+    let mut time = [0u64; 2];
     let mut zone = [0u32; 2];
     cvt(syscall(
         GETTIMEOFDAY,

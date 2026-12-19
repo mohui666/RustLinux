@@ -4,6 +4,17 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use shared::abi::HZ;
 static TICKS_PER_SECOND: AtomicU64 = AtomicU64::new(0);
 
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+pub fn resolution_ns() -> u64 {
+    1_000_000_000u64.div_ceil(TICKS_PER_SECOND.load(Ordering::Relaxed))
+}
+pub fn monotonic_ns() -> u64 {
+    let delta = counter().wrapping_sub(EPOCH.load(Ordering::Relaxed));
+    let hz = TICKS_PER_SECOND.load(Ordering::Relaxed);
+    (delta / hz)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(((delta % hz) as u128 * 1_000_000_000 / hz as u128) as u64)
+}
 const LAPIC: usize = 0xbf00_0000;
 const HPET: usize = 0xbef0_0000;
 const LVT_TIMER: usize = 0x320;
@@ -43,6 +54,7 @@ pub fn init() {
     assert!((1..=100_000_000).contains(&period));
     let frequency = 1_000_000_000_000_000u64 / u64::from(period);
     TICKS_PER_SECOND.store(frequency, Ordering::Relaxed);
+    EPOCH.store(counter(), Ordering::Relaxed);
     let ticks = frequency / HZ as u64;
     write(0x3e0, 3); // divide by 16
     write(LVT_TIMER, MASK | VECTOR);

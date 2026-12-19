@@ -4,6 +4,72 @@ pub use shared::abi::*;
 pub mod gui;
 pub mod net;
 
+/// Enter a Rust function from the ELF process stack.
+#[macro_export]
+macro_rules! entry {
+    ($main:path) => {
+        #[unsafe(no_mangle)]
+        #[unsafe(naked)]
+        pub extern "C" fn _start() -> ! {
+            // SAFETY: RSP is aligned to 16 bytes, with argc, argv, a null
+            // pointer, envp and auxv above it. The called entry never returns.
+            core::arch::naked_asm!(
+                "xor ebp,ebp",
+                "mov rdi,[rsp]",
+                "lea rsi,[rsp+8]",
+                "lea rdx,[rsi+rdi*8+8]",
+                "call {main}",
+                "ud2",
+                main=sym $main
+            );
+        }
+    };
+}
+
+pub struct Directory {
+    cursor: usize,
+    end: usize,
+    data: [u8; 1024],
+}
+impl Default for Directory {
+    fn default() -> Self {
+        Self {
+            cursor: 0,
+            end: 0,
+            data: [0; 1024],
+        }
+    }
+}
+impl Directory {
+    pub fn next_name(&mut self, fd: usize) -> Result<Option<&str>> {
+        if self.cursor == self.end {
+            self.cursor = 0;
+            self.end = cvt(syscall(
+                GETDENTS64,
+                fd,
+                self.data.as_mut_ptr() as usize,
+                self.data.len(),
+            ))?;
+            if self.end == 0 {
+                return Ok(None);
+            }
+        }
+        let row = self
+            .data
+            .get(self.cursor..self.end)
+            .filter(|r| r.len() >= 20)
+            .ok_or(EIO)?;
+        let size = u16::from_le_bytes([row[16], row[17]]) as usize;
+        let name = row
+            .get(19..size)
+            .filter(|_| size.is_multiple_of(8))
+            .ok_or(EIO)?;
+        let len = name.iter().position(|&b| b == 0).ok_or(EIO)?;
+        self.cursor += size;
+        Ok(Some(core::str::from_utf8(&name[..len]).map_err(|_| EIO)?))
+    }
+}
+
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     print_to(2, format_args!("user panic: {info}\n"));
