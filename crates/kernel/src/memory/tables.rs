@@ -193,6 +193,7 @@ impl Space {
             interp_name: self.interp_name,
             loader: self.loader,
             layout: self.layout,
+            numa_modes: self.numa_modes,
             stack_floor: self.stack_floor,
             heap: self.heap,
             lock_future: self.lock_future,
@@ -212,6 +213,7 @@ impl Space {
         child.interp_name = self.interp_name;
         child.loader = self.loader;
         child.layout = self.layout;
+        child.numa_modes = self.numa_modes;
         child.stack_floor = self.stack_floor;
         child.heap = self.heap;
         child.brk = self.brk;

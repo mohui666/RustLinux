@@ -12,6 +12,7 @@ const POLL_REMOVE: usize = 7;
 const TIMEOUT: usize = 11;
 const TIMEOUT_REMOVE: usize = 12;
 const CANCEL: usize = 14;
+const CLOSE_FILE: usize = 19;
 const READ_BYTES: usize = 22;
 const WRITE_BYTES: usize = 23;
 
@@ -26,8 +27,16 @@ pub(super) fn supported(op: usize) -> bool {
             | TIMEOUT
             | TIMEOUT_REMOVE
             | CANCEL
+            | CLOSE_FILE
             | READ_BYTES
             | WRITE_BYTES
+    )
+}
+
+pub(super) fn pipe_mode(op: usize) -> (bool, bool) {
+    (
+        matches!(op, WRITE_BYTES | WRITE_VECTOR),
+        matches!(op, READ_VECTOR | WRITE_VECTOR),
     )
 }
 
@@ -69,17 +78,21 @@ impl Kernel<'_> {
                         .iter()
                         .position(Option::is_none)
                     else {
+                        if let Await::Pipe(io) = wait {
+                            io.release(&mut self.mem);
+                        }
                         self.complete_uring(slot, sqe[4], EAGAIN);
                         if !all {
                             break;
                         }
                         continue;
                     };
-                    if let Await::Poll { target, .. } = wait {
+                    if let Some(target) = wait.target() {
                         self.files.retain(target);
                     }
                     let uring = &mut self.files.events.uring;
                     uring.waits[pos] = Some(Pending {
+                        owner: self.current,
                         slot,
                         data: sqe[4],
                         wait,
@@ -102,7 +115,7 @@ impl Kernel<'_> {
     fn issue_uring(
         &mut self,
         slot: usize,
-        [word, off, addr, length, data, extra, attr, attrmask]: [usize; 8],
+        sqe @ [word, off, addr, length, data, extra, attr, attrmask]: [usize; 8],
     ) -> Result<Option<Await>> {
         let op = word & 0xff;
         let flags = (word >> 8) & 0xff;
@@ -112,11 +125,38 @@ impl Kernel<'_> {
         if !supported(op)
             || flags & !FIXED != 0
             || word as u32 >> 16 != 0
-            || extra != 0
+            || (extra != 0 && op != CLOSE_FILE)
             || attr != 0
             || attrmask != 0
         {
             return Err(EOPNOTSUPP);
+        }
+        if op == CLOSE_FILE {
+            if flags != 0 {
+                return Err(EBADF);
+            }
+            if off != 0 || addr != 0 || length != 0 || extra as u32 != 0 || (extra != 0 && fd != 0)
+            {
+                return Err(EINVAL);
+            }
+            if extra == 0 {
+                let idx = self.file(fd)?;
+                if matches!(self.files.events.objects[idx], Some(Event::Uring(_))) {
+                    return Err(EBADF);
+                }
+                self.close(self.current, fd)?;
+            } else {
+                // The direct-close ABI uses a one-based fixed slot.
+                let slot_index = (extra >> 32) - 1;
+                let place = self.files.events.uring.rings[slot]
+                    .fixed
+                    .get_mut(slot_index)
+                    .ok_or(EBADF)?;
+                let idx = place.take().ok_or(EBADF)?;
+                self.put_file(idx, None)?;
+            }
+            self.complete_uring(slot, data, 0);
+            return Ok(None);
         }
         let needs_file = matches!(
             op,
@@ -148,6 +188,12 @@ impl Kernel<'_> {
                 Ok(0)
             }
             READ_BYTES | WRITE_BYTES | READ_VECTOR | WRITE_VECTOR => {
+                if matches!(
+                    self.files.table[index].kind,
+                    Kind::Reader(_) | Kind::Writer(_)
+                ) {
+                    return self.submit_pipe(slot, index, sqe);
+                }
                 if !matches!(
                     self.files.table[index].kind,
                     Kind::Disk(_) | Kind::Device(_, _)
@@ -188,7 +234,6 @@ impl Kernel<'_> {
                     return Ok(Some(Await::Poll {
                         target: index,
                         mask,
-                        submitter: self.tasks[self.current].pid,
                     }));
                 }
                 Ok(bits as usize)
@@ -229,6 +274,7 @@ impl Kernel<'_> {
                                 && p.data == addr
                                 && match p.wait {
                                     Await::Poll { .. } => op != TIMEOUT_REMOVE,
+                                    Await::Pipe(_) => op == CANCEL,
                                     Await::Timer { .. } => op != POLL_REMOVE,
                                 }
                         })

@@ -82,7 +82,11 @@ fn set_msr(index: u32, value: u64) {
 pub fn init() {
     // SAFETY: the QEMU x86_64 CPU supports FXSAVE and OSFXSR.
     unsafe {
-        asm!("mov rax,cr4","or rax,0x600","mov cr4,rax","fninit",out("rax") _);
+        // Page-table bits 59..62 hold software metadata on this target.
+        // Disable both user and supervisor protection keys before using them.
+        const PROTECTION_KEYS: u64 = (1 << 22) | (1 << 24);
+        asm!("mov rax,cr4", "and rax,{mask}", "or rax,0x600", "mov cr4,rax", "fninit",
+            mask = in(reg) !PROTECTION_KEYS, out("rax") _);
     }
     let tss = addr_of_mut!(TSS) as u64;
     // SAFETY: single CPU, interrupts disabled. These tables stay resident and

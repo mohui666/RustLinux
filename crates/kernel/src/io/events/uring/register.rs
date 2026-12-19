@@ -99,7 +99,7 @@ impl Kernel<'_> {
         if count == 0 {
             return Err(EINVAL);
         }
-        if count > FIXED_FILES {
+        if count > FIXED_FILES || (!update && count > self.fd_limit()) {
             return Err(EMFILE);
         }
         let ring = &self.files.events.uring.rings[slot];

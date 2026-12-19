@@ -30,7 +30,7 @@ RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进�
 - [可重启序列](../crates/kernel/src/system/rseq.rs) 通过辅助向量公布注册区大小和对齐要求。抢占切换及信号投递会检查临界区并按注册的中止地址恢复执行。内存屏障按当前单核执行环境实现。
 - [futex](../crates/kernel/src/futex.rs) 支持等待、位集、批量唤醒、重排队、向量等待和线程退出时清理普通 robust list。共享映射按物理页代次和偏移识别锁，私有映射使用页表根和虚拟地址。实现依赖单核内核态串行执行，优先级继承锁暂未提供。
 - [Linux AIO](../crates/kernel/src/io/events/aio.rs) 使用映射到进程的完成环。定位读写、向量 I/O 和同步操作可在提交时完成。POLL 持有原始打开文件的引用，等待就绪或取消后写入完成环并按需通知 eventfd。允许应用直接消费完成项，支持带超时和临时信号掩码的等待。当前最多 16 个上下文、128 个等待就绪的请求，未实现独立磁盘工作线程或按 I/O 优先级调度。
-- [io_uring](../crates/kernel/src/io/events/uring.rs) 在用户进程映射提交队列、完成队列和请求项。注册文件引用打开的文件对象，描述符编号复用不会改变请求目标。可查询操作支持情况，支持 eventfd 通知。普通文件操作在提交线程内执行，等待就绪和超时的请求可以延迟完成。当前最多 8 个环，未提供 SQPOLL 线程。
+- [io_uring](../crates/kernel/src/io/events/uring.rs) 在用户进程映射提交队列、完成队列和请求项。注册文件引用打开的文件对象，描述符编号复用不会改变请求目标。可查询操作支持情况，支持 eventfd 通知。普通文件操作在提交线程内执行。管道读写在等待期间保留文件引用和向量快照，支持按次指定非阻塞、关闭及退出取消。等待就绪和超时的请求可以延迟完成。当前最多 8 个环，未提供 SQPOLL 线程。
 - [POSIX 消息队列](../crates/kernel/src/io/events/mqueue.rs) 按优先级投递，相同优先级按先进先出处理。消息按需分配页，队列名被删除时已打开的描述符仍可用。支持超时、信号通知及 poll、epoll 就绪事件。当前最多有 16 个队列。
 - [System V IPC](../crates/kernel/src/ipc.rs) 通过独立系统调用提供信号量组、消息队列和共享内存。semtimedop 在调度唤醒后继续使用原来的截止时间，操作向量整体生效。标识符含代次，进程退出时处理 SEM_UNDO。消息类型与共享内存地址使用完整的 64 位。控制块按原生 x86-64 布局传递，未实现全部控制命令与命名空间。
 - [模块](../crates/kernel/src/modules.rs) 为可信的客体管理员提供四个 16 KiB 模块槽和原生入口，支持创建、初始化、符号查询及卸载。模块运行在内核权限，只用于可信代码的实验。
@@ -39,11 +39,15 @@ RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进�
 
 [四级页表](../crates/kernel/src/memory/tables.rs) 在 x86-64 的低半规范地址空间内按需分配，页长 4 KiB。用户地址从 64 KiB 开始，32 至 48 MiB 留给内核入口、代码和栈，用户栈的顶部在 `0x7fff_ff00_0000`。主线程栈预留 8 MiB 虚拟空间，只有初始参数和后续实际访问的页占用物理内存。栈软限制约束新页分配。物理页池共 128 MiB。遍历时跳过空目录，解除显式映射后回收空表。fork 共享只读页，第一次私有写入触发复制。[显式映射](../crates/kernel/src/memory/mapping.rs) 支持匿名与文件页、共享和私有映射、保护变更及解除映射。匿名私有映射默认在首次访问时分配物理页。每次映射最多 4 GiB，共享页和文件页在建立映射时填充。私有文件映射保留文件来源直到最后一页解除，以便丢弃修改后重读。支持[驻留查询、锁页、密封和访问建议](../crates/kernel/src/memory/mapping/control.rs)，以及[调整大小、移动和共享别名](../crates/kernel/src/memory/mapping/remap.rs)。专用交换盘共 8 MiB，第一个槽位保存位图及签名。
 
+[内存策略](../crates/kernel/src/memory/mapping/numa.rs) 区分线程默认策略和映射范围的策略。当前只有节点 0，move_pages 可以查询页面驻留情况。mbind 和 set_mempolicy_home_node 更新映射策略，暂不迁移页面。每个地址空间最多保留三种不同的非默认映射策略。标签跟随写时复制、换页和重映射，进程共享地址空间时也共享相应标签。
+
 [memfd](../crates/kernel/src/io/at/memfd.rs) 使用独立的 32 MiB 内存卷，文件未链接到可见目录。创建和复制文件描述符、增减长度、写入与共享映射受到[文件封印](../crates/kernel/src/vfs/seals.rs)约束。已有的可写映射可在设置 FUTURE_WRITE 后继续写回。暂不支持大页匿名文件。
 
 [ext2 读写器](../crates/shared/src/fs.rs) 与镜像制作工具共享表示，采用[单块组布局](https://www.nongnu.org/ext2-doc/ext2.html)。根盘为 128 MiB，块长 4 KiB，共 4096 个 inode。启动时读取块位图以及已分配的块。写入时用脏位图跟踪变化，刷盘只提交改过的块。[按范围回写](../crates/shared/src/fs/cache.rs) 只提交范围内的数据块，写失败的块保留脏状态。syncfs 针对所属文件系统。cachestat 计算实际分配的块及共享映射中的修改。整个卷常驻内存，预读和 fadvise 只能影响访问预取和回写，不能驱逐固定的卷缓存。目录项用变长记录，文件支持直接块、一级和二级间接块、稀疏区间、截断、硬链接及符号链接。[稀疏文件操作](../crates/shared/src/fs/sparse.rs) 支持查找数据与空洞、分配块、打洞和区域清零。对需要在文件末尾之后保留未初始化块的 KEEP_SIZE 请求返回不支持。文件身份按 ext2 的 Linux 布局保存 UID、GID 的高低字段。名称最多 255 字节，系统路径缓冲区为 512 字节。[用户扩展属性](../crates/shared/src/fs/xattr.rs) 在 inode 外使用独立 ext2 属性块，按名称排序。共享块修改时先复制，删除最后一个引用时回收。仅挂载受支持的几何布局。没有日志恢复和多块组支持。
 
 [按目录描述符访问文件](../crates/kernel/src/io/at.rs)的路径遍历支持 openat2 解析限制、符号链接、挂载点和根目录边界。文件信息可用 statx 或 fstat 读取。[文件句柄](../crates/kernel/src/io/at/handles.rs) 按卷、inode 编号和持久化的代次区分已删除又复用的文件。execveat 支持相对目录和空路径执行。[向量读写](../crates/kernel/src/io/vector.rs) 支持 preadv、pwritev 和带标志的变体。sendfile、splice、tee、vmsplice 与 copy_file_range 通过[内核缓冲区](../crates/kernel/src/io/transfer.rs)传递数据。[文件锁](../crates/kernel/src/io/locks.rs) 分别维护整文件锁、进程记录锁和打开文件描述锁，支持阻塞等待及 /proc/locks 查询。创建匿名临时文件后可以用 linkat 发布，renameat2 支持原子交换目录项。[inotify](../crates/kernel/src/io/events/inotify.rs) 提供文件和目录监听、重命名配对、溢出通知和卸载事件。通过 [signalfd](../crates/kernel/src/signal/signalfd.rs) 可以按掩码读取当前任务的待处理信号。事件等待使用 [poll、epoll、eventfd 和 timerfd](../crates/kernel/src/io/events.rs)。
+
+[挂载接口](../crates/kernel/src/io/at/mount_api.rs) 使用文件描述符表示文件系统配置和挂载对象。fsopen、fsconfig、fsmount 与 move_mount 可以分步创建和挂接卷。在接入目录树之前，仍可相对挂载描述符查找文件。fspick 支持重新配置，open_tree 和 open_tree_attr 可获取挂载路径，mount_setattr 可切换只读状态。当前仍使用一个挂载命名空间，不支持任意子树克隆、共享传播或挂载身份映射。
 
 [文件属性](../crates/kernel/src/io/at/attr.rs) 由 file_getattr、file_setattr 和两组 ioctl 共享。ext2 的 i_flags 持久保存不可变、仅追加、不转储和不更新访问时间四个标志。设置受保护标志时检查权限和现有的可写共享映射。写入、截断、重命名和删除会重新检查当前属性。
 
@@ -55,7 +59,9 @@ RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进�
 
 RustLinux 负责校验地址、描述符生命周期、阻塞唤醒、就绪通知、时钟和网卡。内核把 sendmsg、recvmsg 和批量收发的用户向量转换为协议栈的字节缓冲区，维护本地地址命名空间和对端身份。独立协议栈负责本地套接字、回环、ARP、IPv4、ICMP、UDP 和 TCP。内核分配 24 个网络槽和 16 个本地槽。TCP 支持监听、主动连接、重传与关闭，一个连接同一时间保留一个未确认段。使用静态 IPv4 地址，未实现 DHCP、IPv6、完整拥塞控制和发送端分片。
 
-[验收流程](guide.md#构建和验证) 同时覆盖用户态网络自测、宿主主动连接、客体主动连接和无网卡启动。图形回归通过 QMP 逐键输入、切换虚拟终端和点击窗口按钮，检查文字区恢复、关机标记及退出码。
+[本地套接字传递文件](../crates/kernel/src/net/control.rs) 使用 SCM_RIGHTS。发送成功后，内核持有打开文件的引用。stream 以字节位置标记传递边界，datagram 以消息数标记，支持空数据报。接收时分配新描述符并共享文件偏移，可设置 MSG_CMSG_CLOEXEC。预读保留排队内容，控制区不足时返回 MSG_CTRUNC。全局最多有 64 条携带文件的记录。暂不允许传递本地套接字或 io_uring，避免嵌套引用形成环。
+
+[完整验收](guide.md#构建和验证) 同时覆盖用户态网络自测、宿主主动连接、客体主动连接和无网卡启动。图形回归通过 QMP 逐键输入、切换虚拟终端和点击窗口按钮，检查文字区恢复、关机标记及退出码。
 
 ## 图形应用
 

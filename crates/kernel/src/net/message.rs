@@ -19,6 +19,8 @@ struct Buffer {
 #[derive(Default)]
 struct Message {
     header: usize,
+    control: usize,
+    control_len: usize,
     name: usize,
     // Address length for send, pointer to socklen_t for receive.
     name_len: usize,
@@ -41,11 +43,11 @@ impl Message {
                 };
                 return Ok((
                     Self {
-                        header: 0,
                         name,
                         name_len,
                         flags,
                         send,
+                        ..Self::default()
                     },
                     1,
                 ));
@@ -67,10 +69,9 @@ impl Message {
                 let fields = raw.as_chunks::<8>().0;
                 let word = |i: usize| usize::from_le_bytes(fields[i]);
                 let len = word(1) as u32 as usize;
-                if send && word(5) != 0 {
-                    return Err(EOPNOTSUPP);
-                }
                 let message = Self {
+                    control: word(4),
+                    control_len: word(5),
                     header: addr,
                     name: word(0),
                     name_len: if send { len } else { addr + 8 },
@@ -107,24 +108,40 @@ impl Network {
         h: Handle,
         to: Option<Name>,
         data: &[u8],
+        transfer: Option<(usize, control::Rights)>,
     ) -> core::result::Result<usize, Error> {
         let target = match to {
             Some(name) => self.names.owner(name),
             None => self.tracker.datagram_target(h),
         };
         let source = self.unix.name(h)?;
+        let stream = self.unix.kind(h)? == Kind::Stream;
         let n = self.unix.send(h, to, data)?;
+        if !stream || n > 0 {
+            let inbox = self
+                .tracker
+                .receiving_end(h, target)
+                .ok_or(Error::NotConnected)?;
+            self.control
+                .sent(inbox, if stream { n } else { 1 }, transfer);
+        }
         if let Some(receiver) = target {
             self.tracker.sender(receiver, source, true);
         }
         Ok(n)
     }
-    fn send(&mut self, s: Socket, to: Option<Address>, data: &[u8]) -> Result<usize> {
+    fn send(
+        &mut self,
+        s: Socket,
+        to: Option<Address>,
+        data: &[u8],
+        transfer: Option<(usize, control::Rights)>,
+    ) -> Result<usize> {
         match (s, to) {
             (Socket::Inet(h), Some(Address::Inet(a))) => self.stack.send(h, Some(a), data),
             (Socket::Inet(h), None) => self.stack.send(h, None, data),
-            (Socket::Unix(h), Some(Address::Unix(a))) => self.send_unix(h, Some(a), data),
-            (Socket::Unix(h), None) => self.send_unix(h, None, data),
+            (Socket::Unix(h), Some(Address::Unix(a))) => self.send_unix(h, Some(a), data, transfer),
+            (Socket::Unix(h), None) => self.send_unix(h, None, data, transfer),
             _ => return Err(EAFNOSUPPORT),
         }
         .map_err(errno)
@@ -230,7 +247,14 @@ impl Kernel<'_> {
         } else {
             Some(self.net_addr(s, msg.name, msg.name_len, false)?)
         };
-        self.net.send(s, to, &buf[..used])
+        let transfer = self.outgoing_rights(s, msg.control, msg.control_len)?;
+        let n = self.net.send(s, to, &buf[..used], transfer)?;
+        if let Some((_, rights)) = transfer
+            && (n > 0 || self.net.kind(s)? == DGRAM)
+        {
+            self.hold_rights(rights);
+        }
+        Ok(n)
     }
 
     fn receive_vectors(
@@ -243,7 +267,11 @@ impl Kernel<'_> {
     ) -> Result<usize> {
         let i = self.current;
         let mut buf = [0; PAYLOAD];
-        let limit = if stream { length.min(PAYLOAD) } else { PAYLOAD };
+        let limit = if stream {
+            self.net.control_limit(s, length.min(PAYLOAD))
+        } else {
+            PAYLOAD
+        };
         // Preview one message before validating the exact destination
         // ranges. A failed copy-out must not remove a datagram or advance
         // the receive stream. Single-CPU scheduling keeps it stable.
@@ -268,9 +296,24 @@ impl Kernel<'_> {
                 break;
             }
         }
+        let units = if stream { copied } else { 1 };
+        let (control_len, control_flags) = if msg.header != 0
+            && let Some(rights) = self.net.preview_rights(s, units)
+        {
+            self.receive_rights(
+                rights,
+                msg.control,
+                msg.control_len,
+                msg.flags & MSG_CMSG_CLOEXEC != 0,
+            )?
+        } else {
+            (0, 0)
+        };
         if msg.flags & PEEK == 0 {
             self.net.receive(s, &mut buf[..limit], Receive::Consume)?;
+            self.consume_control(s, units)?;
         }
+        let space = &mut self.tasks[i].space;
         let mut offset = 0;
         for part in parts {
             let n = part.len.min(copied - offset);
@@ -281,14 +324,14 @@ impl Kernel<'_> {
             }
         }
         if msg.header != 0 {
-            let mut flags = msg.flags & MSG_CMSG_CLOEXEC;
+            let mut flags = (msg.flags & MSG_CMSG_CLOEXEC) | control_flags;
             if available > copied {
                 flags |= MSG_TRUNC;
             }
             if msg.name == 0 {
                 space.write(&mut self.mem, msg.header + 8, &0u32.to_le_bytes())?;
             }
-            space.write(&mut self.mem, msg.header + 40, &0usize.to_le_bytes())?;
+            space.write(&mut self.mem, msg.header + 40, &control_len.to_le_bytes())?;
             space.write(
                 &mut self.mem,
                 msg.header + 48,
@@ -308,28 +351,35 @@ impl Kernel<'_> {
 
 // Kernel-buffer transfers never expose an address in the user ABI. Restrict
 // them to streams so a short pipe write cannot discard a datagram suffix.
-impl Network {
+impl Kernel<'_> {
     pub(crate) fn stream_read(
         &mut self,
         socket: Socket,
         out: &mut [u8],
         consume: bool,
     ) -> Result<usize> {
-        if self.kind(socket)? != STREAM {
+        if self.net.kind(socket)? != STREAM {
             return Err(EOPNOTSUPP);
         }
+        let len = self.net.control_limit(socket, out.len());
         let mode = if consume {
             Receive::Consume
         } else {
             Receive::Peek
         };
-        self.receive(socket, out, mode).map(|(n, _)| n)
+        let (n, _) = self.net.receive(socket, &mut out[..len], mode)?;
+        if consume {
+            self.consume_control(socket, n)?;
+        }
+        Ok(n)
     }
+}
 
+impl Network {
     pub(crate) fn stream_write(&mut self, socket: Socket, data: &[u8]) -> Result<usize> {
         if self.kind(socket)? != STREAM {
             return Err(EOPNOTSUPP);
         }
-        self.send(socket, None, data)
+        self.send(socket, None, data, None)
     }
 }

@@ -23,6 +23,7 @@ mod mountcheck;
 mod mqcheck;
 mod nativecheck;
 mod netcheck;
+mod numacheck;
 mod pathcheck;
 mod pidfdcheck;
 mod prctlcheck;

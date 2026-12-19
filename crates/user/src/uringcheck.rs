@@ -89,12 +89,25 @@ pub fn run() -> Result<()> {
     ensure!(enter(fd, 1, 1) == 1 && pop() == (17, -62));
     push(255, 0, 0, 18);
     ensure!(enter(fd, 1, 1) == 1 && pop() == (18, EOPNOTSUPP as i32));
+    let mut ends = [0i32; 2];
+    cvt(syscall(PIPE2, ends.as_mut_ptr() as usize, NONBLOCK, 0))?;
+    let [r, w] = ends.map(|v| v as usize);
+    let ptr = out.as_mut_ptr() as usize;
+    let mut vec = [ptr, 1, ptr + 1, 2];
+    push((r << 32) | 22, ptr, (8 << 32) | 3, 19); // Explicit RWF_NOWAIT.
+    push((r << 32) | 1, vec.as_mut_ptr() as usize, 2, 20);
+    push((r << 32) | 19, 0, 0, 21);
+    ensure!(enter(fd, 3, 2) == 3 && pop() == (19, EAGAIN as i32) && pop() == (21, 0));
+    core::hint::black_box(&mut vec).fill(0); // Only the output buffers stay live.
+    push((w << 32) | 23, b"uvw".as_ptr() as usize, 3, 22);
+    ensure!(enter(fd, 1, 2) == 1 && pop() == (22, 3) && pop() == (20, 3) && out == *b"uvw");
+    close(w)?;
     store(array, 9);
-    store(tail, 9);
+    store(tail, 13);
     ensure!(enter(fd, 1, 0) == 0 && load(sq + p[15] as usize) == 1);
     close(counter)?;
     close(fd)?;
-    ensure!(load(head) == 8 && load(sq + p[10] as usize) == 9);
+    ensure!(load(head) == 12 && load(sq + p[10] as usize) == 13);
     for addr in [sq, cq, sqes] {
         cvt(syscall(MUNMAP, addr, PAGE, 0))?;
     }

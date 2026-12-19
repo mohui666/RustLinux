@@ -2,6 +2,7 @@
 //! RustNet never receives a user pointer or performs a privileged instruction.
 mod address;
 mod batch;
+mod control;
 mod message;
 mod status;
 
@@ -80,6 +81,7 @@ pub struct Network {
     pub stack: Stack<INET_SOCKETS>,
     unix: Local<UNIX_SOCKETS>,
     tracker: status::Tracker,
+    control: control::Queue,
     names: address::Namespace,
 }
 impl Network {
@@ -93,6 +95,7 @@ impl Network {
             stack: Stack::new(config, seed),
             unix: Local::new(),
             tracker: status::Tracker::new(),
+            control: control::Queue::new(),
             names: address::Namespace::new(seed),
         })
     }
@@ -487,7 +490,12 @@ impl Kernel<'_> {
         };
         if result.is_ok() {
             match op {
-                SHUTDOWN => self.net.tracker.shutdown(s, (b + 1) as u8)?,
+                SHUTDOWN => {
+                    self.net.tracker.shutdown(s, (b + 1) as u8)?;
+                    if b != 1 {
+                        self.discard_ancillary(s)?;
+                    }
+                }
                 LISTEN => self
                     .net
                     .tracker

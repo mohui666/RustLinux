@@ -19,14 +19,14 @@ struct End {
 }
 
 impl Pipe {
-    fn preview(&self, out: &mut [u8]) -> usize {
+    pub(super) fn preview(&self, out: &mut [u8]) -> usize {
         let len = self.len.min(out.len());
         let first = len.min(CHUNK - self.start);
         out[..first].copy_from_slice(&self.buf[self.start..self.start + first]);
         out[first..len].copy_from_slice(&self.buf[..len - first]);
         len
     }
-    fn consume(&mut self, count: usize) {
+    pub(super) fn consume(&mut self, count: usize) {
         self.start = (self.start + count) % CHUNK;
         self.len -= count;
     }
@@ -198,7 +198,7 @@ impl Kernel<'_> {
             Kind::Disk(n) => self.read_disk(n, a.pos, buf)?,
             Kind::Device(_, 0x103) => 0,
             Kind::Device(_, 0x105) => count,
-            Kind::Socket(socket) => self.net.stream_read(socket, buf, false)?,
+            Kind::Socket(socket) => self.stream_read(socket, buf, false)?,
             _ => return Err(EINVAL),
         };
         if n == 0 {
@@ -226,7 +226,7 @@ impl Kernel<'_> {
                 Kind::Socket(socket) => {
                     // No polling or task switch intervenes between preview
                     // and consumption. A socket source requires a pipe sink.
-                    self.net.stream_read(socket, &mut buf[..moved], true)?;
+                    self.stream_read(socket, &mut buf[..moved], true)?;
                 }
                 _ => self.transfer_advance(a, moved)?,
             }

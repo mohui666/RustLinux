@@ -67,6 +67,7 @@ pub struct Task {
     pub uring_wait: Option<(usize, usize)>,
     pub nondumpable: bool,
     pub subreaper: bool,
+    pub mempolicy: u16,
     pub seccomp: seccomp::Policy,
     pub mq_receiver: Option<usize>,
     pub sem_until: Option<u64>,
@@ -238,7 +239,9 @@ impl Kernel<'_> {
         Ok(0)
     }
     pub fn page_in(&mut self, va: usize) -> Result<()> {
-        let i = self.current;
+        self.page_in_for(self.current, va)
+    }
+    pub(crate) fn page_in_for(&mut self, i: usize, va: usize) -> Result<()> {
         let library = self.tasks[i].space.is_library(va);
         let source = |t: &Task| if library { t.space.library } else { t.exe };
         let exe = source(&self.tasks[i]);
@@ -480,6 +483,7 @@ impl Kernel<'_> {
         self.release_futexes(i);
         self.release_vfork(self.tasks[i].pid);
         self.finish_exec_group(i)?;
+        self.cancel_uring_task(i);
         self.release_aio(i);
         self.detach_actions(i);
         self.release_screen(i);
@@ -617,6 +621,7 @@ impl Kernel<'_> {
             arch::serial_write(b"sync complete | power off\n");
             arch::poweroff();
         }
+        self.cancel_uring_task(i);
         self.release_aio(i);
         self.release_files(i)?;
         let t = &mut self.tasks[i];

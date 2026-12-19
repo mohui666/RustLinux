@@ -134,7 +134,7 @@ fn check_vectors() -> Result<()> {
     expect(syscall(RECVMSG, b, q, 0) == 6 && dst[6] == 0 && &tail == b"bcdef")?;
     expect(syscall(RECVMSG, b, q, 0) == EAGAIN)?;
     src[5] = 1;
-    expect(syscall(SENDMSG, a, src.as_ptr() as usize, 0) == EOPNOTSUPP)?;
+    expect(syscall(SENDMSG, a, src.as_ptr() as usize, 0) == EFAULT)?;
     expect(syscall(WRITEV, a, tx.as_ptr() as usize, tx.len()) == 6)?;
     tail.fill(0);
     expect(syscall(READV, b, rx.as_ptr() as usize, rx.len()) == 6 && &tail == b"bcdef")?;
@@ -245,6 +245,75 @@ fn check_listener() -> Result<()> {
     close(fd)?;
     close(listener)
 }
+fn check_rights() -> Result<()> {
+    const CMSG_CLOEXEC: usize = 0x4000_0000;
+    const CTRUNC: usize = 8;
+    // LP64 cmsghdr: CMSG_LEN(sizeof(int)) is 20, CMSG_SPACE is 24.
+    const RIGHTS: usize = SOL_SOCKET | (1 << 32);
+    for kind in [STREAM, DGRAM] {
+        let mut pair = [0i32; 2];
+        call(
+            SOCKETPAIR,
+            &[AF_UNIX, kind | NONBLOCK, 0, pair.as_mut_ptr() as usize],
+        )?;
+        let [a, b] = pair.map(|n| n as usize);
+        let len = usize::from(kind == STREAM);
+        let pass = |file| -> Result<()> {
+            let cmsg = [20, RIGHTS, file];
+            let iov = [b"!".as_ptr() as usize, len];
+            let msg = [
+                0,
+                0,
+                iov.as_ptr() as usize,
+                len,
+                cmsg.as_ptr() as usize,
+                24,
+                0,
+            ];
+            expect(call(SENDMSG, &[a, msg.as_ptr() as usize, 0])? == len)
+        };
+        let receive = |flags, room| -> Result<usize> {
+            let mut cmsg = [0usize; 3];
+            let mut byte = [0u8];
+            let iov = [byte.as_mut_ptr() as usize, len];
+            let control = if room == 0 {
+                0
+            } else {
+                cmsg.as_mut_ptr() as usize
+            };
+            let mut msg = [0, 0, iov.as_ptr() as usize, len, control, room, 0];
+            expect(call(RECVMSG, &[b, msg.as_mut_ptr() as usize, flags])? == len)?;
+            expect(len == 0 || byte == *b"!")?;
+            if room == 0 {
+                expect(msg[5] == 0 && msg[6] & CTRUNC != 0)?;
+            } else {
+                expect(msg[5] == 24 && msg[6] & CTRUNC == 0 && cmsg[..2] == [20, RIGHTS])?;
+            }
+            Ok(cmsg[2] as u32 as usize)
+        };
+        let name = "/tmp/scm-rights";
+        let file = open(name, RDWR | CREAT | EXCL)?;
+        path_call(UNLINK, name, 0)?;
+        write(file, b"xy")?;
+        cvt(syscall(LSEEK, file, 0, 0))?;
+        pass(file)?;
+        close(file)?;
+        let peek = receive(PEEK, 24)?;
+        let got = receive(CMSG_CLOEXEC, 24)?;
+        expect(peek != got && syscall(FCNTL, peek, 1, 0) == 0 && syscall(FCNTL, got, 1, 0) == 1)?;
+        let mut data = [0u8; 2];
+        expect(
+            read(peek, &mut data[..1])? == 1 && read(got, &mut data[1..])? == 1 && data == *b"xy",
+        )?;
+        pass(got)?;
+        receive(0, 0)?;
+        for fd in [peek, got, a, b] {
+            close(fd)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn verify() -> Result<()> {
     check_vectors()?;
     check_addresses()?;
@@ -343,5 +412,6 @@ pub fn verify() -> Result<()> {
     close(client)?;
     close(server)?;
     print!("tcp listen accept read write eof ok\n");
+    check_rights()?;
     Ok(())
 }

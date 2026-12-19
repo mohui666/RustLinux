@@ -1,6 +1,7 @@
 //! Inode handles reserve the upper three bits for the volume index.
 //! Paths are traversed component by component, including mount crossings.
 mod handles;
+mod management;
 mod mounts;
 mod name;
 mod path;
@@ -29,6 +30,7 @@ static mut RAM_DISK: [u8; RAM_SIZE] = [0; RAM_SIZE];
 struct Mount {
     point: u16,
     readonly: bool,
+    sb_readonly: bool,
     id: u64,
     source: [u8; MAX_PATH],
 }
@@ -37,6 +39,7 @@ impl Default for Mount {
         Self {
             point: 0,
             readonly: false,
+            sb_readonly: false,
             id: 0,
             source: [0; MAX_PATH],
         }
@@ -120,11 +123,8 @@ impl<'a> Vfs<'a> {
         (&self.disks[volume(n)], n & MASK)
     }
     pub fn writable(&self, n: u16) -> Result<()> {
-        if procfs::virtual_node(n) || (!memfd(n) && self.mounts[volume(n)].readonly) {
-            Err(EROFS)
-        } else {
-            Ok(())
-        }
+        let (mount, sb) = self.mount_flags(n);
+        if mount || sb { Err(EROFS) } else { Ok(()) }
     }
     // Opening an append-only file with O_APPEND and creating a new
     // directory entry both add data. Removal and replacement never do.
@@ -267,7 +267,7 @@ impl<'a> Vfs<'a> {
         Ok(&mut self.disks[v])
     }
     fn up(&self, n: u16) -> u16 {
-        if n & MASK == ROOT && volume(n) != 0 {
+        if n & MASK == ROOT && volume(n) == 1 && !self.detached(n) {
             self.mounts[volume(n)].point
         } else {
             n
@@ -296,14 +296,17 @@ impl Kernel<'_> {
         self.dir_path(self.tasks[self.current].cwd, out)
     }
     pub fn dir_path(&self, mut n: u16, out: &mut [u8]) -> Result<usize> {
-        let t = &self.tasks[self.current];
         self.in_root(n)?;
+        let mut root = self.tasks[self.current].root;
+        if root == ROOT && self.fs.detached(n) {
+            root = management::RAM_ROOT;
+        }
         let mut p = out.len();
-        if n == t.root {
+        if n == root {
             *out.first_mut().ok_or(ENAMETOOLONG)? = b'/';
             return Ok(1);
         }
-        while n != t.root {
+        while n != root {
             if procfs::virtual_node(n) {
                 let mut buf = crate::syscall::Text::new();
                 self.proc_name(n, &mut buf)?;
@@ -316,7 +319,7 @@ impl Kernel<'_> {
                 continue;
             }
             let child = self.fs.up(n);
-            let parent = self.fs.step(n, "..", t.root)?;
+            let parent = self.fs.step(n, "..", root)?;
             let (fs, d) = self.fs.split(parent);
             let name = fs.child_name(d, child & MASK)?.as_bytes();
             let pos = p.checked_sub(1 + name.len()).ok_or(ENAMETOOLONG)?;

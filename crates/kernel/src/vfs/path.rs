@@ -50,7 +50,11 @@ impl Kernel<'_> {
             if n == ROOT {
                 return Err(EACCES);
             }
-            n = self.step_from(n, "..", root)?;
+            let parent = self.step_from(n, "..", root)?;
+            if parent == n {
+                return Err(EACCES);
+            }
+            n = parent;
         }
         Err(ELOOP)
     }

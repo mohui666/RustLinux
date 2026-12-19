@@ -124,7 +124,7 @@ impl Kernel<'_> {
                 if alias {
                     *self.mem.count(p & ADDR) += 1;
                 } else if leave {
-                    let flags = p & (USER | WRITE | NX | MAPPED | OMIT | WIPE);
+                    let flags = p & (USER | WRITE | NX | MAPPED | OMIT | WIPE | numa::TAG);
                     space.set_pte(old_idx, flags | ZERO | if p & COW != 0 { WRITE } else { 0 });
                 } else {
                     space.set_pte(old_idx, 0);
@@ -136,7 +136,8 @@ impl Kernel<'_> {
                 space.remove_pages(&mut self.mem, src.start + dst.len()..src.end);
             }
         }
-        let flags = tail & (USER | WRITE | NX | MAPPED | SHARED | READ_ONLY | OMIT | WIPE | LOCKED)
+        let flags = tail
+            & (USER | WRITE | NX | MAPPED | SHARED | READ_ONLY | OMIT | WIPE | LOCKED | numa::TAG)
             | if tail & COW != 0 { WRITE } else { 0 };
         for (j, idx) in (dst.start + src.len()..dst.end).enumerate() {
             self.mem.unmap(space.pte(idx));

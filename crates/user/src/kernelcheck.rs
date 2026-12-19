@@ -331,6 +331,7 @@ pub fn run() -> Result<()> {
         seccompcheck,
         memfdcheck,
         uringcheck,
+        numacheck,
         nativecheck,
     );
     print!("ok  kernel checks complete\n");

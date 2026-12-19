@@ -2,6 +2,7 @@
 //! cursors and references. Polls and timeouts remain pending between calls.
 mod enter;
 mod pages;
+mod pipe;
 mod register;
 mod submit;
 
@@ -49,8 +50,8 @@ enum Await {
     Poll {
         target: usize,
         mask: u32,
-        submitter: usize,
     },
+    Pipe(pipe::PipeIo),
     Timer {
         deadline: u64,
         start: u32,
@@ -59,8 +60,19 @@ enum Await {
     },
 }
 
+impl Await {
+    fn target(self) -> Option<usize> {
+        match self {
+            Await::Poll { target, .. } => Some(target),
+            Await::Pipe(io) => Some(io.target),
+            Await::Timer { .. } => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Pending {
+    owner: usize,
     slot: usize,
     data: usize,
     wait: Await,
@@ -172,6 +184,19 @@ impl Kernel<'_> {
         Ok(fd)
     }
 
+    // An outstanding user buffer belongs to the submitter's address
+    // space. Cancel before exec or exit can replace that address space.
+    pub(crate) fn cancel_uring_task(&mut self, owner: usize) {
+        if self.files.events.uring.active == 0 {
+            return;
+        }
+        for i in 0..IN_FLIGHT {
+            if self.files.events.uring.waits[i].is_some_and(|p| p.owner == owner) {
+                self.finish_uring(i, CANCELLED);
+            }
+        }
+    }
+
     pub(in crate::io) fn release_uring(&mut self, index: usize) {
         let Some(Event::Uring(slot)) = self.files.events.objects[index] else {
             return;
@@ -209,7 +234,10 @@ impl Kernel<'_> {
         uring.active -= 1;
         uring.rings[p.slot].pending -= 1;
         self.complete_uring(p.slot, p.data, result);
-        if let Await::Poll { target, .. } = p.wait {
+        if let Await::Pipe(io) = p.wait {
+            io.release(&mut self.mem);
+        }
+        if let Some(target) = p.wait.target() {
             let _ = self.put_file(target, None);
         }
     }
@@ -222,12 +250,13 @@ impl Kernel<'_> {
                     continue;
                 };
                 let result = match p.wait {
-                    Await::Poll {
-                        target,
-                        mask,
-                        submitter,
-                    } => {
-                        let bits = self.async_ready(target, submitter) & mask;
+                    Await::Pipe(io) => match io.retry(self, p.owner) {
+                        Ok(n) => n as isize,
+                        Err(EAGAIN) => continue,
+                        Err(e) => e,
+                    },
+                    Await::Poll { target, mask } => {
+                        let bits = self.async_ready(target, self.tasks[p.owner].pid) & mask;
                         if bits == 0 {
                             continue;
                         }

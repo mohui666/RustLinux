@@ -103,6 +103,11 @@ impl Kernel<'_> {
             ADJTIMEX => self.adjtimex(a),
             SWAPON | SWAPOFF => self.swap_control(op, a),
             REBOOT => self.reboot(a, b, c),
+            MBIND | SET_MEMPOLICY | GET_MEMPOLICY | MOVE_PAGES | SET_MEMPOLICY_HOME_NODE => {
+                self.numa(op, args)
+            }
+            OPEN_TREE | MOVE_MOUNT | FSOPEN | FSCONFIG | FSMOUNT | FSPICK | MOUNT_SETATTR
+            | OPEN_TREE_ATTR => self.mount_call(op, args),
             SECCOMP => self.seccomp(a, b, c),
             MEMFD_CREATE => self.memfd_create(a, b),
             IO_URING_SETUP | IO_URING_ENTER | IO_URING_REGISTER => self.uring_call(op, args),

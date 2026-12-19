@@ -56,7 +56,7 @@ impl Record {
             self.put32(16, u32::from(mount.device >> 8));
             self.put32(20, u32::from(mount.device & 255));
             self.put64(24, mount.magic);
-            self.put32(32, u32::from(mount.readonly));
+            self.put32(32, u32::from(mount.sb_readonly));
         }
         if mask & MNT_BASIC != 0 {
             self.put64(40, mount.unique());

@@ -61,6 +61,10 @@ impl Events {
             Event::Epoll { .. } => "[eventpoll]",
         })
     }
+    pub(super) fn is_ring(&self, index: usize) -> bool {
+        matches!(self.objects[index], Some(Event::Uring(_)))
+    }
+
     pub(super) fn close(&mut self, index: usize) {
         if let Some(Event::Inotify(slot)) = self.objects[index] {
             self.monitors.close(slot);

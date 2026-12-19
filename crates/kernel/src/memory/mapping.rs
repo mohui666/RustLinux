@@ -18,6 +18,7 @@ const MAP_LOCKED: usize = 0x2000;
 const IGNORED: usize = 0x800 | 0x1000 | 0x10000;
 const MAX_SPAN: usize = 1 << 32;
 mod control;
+mod numa;
 mod remap;
 const ANON: usize = 32;
 const STACK_HINT: usize = 0x20000;
@@ -418,8 +419,14 @@ impl Kernel<'_> {
     /// can regain it. Check the live mappings, since a read-only alias can
     /// keep a once-writable cached frame alive after the writer has exited.
     pub fn writable_shared(&self, node: u16) -> bool {
+        self.shared_writer(|n| n == node)
+    }
+    pub fn writable_volume(&self, volume: usize) -> bool {
+        self.shared_writer(|n| (n >> 13) as usize == volume)
+    }
+    fn shared_writer(&self, selected: impl Fn(u16) -> bool) -> bool {
         let cache = &self.mem.cache.0;
-        if !cache.iter().any(|b| b.node == node && b.writable) {
+        if !cache.iter().any(|b| b.writable && selected(b.node)) {
             return false;
         }
         self.tasks.iter().any(|task| {
@@ -427,7 +434,9 @@ impl Kernel<'_> {
                 (0..512).any(|j| {
                     let p = entry(pt, j);
                     p & (VALID | SHARED | READ_ONLY) == VALID | SHARED
-                        && cache.iter().any(|b| b.node == node && b.frame == p & ADDR)
+                        && cache
+                            .iter()
+                            .any(|b| b.writable && selected(b.node) && b.frame == p & ADDR)
                 })
             })
         })
@@ -454,6 +463,7 @@ impl Kernel<'_> {
                 }
             }
         }
+        self.reap_detached();
         Ok(())
     }
     pub fn mapping(&mut self, op: usize, args: [usize; 6]) -> Result<usize> {

@@ -119,6 +119,7 @@ pub struct Space {
     pub loader: maps::Image,
     pub layout: [usize; 4],
     pub lock_future: bool,
+    pub numa_modes: [u16; 3],
     pub lock_onfault: bool,
     stack_floor: usize,
     pub heap: usize,

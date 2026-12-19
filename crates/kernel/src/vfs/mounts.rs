@@ -23,6 +23,7 @@ pub struct MountView<'a> {
     pub device: u16,
     pub magic: u64,
     pub readonly: bool,
+    pub sb_readonly: bool,
 }
 impl MountView<'_> {
     pub fn unique(&self) -> u64 {
@@ -47,12 +48,22 @@ impl Display for Path<'_> {
 }
 
 impl Vfs<'_> {
+    pub(super) fn mount_flags(&self, node: u16) -> (bool, bool) {
+        if procfs::virtual_node(node) {
+            return (true, true);
+        }
+        if memfd(node) {
+            return (false, false);
+        }
+        let mount = &self.mounts[volume(node)];
+        (mount.readonly, mount.sb_readonly)
+    }
     pub fn mount_id(&self, device: u16) -> Option<u64> {
         match device {
             d if d == self.root_dev => Some(ROOT_ID),
             ANON_DEVICE => Some(ANON_ID),
             PROC_DEVICE if self.proc_point != 0 => Some(PROC_ID),
-            RAM if self.mounts[1].point != 0 => Some(self.mounts[1].id),
+            RAM if self.mounts[1].id != 0 => Some(self.mounts[1].id),
             _ => None,
         }
     }
@@ -69,8 +80,12 @@ impl Vfs<'_> {
         ]
         .into_iter()
         .filter_map(move |(root, source, kind, magic)| {
+            if self.detached(root) {
+                return None;
+            }
             let device = self.dev(root);
             let id = self.mount_id(device)?;
+            let (readonly, sb_readonly) = self.mount_flags(root);
             Some(MountView {
                 id,
                 parent: ROOT_ID,
@@ -79,7 +94,8 @@ impl Vfs<'_> {
                 kind,
                 device,
                 magic,
-                readonly: self.writable(root).is_err(),
+                readonly,
+                sb_readonly,
             })
         }))
     }
@@ -110,6 +126,7 @@ impl Kernel<'_> {
                 device: dev,
                 source,
                 readonly,
+                sb_readonly,
                 ..
             } = view;
             let len = match self.dir_path(root, &mut buf) {
@@ -120,13 +137,18 @@ impl Kernel<'_> {
             };
             let source = Path(source);
             let path = Path(core::str::from_utf8(&buf[..len]).map_err(|_| EIO)?);
-            let mode = if readonly { "ro" } else { "rw" };
+            let mode = if readonly || (!info && sb_readonly) {
+                "ro"
+            } else {
+                "rw"
+            };
+            let sb_mode = if sb_readonly { "ro" } else { "rw" };
             if info {
                 let major = dev >> 8;
                 let minor = dev & 255;
                 writeln!(
                     out,
-                    "{id} {parent} {major}:{minor} / {path} {mode} - {kind} {source} {mode}"
+                    "{id} {parent} {major}:{minor} / {path} {mode} - {kind} {source} {sb_mode}"
                 )
             } else {
                 writeln!(out, "{source} {path} {kind} {mode} 0 0")
@@ -145,35 +167,10 @@ impl Kernel<'_> {
         if flags & !(RDONLY | SILENT) != 0 {
             return Err(EOPNOTSUPP);
         }
-        let m = self.fs.meta(self.resolve(path)?)?;
-        if m.mode & 0xf000 != BLK {
-            return Err(ENOTBLK);
-        }
-        let v = index(m.device, self.fs.root_dev)?;
+        self.check_mount_source(path)?;
         let point = self.resolve(target)?;
-        if !self.fs.is_dir(point)? {
-            return Err(ENOTDIR);
-        }
-        if v == 0 || point & MASK == ROOT || self.fs.mounts[v].point != 0 || volume(point) != 0 {
-            return Err(EBUSY);
-        }
-        self.fs.block(m.device)?.validate()?;
-        let mut source = [0; MAX_PATH];
-        source
-            .get_mut(..path.len())
-            .ok_or(ENAMETOOLONG)?
-            .copy_from_slice(path.as_bytes());
-        let id = self.fs.next_mount;
-        if id >= UNIQUE_ID_BASE {
-            return Err(ENOSPC);
-        }
-        self.fs.next_mount = id + 1;
-        self.fs.mounts[v] = Mount {
-            point,
-            readonly: flags & RDONLY != 0,
-            id,
-            source,
-        };
+        let readonly = flags & RDONLY != 0;
+        self.install_mount(path, Some(point), readonly, readonly)?;
         Ok(0)
     }
 
@@ -197,16 +194,7 @@ impl Kernel<'_> {
         if procfs::virtual_node(root) || root & MASK != ROOT || self.fs.mounts[v].point == 0 {
             return Err(EINVAL);
         }
-        if self.tasks.iter().any(|t| {
-            !matches!(t.state, State::Free | State::Zombie(_))
-                && (volume(t.cwd) == v
-                    || volume(t.root) == v
-                    || volume(t.exe) == v
-                    || volume(t.space.library) == v
-                    || volume(t.space.interp) == v)
-        }) || self.files.volume_busy(v)
-            || self.mem.mapped_volume(v)
-        {
+        if self.volume_busy(v) {
             return Err(EBUSY);
         }
         self.fs.sync()?;

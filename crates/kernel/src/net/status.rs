@@ -24,12 +24,14 @@ struct Pending {
     listener: Handle,
     client: Handle,
     source: u8,
+    inbox: control::Inbox,
     cred: Cred,
 }
 
 #[derive(Clone, Copy)]
 struct Entry {
     socket: Socket,
+    inbox: control::Inbox,
     shut: u8,
     listening: bool,
     peer: Option<Handle>,
@@ -68,6 +70,7 @@ impl Tracker {
             .ok_or(ENOBUFS)?;
         *slot = Some(Entry {
             socket,
+            inbox: control::Inbox::new(),
             shut: 0,
             listening: false,
             peer: None,
@@ -90,6 +93,31 @@ impl Tracker {
             .flatten()
             .find(|e| e.socket == socket)
             .ok_or(EBADF)
+    }
+    pub(super) fn inbox(&mut self, socket: Socket) -> Option<&mut control::Inbox> {
+        Some(&mut self.get_mut(socket).ok()?.inbox)
+    }
+    pub(super) fn receiving_end(
+        &mut self,
+        from: Handle,
+        datagram: Option<Handle>,
+    ) -> Option<&mut control::Inbox> {
+        if let Some(peer) = datagram.or(self.get(Socket::Unix(from)).ok()?.peer) {
+            return self.inbox(Socket::Unix(peer));
+        }
+        // A stream may carry data and descriptors before accept.
+        self.pending
+            .iter_mut()
+            .flatten()
+            .find(|p| p.client == from)
+            .map(|p| &mut p.inbox)
+    }
+    pub(super) fn pending_inbox(&mut self, listener: Handle) -> Option<&mut control::Inbox> {
+        self.pending
+            .iter_mut()
+            .flatten()
+            .find(|p| p.listener == listener && !p.inbox.empty())
+            .map(|p| &mut p.inbox)
     }
     pub(super) fn peer_cred(&self, socket: Socket) -> Result<Cred> {
         let mut unknown = [0xff; 12];
@@ -159,6 +187,7 @@ impl Tracker {
         *slot = Some(Pending {
             listener,
             client,
+            inbox: control::Inbox::new(),
             source,
             cred,
         });
@@ -171,7 +200,9 @@ impl Tracker {
             .position(|p| p.is_some_and(|entry| entry.listener == parent))
             .ok_or(ENOTCONN)?;
         let accepted = self.pending[pos].take().ok_or(ENOTCONN)?;
-        self.get_mut(Socket::Unix(server))?.cred = Some(accepted.cred);
+        let server_end = self.get_mut(Socket::Unix(server))?;
+        server_end.cred = Some(accepted.cred);
+        server_end.inbox = accepted.inbox;
         self.pending.copy_within(pos + 1.., pos);
         self.pending[UNIX_SOCKETS - 1] = None;
         self.link([accepted.client, server])

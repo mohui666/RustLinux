@@ -46,6 +46,7 @@ enum Kind {
     Reader(usize),
     Writer(usize),
     Socket(crate::net::Socket),
+    FsContext(at::Context),
     Event,
 }
 #[derive(Clone, Copy, Default)]
@@ -108,6 +109,13 @@ impl Files {
     fn available(&self) -> Result<usize> {
         self.table.iter().position(|f| f.refs == 0).ok_or(EMFILE)
     }
+    pub fn volume_writers(&self, v: usize) -> bool {
+        self.table.iter().any(|f| {
+            f.refs > 0
+                && f.flags & 3 != RDONLY
+                && matches!(f.kind, Kind::Disk(n) if (n >> 13) as usize == v)
+        })
+    }
     pub fn volume_busy(&self, v: usize) -> bool {
         self.table.iter().any(|f| {
             f.refs > 0 && matches!(f.kind,Kind::Disk(n)|Kind::Terminal(n,_)|Kind::Device(n,_) if (n>>13) as usize==v)
@@ -122,7 +130,7 @@ impl Files {
 }
 
 impl Kernel<'_> {
-    fn fd_limit(&self) -> usize {
+    pub(crate) fn fd_limit(&self) -> usize {
         (self.tasks[self.current].limits[7][0] as usize).min(FD_COUNT)
     }
     fn free_fd(&self) -> Result<usize> {
@@ -238,7 +246,7 @@ impl Kernel<'_> {
     }
     // Kernel-owned references have no descriptor table. Drop process
     // locks and queue notification registrations only for a user close.
-    fn put_file(&mut self, idx: usize, owner: Option<usize>) -> Result<()> {
+    pub(crate) fn put_file(&mut self, idx: usize, owner: Option<usize>) -> Result<()> {
         let (table, tgid) = owner
             .map(|i| (self.tasks[i].files_id, self.tasks[i].tgid))
             .unwrap_or((usize::MAX, 0));
@@ -267,11 +275,17 @@ impl Kernel<'_> {
                         self.notify_unlinked(n);
                         self.fs.reclaim(n)?;
                     }
+                    if self.fs.detached(n) {
+                        self.reap_detached();
+                    }
                 }
                 Kind::Reader(p) => self.files.pipes[p].reader = false,
                 Kind::Writer(p) => self.files.pipes[p].writer = false,
-                Kind::Socket(s) => self.net.close(s)?,
-                Kind::Console | Kind::Event => {}
+                Kind::Socket(s) => {
+                    self.discard_ancillary(s)?;
+                    self.net.close(s)?;
+                }
+                Kind::Console | Kind::Event | Kind::FsContext(_) => {}
             }
         }
         Ok(())
@@ -463,6 +477,7 @@ impl Kernel<'_> {
         let len = count.min(CHUNK);
         task.space.check_write(&mut self.mem, addr, len)?;
         let n = match f.kind {
+            Kind::FsContext(_) => return Err(ENODATA),
             Kind::Console | Kind::Terminal(_, _) => {
                 let channel = f.kind.channel();
                 let tty = &mut self.terminals[channel];
@@ -565,6 +580,7 @@ impl Kernel<'_> {
         let buf = &mut data[..count.min(CHUNK)];
         task.space.read(addr, buf)?;
         let written = match f.kind {
+            Kind::FsContext(_) => return Err(EINVAL),
             Kind::Device(n, d) => {
                 let size = match self.fs.meta(n)?.mode & 0xf000 {
                     BLK if d == MEDIA => return Err(EROFS),
@@ -1014,6 +1030,22 @@ impl Kind {
 }
 
 impl Kernel<'_> {
+    pub(crate) fn transferable_file(&self, fd: usize) -> Result<u8> {
+        const _: () = assert!(FILES <= 256);
+        let index = self.file(fd)?;
+        // A ring can hold a registered reference back to the receiving
+        // socket. Unix socket cycles also require a garbage collector.
+        if self.files.events.is_ring(index) {
+            return Err(EINVAL);
+        }
+        if matches!(
+            self.files.table[index].kind,
+            Kind::Socket(crate::net::Socket::Unix(_))
+        ) {
+            return Err(EOPNOTSUPP);
+        }
+        Ok(index as u8)
+    }
     pub fn socket_slots(&self, count: usize) -> Result<()> {
         if self.files.views[self.tasks[self.current].files_id].fds[..self.fd_limit()]
             .iter()

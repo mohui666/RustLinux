@@ -71,6 +71,70 @@ fn descriptors(dir: usize, id: u64, readonly: bool) -> Result<()> {
     Ok(())
 }
 
+fn detached() -> Result<(usize, u64)> {
+    let ctx = cvt(syscall(FSOPEN, p(c"ext2"), 1, 0))?;
+    check!(syscall(FSMOUNT, ctx, 0, 0) == EINVAL);
+    cvt(syscall5(FSCONFIG, ctx, 1, p(c"source"), p(DEVICE), 0))?;
+    cvt(syscall5(FSCONFIG, ctx, 6, 0, 0, 0))?;
+    let fd = cvt(syscall(FSMOUNT, ctx, 1, 0))?;
+    close(ctx)?;
+    let mut sx = [0u64; 32];
+    at(
+        STATX,
+        fd,
+        c"",
+        AT_EMPTY_PATH,
+        UNIQUE,
+        sx.as_mut_ptr() as usize,
+    )?;
+    Ok((fd, sx[18]))
+}
+
+fn mount_api() -> Result<()> {
+    let (first, old) = detached()?;
+    close(first)?;
+    let (root, id) = detached()?;
+    check!(id > old && list(&[24, u64::MAX, 0, 0, 0], &mut [0; 4], 0)? == 2);
+    let at_root = open_at(root, c"..", DIRECTORY)?;
+    let file = open_at(at_root, c"before", CREAT | EXCL | RDWR)?;
+    check!(open_at(root, c"before", CREAT | EXCL | RDWR) == Err(EEXIST));
+    let ro = [1u64, 0, 0, 0];
+    let attrs = |n: usize| at(n, root, c"", AT_EMPTY_PATH, ro.as_ptr() as usize, 32);
+    check!(attrs(MOUNT_SETATTR) == Err(EBUSY));
+    close(file)?;
+    let child = fork()?;
+    if child == 0 {
+        exit(usize::from(
+            at(MOVE_MOUNT, root, c"", AT_FDCWD, p(POINT), 4).is_err(),
+        ));
+    }
+    check!(wait(child, 0)?.1 == 0 && mount_id(POINT, UNIQUE, true)? == id);
+    let tree = at(OPEN_TREE, AT_FDCWD, POINT, CLOEXEC, 0, 0)?;
+    at(UNLINKAT, tree, c"before", 0, 0, 0)?;
+    close(attrs(OPEN_TREE_ATTR)?)?;
+    check!(open_at(tree, c"blocked", CREAT | RDWR) == Err(EROFS));
+    let rw = [0u64, 1, 0, 0];
+    at(
+        MOUNT_SETATTR,
+        tree,
+        c"",
+        AT_EMPTY_PATH,
+        rw.as_ptr() as usize,
+        32,
+    )?;
+    let probe = open_at(tree, c".", TMPFILE | RDWR)?;
+    close(probe)?;
+    let pick = at(FSPICK, tree, c"", 8, 0, 0)?;
+    cvt(syscall5(FSCONFIG, pick, 0, p(c"ro"), 0, 0))?;
+    cvt(syscall5(FSCONFIG, pick, 7, 0, 0, 0))?;
+    check!(open_at(tree, c".", TMPFILE | RDWR) == Err(EROFS));
+    for fd in [pick, tree, at_root, root] {
+        close(fd)?;
+    }
+    cvt(syscall(UMOUNT, p(POINT), 0, 0))?;
+    Ok(())
+}
+
 pub fn run() -> Result<()> {
     let mut buf = [0u8; 512];
     check!(target(AT_FDCWD, c"/proc/mounts", &mut buf)? == b"self/mounts");
@@ -132,6 +196,7 @@ pub fn run() -> Result<()> {
     );
     close(dir)?;
     cvt(syscall(UMOUNT, p(POINT), 0, 0))?;
+    mount_api()?;
     at(UNLINKAT, AT_FDCWD, POINT, AT_REMOVEDIR, 0, 0)?;
     Ok(())
 }

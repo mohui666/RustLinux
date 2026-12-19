@@ -6,21 +6,33 @@ use super::*;
 const RWF_HIPRI: usize = 0x01;
 const RWF_DSYNC: usize = 0x02;
 const RWF_SYNC: usize = 0x04;
-const RWF_NOWAIT: usize = 0x08;
+pub(super) const RWF_NOWAIT: usize = 0x08;
 const RWF_APPEND: usize = 0x10;
 const RWF_NOAPPEND: usize = 0x20;
-const RWF_NOSIGNAL: usize = 0x100;
+pub(super) const RWF_NOSIGNAL: usize = 0x100;
 const SUPPORTED: usize =
     RWF_HIPRI | RWF_DSYNC | RWF_SYNC | RWF_NOWAIT | RWF_APPEND | RWF_NOAPPEND | RWF_NOSIGNAL;
-const MAX_IOV: usize = 1024;
+pub(super) const MAX_IOV: usize = 1024;
 const MAX_RW_COUNT: usize = (i32::MAX as usize) & !(PAGE - 1);
 
-fn fields(raw: &[u8; 16]) -> (usize, usize) {
+pub(super) fn fields(raw: &[u8; 16]) -> (usize, usize) {
     let words = raw.as_chunks::<8>().0;
     (
         usize::from_le_bytes(words[0]),
         usize::from_le_bytes(words[1]),
     )
+}
+
+pub(super) fn vector_size(vectors: &[[u8; 16]]) -> Result<usize> {
+    let mut bytes = 0usize;
+    for raw in vectors {
+        let (_, len) = fields(raw);
+        if len > isize::MAX as usize {
+            return Err(EINVAL);
+        }
+        bytes = (bytes + len).min(MAX_RW_COUNT);
+    }
+    Ok(bytes)
 }
 
 impl Kernel<'_> {
@@ -149,20 +161,20 @@ impl Kernel<'_> {
         nosignal: bool,
     ) -> Result<usize> {
         let task = self.current;
-        let mut bytes = 0usize;
-        for raw in vectors {
-            let (_, len) = fields(raw);
-            if len > isize::MAX as usize {
-                return Err(EINVAL);
-            }
-            bytes = (bytes + len).min(MAX_RW_COUNT);
-        }
+        let bytes = vector_size(vectors)?;
         if bytes == 0 {
             return Ok(0);
         }
         let file = self.files.table[index];
         if let Kind::Writer(pipe) = file.kind {
-            return self.pipe_writev(pipe, vectors, bytes, file.flags & NONBLOCK != 0, nosignal);
+            return self.pipe_writev(
+                task,
+                pipe,
+                vectors,
+                bytes,
+                file.flags & NONBLOCK != 0,
+                nosignal,
+            );
         }
         let chunked = matches!(file.kind, Kind::Disk(_) | Kind::Device(_, _));
         let mut total = 0;
@@ -199,8 +211,9 @@ impl Kernel<'_> {
 
     // PIPE_BUF applies to the whole writev. Reserve enough space for every
     // segment of a short write before exposing any byte to the reader.
-    fn pipe_writev(
+    pub(super) fn pipe_writev(
         &mut self,
+        owner: usize,
         pipe: usize,
         vectors: &[[u8; 16]],
         count: usize,
@@ -208,7 +221,7 @@ impl Kernel<'_> {
         nosignal: bool,
     ) -> Result<usize> {
         let q = &mut self.files.pipes[pipe];
-        let task = &mut self.tasks[self.current];
+        let task = &mut self.tasks[owner];
         if !q.reader {
             if !nosignal {
                 task.post(13);

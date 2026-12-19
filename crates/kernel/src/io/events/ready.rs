@@ -40,6 +40,7 @@ impl Kernel<'_> {
                 let output = if pipe.len < CHUNK { WRITABLE } else { 0 };
                 if pipe.reader { output } else { output | ERR }
             }
+            Kind::FsContext(_) => 0,
             Kind::Disk(_) | Kind::Device(_, _) => READABLE | WRITABLE,
             Kind::Console | Kind::Terminal(_, _) => {
                 let ch = file.kind.channel();

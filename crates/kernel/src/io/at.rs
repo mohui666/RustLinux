@@ -2,6 +2,8 @@
 mod attr;
 mod handles;
 mod memfd;
+mod mount_api;
+pub(super) use mount_api::Context;
 mod mounts;
 mod sparse;
 mod xattr;
@@ -276,6 +278,7 @@ impl Kernel<'_> {
             // retains its description index through dup and fork.
             Kind::Reader(p) | Kind::Writer(p) => write!(out, "pipe:[{}]", p + 1),
             Kind::Socket(_) => write!(out, "socket:[{}]", index + 1),
+            Kind::FsContext(_) => out.write_str("anon_inode:[fscontext]"),
             Kind::Event => self.files.events.proc_event_link(index, out),
             Kind::Console => {
                 let tty = self.resolve("/dev/tty0")?;
