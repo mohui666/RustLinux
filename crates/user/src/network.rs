@@ -104,7 +104,10 @@ fn name(op: usize, fd: usize) -> Result<[u8; 16]> {
 }
 pub fn verify() -> Result<()> {
     let mut pair = [0i32; 2];
-    expect(syscall(SOCKETCALL, 16, 0, 0) == EINVAL && syscall(SOCKETCALL, SOCKET, 0, 0) == EFAULT)?;
+    expect(
+        socket(0, STREAM, 0) == Err(EAFNOSUPPORT)
+            && syscall5(SOCKETPAIR, AF_UNIX, STREAM, 0, 0, 0) == EFAULT,
+    )?;
     call(
         SOCKETPAIR,
         &[AF_UNIX, STREAM, 0, pair.as_mut_ptr() as usize],

@@ -14,12 +14,16 @@ pub fn syscall(number: usize, a: usize, b: usize, c: usize) -> isize {
     syscall5(number, a, b, c, 0, 0)
 }
 pub fn syscall5(number: usize, a: usize, b: usize, c: usize, d: usize, e: usize) -> isize {
+    syscall6(number, [a, b, c, d, e, 0])
+}
+pub fn syscall6(number: usize, [a, b, c, d, e, f]: [usize; 6]) -> isize {
     let result: isize;
-    // SAFETY: the int 0x80 interrupt gate preserves all registers except
-    // RAX. The kernel validates every address and count in user arguments.
+    // SAFETY: SYSCALL destroys RCX/R11 and returns the result in RAX.
+    // The kernel checks user memory and preserves the remaining registers.
     unsafe {
-        core::arch::asm!("int 0x80",inlateout("rax") number=>result,
-            in("rdi") a,in("rsi") b,in("rdx") c,in("r10") d,in("r8") e);
+        core::arch::asm!("syscall", inlateout("rax") number=>result,
+            in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d,
+            in("r8") e, in("r9") f, lateout("rcx") _, lateout("r11") _);
     }
     result
 }
@@ -103,12 +107,12 @@ pub fn fork() -> Result<usize> {
 }
 pub fn wait(pid: usize, options: usize) -> Result<(usize, i32)> {
     let mut status = 0i32;
-    let id = cvt(syscall(WAITPID, pid, (&raw mut status) as usize, options))?;
+    let id = cvt(syscall(WAIT4, pid, (&raw mut status) as usize, options))?;
     Ok((id, status))
 }
 pub fn getcwd(buf: &mut [u8]) -> Result<&str> {
     let n = cvt(syscall(GETCWD, buf.as_mut_ptr() as usize, buf.len(), 0))?;
-    core::str::from_utf8(&buf[..n]).map_err(|_| EINVAL)
+    core::str::from_utf8(&buf[..n - 1]).map_err(|_| EINVAL)
 }
 static ENV: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 pub fn set_env(ptr: usize) {

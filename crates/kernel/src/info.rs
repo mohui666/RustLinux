@@ -104,7 +104,7 @@ impl Kernel<'_> {
         }
     }
     pub fn sysinfo(&mut self, addr: usize) -> Result<usize> {
-        let mut data = [0u8; 64];
+        let mut data = [0u8; 112];
         let [total, free, shared] = self.mem.usage();
         let [swap, available] = self.mem.swap.usage();
         let [a, b, c] = self.machine.load;
@@ -122,9 +122,10 @@ impl Kernel<'_> {
             available,
             count,
         ];
-        for (dst, val) in data.as_chunks_mut::<4>().0.iter_mut().zip(fields) {
-            dst.copy_from_slice(&(val as u32).to_le_bytes());
+        for (dst, val) in data.as_chunks_mut::<8>().0.iter_mut().zip(fields) {
+            dst.copy_from_slice(&val.to_le_bytes());
         }
+        data[104..108].copy_from_slice(&1u32.to_le_bytes());
         self.tasks[self.current]
             .space
             .write(&mut self.mem, addr, &data)?;

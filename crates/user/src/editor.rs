@@ -175,9 +175,9 @@ fn complete(line: &mut Line, pos: usize) -> Result<usize> {
             path[..base.len()].copy_from_slice(base.as_bytes());
             path[base.len()] = b'/';
             path[base.len() + 1..n].copy_from_slice(&candidate[..common]);
-            let mut st = [0u32; 16];
-            let is_dir = syscall(STAT, path.as_ptr() as usize, st.as_mut_ptr() as usize, 0) == 0
-                && (st[2] & 0xf000) == u32::from(shared::fs::DIR);
+            let mut st = Stat::default();
+            let is_dir = syscall(STAT, path.as_ptr() as usize, (&raw mut st) as usize, 0) == 0
+                && (st.mode & 0xf000) == u32::from(shared::fs::DIR);
             extra[size] = if is_dir { b'/' } else { b' ' };
             size += 1;
         }

@@ -59,13 +59,9 @@ fn wc(fd: usize) -> Result<()> {
     Ok(())
 }
 fn stat(path: &str) -> Result<(u16, u16, u32)> {
-    let mut bytes = [0u8; 8];
-    path_call(OLDSTAT, path, bytes.as_mut_ptr() as usize)?;
-    Ok((
-        u16::from_le_bytes([bytes[0], bytes[1]]),
-        u16::from_le_bytes([bytes[2], bytes[3]]),
-        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-    ))
+    let mut info = Stat::default();
+    path_call(STAT, path, (&raw mut info) as usize)?;
+    Ok((info.ino as u16, info.mode as u16, info.size as u32))
 }
 fn ls(path: &str) -> Result<()> {
     if stat(path)?.1 & 0xf000 != shared::fs::DIR {
@@ -95,9 +91,9 @@ fn ls(path: &str) -> Result<()> {
             full[..path.len()].copy_from_slice(path.as_bytes());
             full[path.len()] = b'/';
             full[path.len() + 1..n].copy_from_slice(name.as_bytes());
-            let mut st = [0u32; 16];
-            if syscall(LSTAT, full.as_ptr() as usize, st.as_mut_ptr() as usize, 0) == 0 {
-                let mode = st[2] as u16;
+            let mut st = Stat::default();
+            if syscall(LSTAT, full.as_ptr() as usize, (&raw mut st) as usize, 0) == 0 {
+                let mode = st.mode as u16;
                 let style = match mode & 0xf000 {
                     shared::fs::DIR => 94,
                     shared::fs::LINK_MODE => 96,
@@ -244,7 +240,7 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
             path_call(TRUNCATE, args[0], number(args[1])?)?;
         }
         "df" => {
-            let mut stat = [0u32; 16];
+            let mut stat = [0u64; 15];
             path_call(
                 STATFS,
                 args.first().copied().unwrap_or("."),

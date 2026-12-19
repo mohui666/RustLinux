@@ -1,6 +1,6 @@
 # RustLinux 内核设计
 
-RustLinux 以 [Linux 1.0](https://www.kernel.org/pub/linux/kernel/v1.0/) 的系统调用表和核心子系统为设计参照，在 x86-64 上定义自己的程序格式约定、数据布局和设备环境。`uname` 报告的 `1.0` 是本项目的功能基线。范围包括进程、内存、文件、终端、时间、IPC 和网络，保留明确的容量上限。用户程序从本仓库的 [ABI](../crates/shared/src/abi.rs) 和 [运行库](../crates/user/src/lib.rs) 构建。
+RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进目标。项目沿用自己的内核实现和设备环境。`uname` 中的 `1.0` 记录项目原有功能基线。应用和内核共用 [ABI 定义](../crates/shared/src/abi.rs)，系统自带工具使用[本地运行库](../crates/user/src/lib.rs)。
 
 ## 从固件到命令行
 
@@ -12,17 +12,11 @@ RustLinux 以 [Linux 1.0](https://www.kernel.org/pub/linux/kernel/v1.0/) 的系�
 
 ## 调用与进程
 
-`int 0x80` 进入[系统调用分派](../crates/kernel/src/syscall.rs)。RAX 携带调用号并接收结果，参数依次在 RDI、RSI、RDX、R10、R8 中。指针为 64 位。内核校验用户地址，错误返回负 errno。指令入口和调用编号相同不保证外部系统的二进制能执行。
+[入口汇编](../crates/kernel/src/entry.S) 通过 `syscall` 接收六个参数。RAX 传递调用号和返回值，寄存器顺序为 RDI、RSI、RDX、R10、R8、R9。处理器将返回地址和标志存入 RCX、R11，内核切换到受保护的栈，构造与中断一致的返回帧，再通过 `iretq` 返回。当前入口的栈暂存区仅适用于单核。
 
-| 调用范围 | 回归检查 |
-| --- | --- |
-| 0 至 134 中的 120 项 | 客体执行成功路径，包括等待信号后按约定以 `EINTR` 恢复的 `pause` 和 `sigsuspend` |
-| 17、31、32、35、44、51、52、53、56、58、62、98、131、134 | 返回 `ENOSYS`，与参照版本的空实现核对 |
-| 113 | `vm86` 返回 `EOPNOTSUPP`，只接受原生 64 位执行模式 |
-| 256 至 263 | 项目扩展接口，提供路径、任务、时钟、睡眠、关机、内存、元数据及网络统计 |
-| 264 | 前台图形程序的屏幕所有权、像素绘制、输入事件和备用字形 |
+[分派器](../crates/kernel/src/syscall.rs) 采用 [Linux 6.18 的 x86-64 编号](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/arch/x86/entry/syscalls/syscall_64.tbl?h=linux-6.18.y)。映射、文件元数据、套接字和 `select` 使用原生寄存器和长整型布局。RustLinux 专用服务位于 `0x10000` 起的独立范围。未知调用返回 `ENOSYS`。
 
-调用表对照归档源码 `kernel/sched.c`、`include/linux/sys.h`、`kernel/sys.c` 和 `fs/open.c`。覆盖统计来自三次启动中实际产生的返回值，[测试程序](../crates/tools/src/bin/smoke.rs) 逐号比对。统计验证的是已运行的路径，参数组合和各子系统边界还需独立测试。
+[回归程序](../crates/tools/src/bin/smoke.rs) 合并三次启动的结果，核对 `NATIVE_CALLS` 里的每个调用号是否成功执行或取得规定的中断结果。它只统计走过的路径。信号、资源限制、调试接口、文件系统和进程模型仍有语义差异。以下各节记录实际能力和限制。
 
 - [进程表](../crates/kernel/src/process.rs) 允许 64 个槽位，每进程 20 个描述符。支持抢占调度、fork、exec、wait、进程组、前台作业、clone 和退出回收。
 - [信号](../crates/kernel/src/signal.rs) 包含掩码、用户处理函数、信号返回及间隔计时器。[调试接口](../crates/kernel/src/debug.rs) 面向受控子进程，并处理长模式下的权限和描述符操作。
@@ -39,7 +33,7 @@ RustLinux 以 [Linux 1.0](https://www.kernel.org/pub/linux/kernel/v1.0/) 的系�
 
 ## 网络数据路径
 
-`/bin/box` → [用户套接字接口](../crates/user/src/net.rs) → [socketcall 与文件描述符适配](../crates/kernel/src/net.rs) → [RustNet](https://github.com/mohui666/RustNet) → [VirtIO Net](../crates/kernel/src/nic.rs)。
+`/bin/box` → [用户套接字接口](../crates/user/src/net.rs) → [原生套接字调用与文件描述符适配](../crates/kernel/src/net.rs) → [RustNet](https://github.com/mohui666/RustNet) → [VirtIO Net](../crates/kernel/src/nic.rs)。
 
 RustLinux 负责校验地址、描述符生命周期、阻塞唤醒、select、时钟和网卡。独立协议栈负责本地套接字、回环、ARP、IPv4、ICMP、UDP 和 TCP。内核分配 24 个网络槽和 16 个本地槽。TCP 支持监听、主动连接、重传与关闭，一个连接同一时间保留一个未确认段。使用静态 IPv4 地址，未实现 DHCP、IPv6、完整拥塞控制和发送端分片。
 

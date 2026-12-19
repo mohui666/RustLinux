@@ -264,7 +264,7 @@ impl Kernel<'_> {
         let stamp = self.now() as u32;
         let idx = self.file(fd)?;
         if matches!(self.files.table[idx].kind, Kind::Socket(_)) {
-            return self.socket_io(shared::socket::RECV, [fd, addr, count, 0, 0, 0]);
+            return self.socket_io(RECVFROM, [fd, addr, count, 0, 0, 0]);
         }
         let saved = self.files.table[idx];
         if let Kind::Disk(node) = saved.kind
@@ -362,7 +362,7 @@ impl Kernel<'_> {
         let stamp = self.now() as u32;
         let idx = self.file(fd)?;
         if matches!(self.files.table[idx].kind, Kind::Socket(_)) {
-            return self.socket_io(shared::socket::SEND, [fd, addr, count, 0, 0, 0]);
+            return self.socket_io(SENDTO, [fd, addr, count, 0, 0, 0]);
         }
         let f = &mut self.files.table[idx];
         if f.flags & 3 == RDONLY {
@@ -541,61 +541,36 @@ impl Kernel<'_> {
         let tty = &mut self.terminals[self.files.table[idx].kind.channel()];
         tty.control(&mut self.tasks[self.current].space, &mut self.mem, req, ptr)
     }
-    pub fn stat(&mut self, n: Option<u16>, fd: usize, addr: usize, op: usize) -> Result<usize> {
+    pub fn stat(&mut self, n: Option<u16>, fd: usize, addr: usize) -> Result<usize> {
         let (n, m, len) = match n.map(Kind::Disk) {
             Some(k) => k,
             None => self.files.table[self.file(fd)?].kind,
         }
         .info(&self.fs)?;
         let task = &mut self.tasks[self.current];
-        let mut data = [0u8; 32];
-        let node = n & 0x1fff;
-        let len = len as u32;
-        if matches!(op, STAT | LSTAT | FSTAT) {
-            let mut info = [0u8; 64];
-            let blocks = if n == 0 || procfs::virtual_node(n) {
-                0
-            } else {
-                let (disk, index) = self.fs.split(n);
-                disk.allocated(index)? * (BLOCK / 512)
-            };
-            info[..2].copy_from_slice(&self.fs.dev(n).to_le_bytes());
-            info[4..6].copy_from_slice(&node.to_le_bytes());
-            info[8..10].copy_from_slice(&m.mode.to_le_bytes());
-            info[10..12].copy_from_slice(&m.links.to_le_bytes());
-            info[12..14].copy_from_slice(&m.uid.to_le_bytes());
-            info[14] = m.gid;
-            info[16..18].copy_from_slice(&m.device.to_le_bytes());
-            for (offset, field) in [
-                (20, len),
-                (24, BLOCK as u32),
-                (28, blocks as u32),
-                (32, m.accessed),
-                (40, m.time),
-                (48, m.changed),
-            ] {
-                info[offset..offset + 4].copy_from_slice(&field.to_le_bytes());
-            }
-            task.space.write(&mut self.mem, addr, &info)?;
-        } else if op == OLDSTAT {
-            data[..2].copy_from_slice(&node.to_le_bytes());
-            data[2..4].copy_from_slice(&m.mode.to_le_bytes());
-            data[4..8].copy_from_slice(&len.to_le_bytes());
-            task.space.write(&mut self.mem, addr, &data[..8])?;
+        let blocks = if n == 0 || procfs::virtual_node(n) {
+            0
         } else {
-            data[..2].copy_from_slice(&self.fs.dev(n).to_le_bytes());
-            data[2..4].copy_from_slice(&node.to_le_bytes());
-            data[4..6].copy_from_slice(&m.mode.to_le_bytes());
-            data[6..8].copy_from_slice(&m.links.to_le_bytes());
-            data[8..10].copy_from_slice(&m.uid.to_le_bytes());
-            data[10] = m.gid;
-            data[12..14].copy_from_slice(&m.device.to_le_bytes());
-            data[16..20].copy_from_slice(&len.to_le_bytes());
-            data[20..24].copy_from_slice(&m.accessed.to_le_bytes());
-            data[24..28].copy_from_slice(&m.time.to_le_bytes());
-            data[28..32].copy_from_slice(&m.changed.to_le_bytes());
-            task.space.write(&mut self.mem, addr, &data)?;
-        }
+            let (disk, index) = self.fs.split(n);
+            disk.allocated(index)? * (BLOCK / 512)
+        };
+        let stat = Stat {
+            dev: self.fs.dev(n).into(),
+            ino: (n & 0x1fff).into(),
+            mode: m.mode.into(),
+            nlink: m.links.into(),
+            uid: m.uid.into(),
+            gid: m.gid.into(),
+            rdev: m.device.into(),
+            size: len as i64,
+            blksize: BLOCK as i64,
+            blocks: blocks as i64,
+            atime: m.accessed.into(),
+            mtime: m.time.into(),
+            ctime: m.changed.into(),
+            ..Stat::default()
+        };
+        task.space.write(&mut self.mem, addr, stat.as_bytes())?;
         Ok(0)
     }
     pub fn readdir(&mut self, fd: usize, addr: usize) -> Result<usize> {
@@ -651,7 +626,7 @@ impl Kernel<'_> {
         } else {
             self.fs.split(n).0.counts()
         };
-        let mut data = [0u8; 64];
+        let mut data = [0u8; 120];
         let fields = [
             if virtual_node {
                 0x9fa0
@@ -665,15 +640,16 @@ impl Kernel<'_> {
             nodes,
             unused,
             self.fs.dev(n) as usize,
-            0,
             if virtual_node {
                 procfs::ENTRY - 2
             } else {
                 NAME
             },
+            BLOCK,
+            0x20 | usize::from(virtual_node),
         ];
-        for (dest, val) in data.as_chunks_mut::<4>().0.iter_mut().zip(fields) {
-            dest.copy_from_slice(&(val as u32).to_le_bytes());
+        for (dest, val) in data.as_chunks_mut::<8>().0.iter_mut().zip(fields) {
+            dest.copy_from_slice(&val.to_le_bytes());
         }
         self.tasks[self.current]
             .space
@@ -766,12 +742,11 @@ impl Kernel<'_> {
                     atime = Some(m.time);
                 } else {
                     id.owner(m)?;
-                    let mut data = [0; 8];
+                    let mut data = [0; 16];
                     self.tasks[i].space.read(b, &mut data)?;
-                    atime = Some(u32::from_le_bytes(
-                        data[..4].try_into().map_err(|_| EINVAL)?,
-                    ));
-                    m.time = u32::from_le_bytes(data[4..].try_into().map_err(|_| EINVAL)?);
+                    let [at, mt] = *data.as_chunks::<8>().0.first_chunk::<2>().ok_or(EINVAL)?;
+                    atime = Some(u32::try_from(u64::from_le_bytes(at)).map_err(|_| EOVERFLOW)?);
+                    m.time = u32::try_from(u64::from_le_bytes(mt)).map_err(|_| EOVERFLOW)?;
                 }
             }
         }
@@ -870,43 +845,36 @@ impl Kind {
 }
 
 impl Kernel<'_> {
-    // The original select takes a single pointer to five machine words.
-    // fd_set and timeval retain 32-bit fields.
-    pub fn select(&mut self, ptr: usize) -> Result<usize> {
+    pub fn select(&mut self, [nfds, read, write, except, tv]: [usize; 5]) -> Result<usize> {
         let t = &mut self.tasks[self.current];
-        let width = 8;
-        let mut args = [0usize; 5];
-        let mut raw = [0u8; 40];
-        t.space.read(ptr, &mut raw[..5 * width])?;
-        for (word, b) in args.iter_mut().zip(raw.chunks(width)) {
-            let mut v = [0u8; 8];
-            v[..width].copy_from_slice(b);
-            *word = usize::from_le_bytes(v);
-        }
-        let [nfds, read, write, except, tv] = args;
         if nfds > FD_COUNT {
             return Err(EINVAL);
         }
-        let mut sets = [0u32; 3];
-        let mut output = [0u32; 3];
+        let mut sets = [0usize; 3];
+        let mut output = [0usize; 3];
         for (slot, p) in sets.iter_mut().zip([read, write, except]) {
             if p != 0 {
-                let mut value = [0; 4];
+                let mut value = [0; 8];
                 t.space.read(p, &mut value)?;
-                t.space.check_write(&mut self.mem, p, 4)?;
-                *slot = u32::from_le_bytes(value) & ((1 << nfds) - 1);
+                t.space.check_write(&mut self.mem, p, 8)?;
+                *slot = usize::from_le_bytes(value) & ((1 << nfds) - 1);
             }
         }
         let mut end = usize::MAX;
         if tv != 0 {
-            let mut data = [0u8; 8];
+            let mut data = [0u8; 16];
             t.space.read(tv, &mut data)?;
-            t.space.check_write(&mut self.mem, tv, 8)?;
-            let v = u64::from_le_bytes(data);
-            if v >> 32 >= 1_000_000 || (v as i32) < 0 {
+            t.space.check_write(&mut self.mem, tv, 16)?;
+            let words = data.as_chunks::<8>().0;
+            let sec = usize::from_le_bytes(words[0]);
+            let us = usize::from_le_bytes(words[1]);
+            if us >= 1_000_000 || sec > isize::MAX as usize {
                 return Err(EINVAL);
             }
-            end = self.ticks + (v as u32 as usize) * HZ + ((v >> 32) as usize) / (1_000_000 / HZ);
+            end = self
+                .ticks
+                .saturating_add(sec.saturating_mul(HZ))
+                .saturating_add(us.div_ceil(1_000_000 / HZ));
         }
         let end = t.select_until.take().unwrap_or(end);
         let mut count = 0;
@@ -955,8 +923,10 @@ impl Kernel<'_> {
         }
         if tv != 0 {
             let left = end.saturating_sub(self.ticks);
-            let v = (left / HZ) as u64 | (((left % HZ * (1_000_000 / HZ)) as u64) << 32);
-            t.space.write(&mut self.mem, tv, &v.to_le_bytes())?;
+            let mut data = [0; 16];
+            data[..8].copy_from_slice(&(left / HZ).to_le_bytes());
+            data[8..].copy_from_slice(&(left % HZ * (1_000_000 / HZ)).to_le_bytes());
+            t.space.write(&mut self.mem, tv, &data)?;
         }
         Ok(count)
     }

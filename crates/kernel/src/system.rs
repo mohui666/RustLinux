@@ -174,33 +174,32 @@ impl Kernel<'_> {
             }
             TIME => {
                 if a != 0 {
-                    t.space
-                        .write(&mut self.mem, a, &(now as u32).to_le_bytes())?;
+                    t.space.write(&mut self.mem, a, &now.to_le_bytes())?;
                 }
-                result = now as u32 as usize;
+                result = now;
             }
             STIME => {
                 id.root()?;
-                let mut buf = [0; 4];
+                let mut buf = [0; 8];
                 t.space.read(a, &mut buf)?;
                 self.micros = 0;
-                self.epoch = (u32::from_le_bytes(buf) as usize)
-                    .wrapping_sub(self.machine.elapsed / 1_000_000);
+                self.epoch =
+                    usize::from_le_bytes(buf).wrapping_sub(self.machine.elapsed / 1_000_000);
             }
             TIMES => {
                 if a != 0 {
-                    let mut data = [0u8; 16];
+                    let mut data = [0u8; 32];
                     for (pos, v) in [t.ticks, t.system_ticks, t.child_ticks, t.child_system]
                         .into_iter()
                         .enumerate()
                     {
-                        data[4 * pos..4 * pos + 4].copy_from_slice(&(v as u32).to_le_bytes());
+                        data[8 * pos..8 * pos + 8].copy_from_slice(&v.to_le_bytes());
                     }
                     t.space.write(&mut self.mem, a, &data)?;
                 }
                 result = self.ticks;
             }
-            OLDUNAME | UNAME => {
+            UNAME => {
                 let mut data = [0u8; 390];
                 let (name, arch) = ("RustLinux", "x86_64");
                 let fields = [
@@ -214,19 +213,6 @@ impl Kernel<'_> {
                 for (chunk, value) in data.as_chunks_mut::<65>().0.iter_mut().zip(fields) {
                     chunk[..value.len()].copy_from_slice(value);
                 }
-                t.space.write(
-                    &mut self.mem,
-                    a,
-                    &data[..if op == UNAME { 390 } else { 325 }],
-                )?;
-            }
-            OLDOLDUNAME => {
-                let mut data = [0u8; 45];
-                let strings = ["RustLinux", "", ABI_RELEASE, "#1", "x86_64"];
-                for (slot, s) in data.as_chunks_mut::<9>().0.iter_mut().zip(strings) {
-                    slot[..s.len()].copy_from_slice(s.as_bytes());
-                }
-                data[9..17].copy_from_slice(&self.hostname[..8]);
                 t.space.write(&mut self.mem, a, &data)?;
             }
             _ => return Err(ENOSYS),

@@ -299,7 +299,8 @@ impl Kernel<'_> {
         }
         Ok(())
     }
-    pub fn mapping(&mut self, op: usize, a: usize, b: usize, c: usize) -> Result<usize> {
+    pub fn mapping(&mut self, op: usize, args: [usize; 6]) -> Result<usize> {
+        let [a, b, c, ..] = args;
         let i = self.current;
         if op == MPROTECT {
             self.tasks[i].space.protect(&self.mem, a, b, c)?;
@@ -320,14 +321,7 @@ impl Kernel<'_> {
             return Ok(0);
         }
         let space = &self.tasks[i].space;
-        let width = 8;
-        let mut bytes = [0; 48];
-        space.read(a, &mut bytes[..width * 6])?;
-        let [hint, len, prot, flags, fd, offset] = core::array::from_fn(|idx| {
-            let mut word = [0; 8];
-            word[..width].copy_from_slice(&bytes[idx * width..(idx + 1) * width]);
-            usize::from_le_bytes(word)
-        });
+        let [hint, len, prot, flags, fd, offset] = args;
         if !matches!(flags & 15, 1 | 2)
             || flags & !63 != 0
             || prot & !7 != 0

@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use shared::abi::{ABI_RELEASE, SYSCALL_COUNT};
+use shared::abi::{ABI_RELEASE, COVERAGE_WORDS, NATIVE_CALLS};
 fn out(file: &str) -> String {
     format!("{}/{file}", tools::IMAGES)
 }
@@ -288,48 +288,35 @@ fn network(g: &mut Guest, port: u16) -> io::Result<()> {
     Ok(())
 }
 fn coverage() -> io::Result<()> {
-    let mut success = [false; SYSCALL_COUNT];
-    let mut stubs = [false; SYSCALL_COUNT];
+    let mut success = [0u64; COVERAGE_WORDS];
     for boot in 1..=3 {
         let log = fs::read_to_string(out(&format!("boot-{boot}.log")))?;
-        for pair in log.lines().filter_map(|s| s.strip_prefix("syscalls ")) {
-            let (a, b) = pair
-                .split_once(' ')
-                .ok_or_else(|| io::Error::other("missing coverage mask"))?;
-            for (bits, field) in [(&mut success, a), (&mut stubs, b)] {
-                ensure!(field.len() == 48 && field.is_ascii(), "malformed coverage")?;
-                for (index, word) in field.as_bytes().rchunks(16).enumerate() {
-                    let value = u64::from_str_radix(
-                        std::str::from_utf8(word).map_err(io::Error::other)?,
-                        16,
-                    )
-                    .map_err(io::Error::other)?;
-                    for (bit, slot) in bits.iter_mut().skip(index * 64).take(64).enumerate() {
-                        *slot |= value & (1 << bit) != 0;
-                    }
-                }
-            }
+        let mask = log
+            .lines()
+            .find_map(|s| s.strip_prefix("syscalls "))
+            .ok_or_else(|| io::Error::other("missing syscall coverage"))?;
+        ensure!(
+            mask.len() == COVERAGE_WORDS * 16 && mask.is_ascii(),
+            "malformed coverage"
+        )?;
+        for (slot, word) in success.iter_mut().zip(mask.as_bytes().rchunks(16)) {
+            let s = std::str::from_utf8(word).map_err(io::Error::other)?;
+            *slot |= u64::from_str_radix(s, 16).map_err(io::Error::other)?;
         }
     }
-    let expected = [17, 31, 32, 35, 44, 51, 52, 53, 56, 58, 62, 98, 131, 134];
-    // kerneltest checks that VM86 rejects the unsupported CPU mode.
-    // It must never count towards successfully executed interfaces.
-    let excluded = shared::abi::VM86;
-    let missing: Vec<_> = (0..SYSCALL_COUNT)
-        .filter(|&i| i != excluded && !success[i] && !stubs[i])
+    let missing: Vec<_> = NATIVE_CALLS
+        .iter()
+        .filter(|&&(nr, _)| success[nr / 64] & (1 << (nr % 64)) == 0)
         .collect();
-    let unexpected: Vec<_> = (0..SYSCALL_COUNT)
-        .filter(|&i| {
-            success[i] == (expected.contains(&i) || i == excluded)
-                || stubs[i] != expected.contains(&i)
-        })
-        .collect();
+    ensure!(
+        missing.is_empty(),
+        format!("untested native syscalls: {missing:?}")
+    )?;
     println!(
-        "{} succeeded or interrupted pause, {} ENOSYS, 1 unsupported CPU mode, missing {missing:?}, mismatch {unexpected:?}",
-        success.iter().filter(|&&v| v).count(),
-        stubs.iter().filter(|&&v| v).count()
+        "ok: {} native x86-64 syscall numbers exercised (success or expected EINTR)",
+        NATIVE_CALLS.len()
     );
-    ensure!(unexpected.is_empty(), "syscall coverage mismatch")
+    Ok(())
 }
 fn main() -> io::Result<()> {
     fs::copy(out("root.img"), out("test-root.img"))?;
@@ -357,7 +344,7 @@ fn main() -> io::Result<()> {
             "ok  signal return / mask / alarm / pause\n",
             "ok  credentials / permissions / process group / times\n",
             "ok  fcntl / fstat / double indirect / termios\n",
-            "ok  14 historical ENOSYS entries\n"
+            "ok  unknown and non-native syscall rejection\n"
         ),
     )?;
     g.verify_output(
@@ -366,7 +353,7 @@ fn main() -> io::Result<()> {
             "ok  readdir / rename / truncate / metadata / statfs / fsync\n",
             "ok  uname / domain / sysinfo / syslog / swap / clock / reboot policy\n",
             "ok  interval timer / signal mask / delayed delivery\n",
-            "ok  priority / clone / ptrace / wait4 / vhangup / idle\n",
+            "ok  priority / clone / ptrace / wait4 / vhangup / yield\n",
             "ok  I/O bitmap / privilege / local descriptors\n",
             "ok  mmap / shared file / COW / mprotect / munmap\n",
             "ok  atomic semop / SEM_UNDO / message queue / shared memory\n",

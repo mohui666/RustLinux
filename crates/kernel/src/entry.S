@@ -13,6 +13,7 @@ _start:
 .section .bss
 .balign 8
 saved_rsp: .quad 0
+user_rsp: .quad 0
 
 .section .text
 .global load_gdt
@@ -72,6 +73,23 @@ enter:
     add rsp, 16
     iretq
 
+# SYSCALL puts the next user RIP in RCX and RFLAGS in R11. It leaves
+# RSP untouched. FMASK blocks interrupts and single stepping before we
+# touch the per-CPU scratch slot (this kernel currently has one CPU).
+# Form the same iretq frame as the interrupt stubs on a trusted stack.
+.global syscall_entry
+syscall_entry:
+    mov [rip+user_rsp], rsp
+    mov rsp, {trap_top}
+    push 0x1b
+    push qword ptr [rip+user_rsp]
+    push r11
+    push 0x23
+    push rcx
+    push 0
+    push {syscall_vector}
+    jmp trap_common
+
 .macro isr n
 isr_\n:
     .if (\n == 32)
@@ -87,7 +105,7 @@ isr_\n:
     push \n
     jmp trap_common
 .endm
-.irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,128
+.irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32
     isr \i
 .endr
 trap_common:
@@ -139,7 +157,7 @@ isr_255:
 .section .rodata
 .global vectors
 vectors:
-.irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,128
+.irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32
     .quad isr_\i
 .endr
     .quad isr_255

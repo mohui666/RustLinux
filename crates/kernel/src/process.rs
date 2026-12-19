@@ -81,8 +81,7 @@ pub struct Kernel<'a> {
     pub micros: usize,
     pub epoch: usize,
     pub setup_done: bool,
-    pub calls: [u64; 3],
-    pub nosys: [u64; 3],
+    pub calls: [u64; COVERAGE_WORDS],
     pub net: crate::net::Network,
     pub ipc: crate::ipc::Ipc,
     pub modules: crate::modules::Modules,
@@ -119,8 +118,7 @@ pub fn boot() -> Result<()> {
         micros: 0,
         epoch: crate::system::rtc(),
         setup_done: false,
-        calls: [0; 3],
-        nosys: [0; 3],
+        calls: [0; COVERAGE_WORDS],
         net: crate::net::Network::new()?,
         ipc: crate::ipc::Ipc::default(),
         modules: crate::modules::Modules::new(),
@@ -299,7 +297,7 @@ impl Kernel<'_> {
                     }
                     self.tick()?;
                 }
-                128 => {
+                arch::SYSCALL_VECTOR => {
                     task.trace.original = task.frame.rax;
                     self.dispatch();
                     let t = &mut self.tasks[i];
@@ -362,7 +360,7 @@ impl Kernel<'_> {
             .position(|t| t.state == State::Free)
             .ok_or(EAGAIN)?;
         let parent = &mut self.tasks[self.current];
-        let shared = stack != 0 && stack != parent.frame.rsp && flags & 0x100 == 0;
+        let shared = flags & 0x100 != 0;
         if stack != 0 {
             parent
                 .space
@@ -491,15 +489,11 @@ impl Kernel<'_> {
         if i == 0 {
             self.fs.sync()?;
             if cfg!(feature = "coverage") {
-                arch::log(format_args!(
-                    "syscalls {:016x}{:016x}{:016x} {:016x}{:016x}{:016x}\n",
-                    self.calls[2],
-                    self.calls[1],
-                    self.calls[0],
-                    self.nosys[2],
-                    self.nosys[1],
-                    self.nosys[0]
-                ));
+                arch::serial_write(b"syscalls ");
+                for word in self.calls.iter().rev() {
+                    arch::log(format_args!("{word:016x}"));
+                }
+                arch::serial_write(b"\n");
             }
             arch::serial_write(b"sync complete | power off\n");
             arch::poweroff();

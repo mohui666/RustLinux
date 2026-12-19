@@ -1,155 +1,162 @@
-// Linux syscall numbers for native x86_64 programs.
-// The Linux table ends at bdflush. Local extensions have a separate range.
-pub const SETUP: usize = 0;
-pub const EXIT: usize = 1;
-pub const FORK: usize = 2;
-pub const READ: usize = 3;
-pub const WRITE: usize = 4;
-pub const OPEN: usize = 5;
-pub const CLOSE: usize = 6;
-pub const WAITPID: usize = 7;
-pub const SYS_CREAT: usize = 8;
-pub const LINK: usize = 9;
-pub const UNLINK: usize = 10;
-pub const EXECVE: usize = 11;
-pub const CHDIR: usize = 12;
-pub const TIME: usize = 13;
-pub const MKNOD: usize = 14;
-pub const CHMOD: usize = 15;
-pub const CHOWN: usize = 16;
-pub const BREAK: usize = 17;
-pub const OLDSTAT: usize = 18;
-pub const LSEEK: usize = 19;
-pub const GETPID: usize = 20;
-pub const MOUNT: usize = 21;
-pub const UMOUNT: usize = 22;
-pub const SETUID: usize = 23;
-pub const GETUID: usize = 24;
-pub const STIME: usize = 25;
-pub const PTRACE: usize = 26;
-pub const ALARM: usize = 27;
-pub const OLDFSTAT: usize = 28;
-pub const PAUSE: usize = 29;
-pub const UTIME: usize = 30;
-pub const STTY: usize = 31;
-pub const GTTY: usize = 32;
-pub const ACCESS: usize = 33;
-pub const NICE: usize = 34;
-pub const FTIME: usize = 35;
-pub const SYNC: usize = 36;
-pub const KILL: usize = 37;
-pub const RENAME: usize = 38;
-pub const MKDIR: usize = 39;
-pub const RMDIR: usize = 40;
-pub const DUP: usize = 41;
-pub const PIPE: usize = 42;
-pub const TIMES: usize = 43;
-pub const PROF: usize = 44;
-pub const BRK: usize = 45;
-pub const SETGID: usize = 46;
-pub const GETGID: usize = 47;
-pub const SIGNAL: usize = 48;
-pub const GETEUID: usize = 49;
-pub const GETEGID: usize = 50;
-pub const ACCT: usize = 51;
-pub const PHYS: usize = 52;
-pub const LOCK: usize = 53;
-pub const IOCTL: usize = 54;
-pub const FCNTL: usize = 55;
-pub const MPX: usize = 56;
-pub const SETPGID: usize = 57;
-pub const ULIMIT: usize = 58;
-pub const OLDOLDUNAME: usize = 59;
-pub const UMASK: usize = 60;
-pub const CHROOT: usize = 61;
-pub const USTAT: usize = 62;
-pub const DUP2: usize = 63;
-pub const GETPPID: usize = 64;
-pub const GETPGRP: usize = 65;
-pub const SETSID: usize = 66;
-pub const SIGACTION: usize = 67;
-pub const SGETMASK: usize = 68;
-pub const SSETMASK: usize = 69;
-pub const SETREUID: usize = 70;
-pub const SETREGID: usize = 71;
-
-pub const SIGSUSPEND: usize = 72;
-pub const SIGPENDING: usize = 73;
-pub const SETHOSTNAME: usize = 74;
-pub const SETRLIMIT: usize = 75;
-pub const GETRLIMIT: usize = 76;
-pub const GETRUSAGE: usize = 77;
-pub const GETTIMEOFDAY: usize = 78;
-pub const SETTIMEOFDAY: usize = 79;
-pub const GETGROUPS: usize = 80;
-pub const SETGROUPS: usize = 81;
-pub const SELECT: usize = 82;
-pub const SYMLINK: usize = 83;
-pub const OLDLSTAT: usize = 84;
-pub const READLINK: usize = 85;
-pub const USELIB: usize = 86;
-pub const SWAPON: usize = 87;
-pub const REBOOT: usize = 88;
-pub const READDIR: usize = 89;
-pub const MMAP: usize = 90;
-pub const MUNMAP: usize = 91;
-pub const TRUNCATE: usize = 92;
-pub const FTRUNCATE: usize = 93;
-pub const FCHMOD: usize = 94;
-pub const FCHOWN: usize = 95;
-pub const GETPRIORITY: usize = 96;
-pub const SETPRIORITY: usize = 97;
-pub const PROFIL: usize = 98;
-pub const STATFS: usize = 99;
-pub const FSTATFS: usize = 100;
-pub const IOPERM: usize = 101;
-pub const SOCKETCALL: usize = 102;
-pub const SYSLOG: usize = 103;
-pub const SETITIMER: usize = 104;
-pub const GETITIMER: usize = 105;
-pub const STAT: usize = 106;
-pub const LSTAT: usize = 107;
-pub const FSTAT: usize = 108;
-pub const OLDUNAME: usize = 109;
-pub const IOPL: usize = 110;
-pub const VHANGUP: usize = 111;
-pub const IDLE: usize = 112;
-pub const VM86: usize = 113;
-pub const WAIT4: usize = 114;
-pub const SWAPOFF: usize = 115;
-pub const SYSINFO: usize = 116;
-pub const IPC: usize = 117;
-pub const FSYNC: usize = 118;
-pub const SIGRETURN: usize = 119;
-pub const CLONE: usize = 120;
-pub const SETDOMAINNAME: usize = 121;
-pub const UNAME: usize = 122;
-pub const MODIFY_LDT: usize = 123;
-pub const ADJTIMEX: usize = 124;
-pub const MPROTECT: usize = 125;
-pub const SIGPROCMASK: usize = 126;
-pub const CREATE_MODULE: usize = 127;
-pub const INIT_MODULE: usize = 128;
-pub const DELETE_MODULE: usize = 129;
-pub const GET_KERNEL_SYMS: usize = 130;
-pub const QUOTACTL: usize = 131;
-pub const GETPGID: usize = 132;
-pub const FCHDIR: usize = 133;
-pub const BDFLUSH: usize = 134;
-pub const SYSCALL_COUNT: usize = BDFLUSH + 1;
+//! One native x86-64 syscall namespace. The numbers are the public UAPI
+//! values from arch/x86/entry/syscalls/syscall_64.tbl (common and 64).
+//! This list records implemented entry points, not full semantic coverage.
+macro_rules! native_calls {
+    ($($name:ident = $nr:literal,)+) => {
+        $(pub const $name: usize = $nr;)+
+        pub const NATIVE_CALLS: &[(usize, &str)] = &[$(($nr, stringify!($name)),)+];
+    };
+}
+native_calls! {
+    READ = 0,
+    WRITE = 1,
+    OPEN = 2,
+    CLOSE = 3,
+    STAT = 4,
+    FSTAT = 5,
+    LSTAT = 6,
+    LSEEK = 8,
+    MMAP = 9,
+    MPROTECT = 10,
+    MUNMAP = 11,
+    BRK = 12,
+    SIGACTION = 13,
+    SIGPROCMASK = 14,
+    SIGRETURN = 15,
+    IOCTL = 16,
+    ACCESS = 21,
+    PIPE = 22,
+    SELECT = 23,
+    SCHED_YIELD = 24,
+    DUP = 32,
+    DUP2 = 33,
+    PAUSE = 34,
+    GETITIMER = 36,
+    ALARM = 37,
+    SETITIMER = 38,
+    GETPID = 39,
+    SOCKET = 41,
+    CONNECT = 42,
+    ACCEPT = 43,
+    SENDTO = 44,
+    RECVFROM = 45,
+    SHUTDOWN = 48,
+    BIND = 49,
+    LISTEN = 50,
+    GETSOCKNAME = 51,
+    GETPEERNAME = 52,
+    SOCKETPAIR = 53,
+    SETSOCKOPT = 54,
+    GETSOCKOPT = 55,
+    CLONE = 56,
+    FORK = 57,
+    EXECVE = 59,
+    EXIT = 60,
+    WAIT4 = 61,
+    KILL = 62,
+    UNAME = 63,
+    FCNTL = 72,
+    FSYNC = 74,
+    TRUNCATE = 76,
+    FTRUNCATE = 77,
+    GETCWD = 79,
+    CHDIR = 80,
+    FCHDIR = 81,
+    RENAME = 82,
+    MKDIR = 83,
+    RMDIR = 84,
+    SYS_CREAT = 85,
+    LINK = 86,
+    UNLINK = 87,
+    SYMLINK = 88,
+    READLINK = 89,
+    CHMOD = 90,
+    FCHMOD = 91,
+    CHOWN = 92,
+    FCHOWN = 93,
+    UMASK = 95,
+    GETTIMEOFDAY = 96,
+    GETRLIMIT = 97,
+    GETRUSAGE = 98,
+    SYSINFO = 99,
+    TIMES = 100,
+    PTRACE = 101,
+    GETUID = 102,
+    SYSLOG = 103,
+    GETGID = 104,
+    SETUID = 105,
+    SETGID = 106,
+    GETEUID = 107,
+    GETEGID = 108,
+    SETPGID = 109,
+    GETPPID = 110,
+    GETPGRP = 111,
+    SETSID = 112,
+    SETREUID = 113,
+    SETREGID = 114,
+    GETGROUPS = 115,
+    SETGROUPS = 116,
+    GETPGID = 121,
+    SIGPENDING = 127,
+    SIGSUSPEND = 130,
+    UTIME = 132,
+    MKNOD = 133,
+    STATFS = 137,
+    FSTATFS = 138,
+    GETPRIORITY = 140,
+    SETPRIORITY = 141,
+    VHANGUP = 153,
+    MODIFY_LDT = 154,
+    ADJTIMEX = 159,
+    SETRLIMIT = 160,
+    CHROOT = 161,
+    SYNC = 162,
+    SETTIMEOFDAY = 164,
+    MOUNT = 165,
+    UMOUNT = 166,
+    SWAPON = 167,
+    SWAPOFF = 168,
+    REBOOT = 169,
+    SETHOSTNAME = 170,
+    SETDOMAINNAME = 171,
+    IOPL = 172,
+    IOPERM = 173,
+    TIME = 201,
+}
+pub const COVERAGE_WORDS: usize = 8;
+const _: () = {
+    let mut i = 0;
+    while i < NATIVE_CALLS.len() {
+        assert!(NATIVE_CALLS[i].0 < COVERAGE_WORDS * 64);
+        assert!(i == 0 || NATIVE_CALLS[i - 1].0 < NATIVE_CALLS[i].0);
+        i += 1;
+    }
+};
 pub const ABI_RELEASE: &str = "1.0";
 pub const ELOOP: isize = -40;
 
-// RustLinux extensions are kept clear of the Linux reference call table.
-pub const GETCWD: usize = 256;
-pub const TASKS: usize = 257;
-pub const TICKS: usize = 258;
-pub const SLEEP: usize = 259;
-pub const POWEROFF: usize = 260;
-pub const MEMINFO: usize = 261;
-pub const FULLSTAT: usize = 262;
-pub const NETINFO: usize = 263;
-pub const GRAPHICS: usize = 264;
+// Project-specific services have no Linux syscall number. Keep them out
+// of both the native syscall range and the x32-reserved numbers.
+pub const SETUP: usize = 0x10000;
+pub const STIME: usize = 0x10001;
+pub const NICE: usize = 0x10002;
+pub const SIGNAL: usize = 0x10003;
+pub const SGETMASK: usize = 0x10004;
+pub const SSETMASK: usize = 0x10005;
+pub const USELIB: usize = 0x10006;
+pub const READDIR: usize = 0x10007;
+pub const IPC: usize = 0x10008;
+pub const CREATE_MODULE: usize = 0x10009;
+pub const INIT_MODULE: usize = 0x1000a;
+pub const DELETE_MODULE: usize = 0x1000b;
+pub const GET_KERNEL_SYMS: usize = 0x1000c;
+pub const TASKS: usize = 0x1000d;
+pub const TICKS: usize = 0x1000e;
+pub const SLEEP: usize = 0x1000f;
+pub const POWEROFF: usize = 0x10010;
+pub const MEMINFO: usize = 0x10011;
+pub const NETINFO: usize = 0x10012;
+pub const GRAPHICS: usize = 0x10013;
 
 pub const RDONLY: usize = 0;
 pub const WRONLY: usize = 1;
@@ -168,6 +175,7 @@ pub type Result<T> = core::result::Result<T, isize>;
 pub const EPERM: isize = -1;
 pub const ENOENT: isize = -2;
 pub const ESRCH: isize = -3;
+pub const EOVERFLOW: isize = -75;
 pub const EIO: isize = -5;
 pub const E2BIG: isize = -7;
 pub const ENOEXEC: isize = -8;
@@ -224,3 +232,41 @@ pub const EINPROGRESS: isize = -115;
 pub const LIBRARY_OFFSET: usize = 60 << 20;
 
 pub const SWAP_SLOTS: usize = 2048;
+
+/// x86-64 Linux struct stat. Explicit padding keeps the copy to user
+/// memory independent of the compiler's treatment of uninitialized bytes.
+#[repr(C)]
+#[derive(Default)]
+pub struct Stat {
+    pub dev: u64,
+    pub ino: u64,
+    pub nlink: u64,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub pad: u32,
+    pub rdev: u64,
+    pub size: i64,
+    pub blksize: i64,
+    pub blocks: i64,
+    pub atime: i64,
+    pub atime_nsec: u64,
+    pub mtime: i64,
+    pub mtime_nsec: u64,
+    pub ctime: i64,
+    pub ctime_nsec: u64,
+    pub reserved: [i64; 3],
+}
+const _: () = {
+    assert!(size_of::<Stat>() == 144);
+    assert!(core::mem::offset_of!(Stat, mode) == 24);
+    assert!(core::mem::offset_of!(Stat, size) == 48);
+    assert!(core::mem::offset_of!(Stat, mtime) == 88);
+};
+impl Stat {
+    pub fn as_bytes(&self) -> &[u8; 144] {
+        // SAFETY: the fields are integers with no implicit padding. All
+        // 144 bytes, including the reserved fields, are initialized.
+        unsafe { &*core::ptr::from_ref(self).cast::<[u8; 144]>() }
+    }
+}

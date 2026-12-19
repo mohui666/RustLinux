@@ -1,4 +1,4 @@
-//! Linux socketcall, descriptor adaptation and the network polling boundary.
+//! Native socket calls, descriptor adaptation and the network polling boundary.
 //! RustNet never receives a user pointer or performs a privileged instruction.
 use crate::{
     nic::Board,
@@ -286,7 +286,7 @@ impl Kernel<'_> {
         let mut buf = [0; 4096];
         let i = self.current;
         let n = count.min(buf.len());
-        let result = if matches!(op, SEND | SENDTO) {
+        let result = if op == SENDTO {
             if flags != 0 {
                 return Err(EOPNOTSUPP);
             }
@@ -294,7 +294,7 @@ impl Kernel<'_> {
                 return Err(EMSGSIZE);
             }
             self.tasks[i].space.read(ptr, &mut buf[..n])?;
-            let to = if op == SENDTO && p != 0 {
+            let to = if p != 0 {
                 Some(self.net_addr(p, size)?)
             } else {
                 None
@@ -321,7 +321,7 @@ impl Kernel<'_> {
                 Receive::Consume
             };
             self.tasks[i].space.check_write(&mut self.mem, ptr, n)?;
-            let room = if op == RECVFROM && p != 0 {
+            let room = if p != 0 {
                 Some(self.output_room(p, size, 110)?)
             } else {
                 None
@@ -352,18 +352,8 @@ impl Kernel<'_> {
         self.net.poll(self.ticks);
         self.wait_socket(mode, result)
     }
-    pub fn socketcall(&mut self, op: usize, ptr: usize) -> Result<usize> {
+    pub fn socket_call(&mut self, op: usize, args: [usize; 6]) -> Result<usize> {
         let i = self.current;
-        let w = 8;
-        let count = *WORDS.get(op).filter(|&&n| n > 0).ok_or(EINVAL)?;
-        let mut args = [0usize; 6];
-        let mut data = [0; 48];
-        self.tasks[i].space.read(ptr, &mut data[..count * w])?;
-        for (a, b) in args.iter_mut().zip(data.chunks_exact(w)) {
-            let mut word = [0; 8];
-            word[..w].copy_from_slice(b);
-            *a = usize::from_le_bytes(word);
-        }
         let [a, b, c, d, e, _] = args;
         match op {
             SOCKET => {
@@ -405,7 +395,7 @@ impl Kernel<'_> {
                 self.tasks[i].space.write(&mut self.mem, d, &out)?;
                 return Ok(0);
             }
-            SEND..=RECVFROM => return self.socket_io(op, args),
+            SENDTO | RECVFROM => return self.socket_io(op, args),
             _ => {}
         }
         let (s, mode) = self.socket_fd(a)?;

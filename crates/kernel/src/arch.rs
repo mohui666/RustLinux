@@ -2,7 +2,12 @@ use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
 use core::ptr::addr_of_mut;
 
-global_asm!(include_str!("entry.S"));
+pub const SYSCALL_VECTOR: usize = 256;
+global_asm!(
+    include_str!("entry.S"),
+    trap_top = const crate::handoff::TRAP_TOP,
+    syscall_vector = const SYSCALL_VECTOR,
+);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -41,7 +46,8 @@ struct Descriptor {
 unsafe extern "C" {
     fn load_gdt(ptr: *const Descriptor);
     fn enter(frame: *mut Frame);
-    static vectors: [u64; 35];
+    fn syscall_entry();
+    static vectors: [u64; 34];
 }
 
 static mut GDT: [u64; 9] = [0; 9];
@@ -59,6 +65,15 @@ pub fn activate(cpu: &crate::debug::Cpu) {
             128,
         );
         addr_of_mut!(LDT).write(cpu.ldt);
+    }
+}
+
+fn set_msr(index: u32, value: u64) {
+    // SAFETY: private to the CPU setup and task switch paths. The selected
+    // long-mode MSRs are writable in ring 0 with interrupts disabled.
+    unsafe {
+        asm!("wrmsr", in("ecx") index, in("eax") value as u32,
+            in("edx") (value >> 32) as u32, options(nostack));
     }
 }
 
@@ -91,10 +106,8 @@ pub fn init() {
             base: addr_of_mut!(GDT) as u64,
         });
         for (i, &addr) in vectors.iter().enumerate() {
-            let (slot, flags) = if i == 34 {
-                (255, 0x8e)
-            } else if i == 33 {
-                (128, 0xeeu128)
+            let (slot, flags) = if i == 33 {
+                (255, 0x8eu128)
             } else if i == 3 {
                 (3, 0xee)
             } else {
@@ -110,6 +123,17 @@ pub fn init() {
             base: addr_of_mut!(IDT) as u64,
         };
         asm!("lidt [{}]", in(reg) &idtr, options(readonly, nostack));
+    }
+    // STAR selects kernel CS/SS 8/16 and user SS/CS 0x1b/0x23.
+    // Clear TF, IF, DF, IOPL, NT and AC on entry, including when the
+    // caller entered the kernel with the direction flag set.
+    set_msr(0xc000_0081, (0x13 << 48) | (8 << 32));
+    set_msr(0xc000_0082, syscall_entry as *const () as u64);
+    set_msr(0xc000_0084, 0x47700);
+    // SAFETY: enable EFER.SCE, preserving long mode, NX and firmware bits.
+    unsafe {
+        asm!("rdmsr", "or eax, 1", "wrmsr", in("ecx") 0xc000_0080u32,
+            out("eax") _, out("edx") _, options(nostack));
     }
     crate::timer::init();
 }

@@ -8,7 +8,7 @@
   <a href="LICENSE">MIT</a>
 </p>
 
-**RustLinux 用 Rust 在原生 x86-64 上重写早期 Linux 的核心功能。** 从 UEFI 引导开始，内核启动 Shell，调度用户进程，读写 ext2 根盘，并通过独立的 [RustNet](https://github.com/mohui666/RustNet) 协议栈收发数据。可以在同一个 QEMU 窗口里直接观察这些操作。
+**RustLinux 是用 Rust 编写的 x86-64 内核，正在逐步实现 Linux 的原生用户态接口。** 从 UEFI 引导开始，内核启动 Shell，调度用户进程，读写 ext2 根盘，并通过独立的 [RustNet](https://github.com/mohui666/RustNet) 协议栈收发数据。可以在同一个 QEMU 窗口里直接观察这些操作。
 
 ![图形终端实机画面，展示中文目录、文件读写、网络连通性和进程列表](docs/shell.png)
 

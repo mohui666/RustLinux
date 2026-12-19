@@ -66,11 +66,11 @@ fn files() -> Result<()> {
     cvt(syscall(CHOWN, p, 0, 0))?;
     cvt(syscall(CHMOD, p, 0o640, 0))?;
     cvt(syscall(ACCESS, p, 6, 0))?;
-    let times = [1234u32, 5678];
+    let times = [1234u64, 5678];
     cvt(syscall(UTIME, p, times.as_ptr() as usize, 0))?;
-    let mut stat = [0u8; 32];
-    cvt(syscall(OLDFSTAT, fd, stat.as_mut_ptr() as usize, 0))?;
-    if stat[20..24] != 1234u32.to_le_bytes() || stat[24..28] != 5678u32.to_le_bytes() {
+    let mut stat = Stat::default();
+    cvt(syscall(FSTAT, fd, (&raw mut stat) as usize, 0))?;
+    if stat.atime != 1234 || stat.mtime != 5678 {
         return Err(EIO);
     }
     cvt(syscall(UNLINK, p, 0, 0))?;
@@ -82,12 +82,12 @@ fn files() -> Result<()> {
     if cvt(syscall(FCNTL, dup, 1, 0))? != 1 {
         return Err(EBADF);
     }
-    let mut info = [0u8; 32];
+    let mut info = Stat::default();
     let pos = 112 * 1024 * 1024 + 7;
     cvt(syscall(LSEEK, dup, pos, 0))?;
     write(fd, b"pass")?;
-    cvt(syscall(OLDFSTAT, fd, info.as_mut_ptr() as usize, 0))?;
-    if info[16..20] != ((pos + 4) as u32).to_le_bytes() {
+    cvt(syscall(FSTAT, fd, (&raw mut info) as usize, 0))?;
+    if info.size != (pos + 4) as i64 {
         return Err(EIO);
     }
     cvt(syscall(LSEEK, fd, pos, 0))?;
@@ -115,7 +115,7 @@ fn files() -> Result<()> {
     Ok(())
 }
 pub fn process_and_files() -> Result<()> {
-    let mut now = 0u32;
+    let mut now = 0usize;
     cvt(syscall(TIME, (&raw mut now) as usize, 0, 0))?;
     cvt(syscall(STIME, (&raw const now) as usize, 0, 0))?;
     verify_signals()?;
@@ -126,19 +126,16 @@ pub fn process_and_files() -> Result<()> {
     if wait(pid, 0)?.1 != 0 {
         return Err(EPERM);
     }
-    let mut t = [0u32; 4];
+    let mut t = [0usize; 4];
     cvt(syscall(TIMES, t.as_mut_ptr() as usize, 0, 0))?;
     print!("ok  credentials / permissions / process group / times\n");
     files()?;
-    for op in [
-        BREAK, STTY, GTTY, FTIME, PROF, ACCT, PHYS, LOCK, MPX, ULIMIT, USTAT, PROFIL, QUOTACTL,
-        BDFLUSH,
-    ] {
+    for op in [usize::MAX, 0x4000_0000, 512] {
         if syscall(op, 0, 0, 0) != ENOSYS {
             return Err(EINVAL);
         }
     }
-    print!("ok  14 historical ENOSYS entries\n");
+    print!("ok  unknown and non-native syscall rejection\n");
     Ok(())
 }
 
@@ -253,8 +250,8 @@ pub fn system_interfaces() -> Result<()> {
     ))?;
     print!("ok  sigsuspend / groups / limits / rusage / timeval\n");
     let (r, w) = channel()?;
-    let mut set = 1u32 << r;
-    let mut timeout = [0u32, 50_000];
+    let mut set = 1usize << r;
+    let mut timeout = [0usize, 50_000];
     let args = [
         r + 1,
         (&raw mut set) as usize,
@@ -263,7 +260,7 @@ pub fn system_interfaces() -> Result<()> {
         timeout.as_mut_ptr() as usize,
     ];
     let start = syscall(TICKS, 0, 0, 0);
-    if syscall(SELECT, args.as_ptr() as usize, 0, 0) != 0
+    if syscall5(SELECT, args[0], args[1], args[2], args[3], args[4]) != 0
         || set != 0
         || timeout != [0, 0]
         || syscall(TICKS, 0, 0, 0) - start < 5
@@ -272,7 +269,7 @@ pub fn system_interfaces() -> Result<()> {
     }
     write(w, b"x")?;
     set = 1 << r;
-    if syscall(SELECT, args.as_ptr() as usize, 0, 0) != 1 || set != 1 << r {
+    if syscall5(SELECT, args[0], args[1], args[2], args[3], args[4]) != 1 || set != 1 << r {
         return Err(EIO);
     }
     close(r)?;
@@ -298,11 +295,11 @@ pub fn system_interfaces() -> Result<()> {
     write(fd, b"LIB")?;
     close(fd)?;
     cvt(syscall(SYMLINK, c"libtmp".as_ptr() as usize, link, 0))?;
-    let mut stat = [0u8; 32];
-    cvt(syscall(OLDLSTAT, link, stat.as_mut_ptr() as usize, 0))?;
+    let mut stat = Stat::default();
+    cvt(syscall(LSTAT, link, (&raw mut stat) as usize, 0))?;
     let mut name = [0u8; 6];
     let n = cvt(syscall(READLINK, link, name.as_mut_ptr() as usize, 6))?;
-    if n != 6 || &name != b"libtmp" || stat[5] & 0xf0 != 0xa0 {
+    if n != 6 || &name != b"libtmp" || stat.mode & 0xf000 != 0xa000 {
         return Err(EIO);
     }
     cvt(syscall(USELIB, link, 0, 0))?;

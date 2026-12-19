@@ -19,7 +19,7 @@ for opt in "$@"; do
 done
 out=target/images
 dir=disks/main
-disk="$dir/root.img"
+disk="$dir/system.img"
 if [[ $build == yes ]]; then
     ./scripts/build.sh
 fi

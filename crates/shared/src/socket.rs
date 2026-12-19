@@ -1,21 +1,4 @@
-//! Linux multiplexed socket calls. Integer and address fields use the guest
-//! word width except for ports and IPv4 octets, which are in network order.
-pub const SOCKET: usize = 1;
-pub const BIND: usize = 2;
-pub const CONNECT: usize = 3;
-pub const LISTEN: usize = 4;
-pub const ACCEPT: usize = 5;
-pub const GETSOCKNAME: usize = 6;
-pub const GETPEERNAME: usize = 7;
-pub const SOCKETPAIR: usize = 8;
-pub const SEND: usize = 9;
-pub const RECV: usize = 10;
-pub const SENDTO: usize = 11;
-pub const RECVFROM: usize = 12;
-pub const SHUTDOWN: usize = 13;
-pub const SETSOCKOPT: usize = 14;
-pub const GETSOCKOPT: usize = 15;
-pub const WORDS: [usize; 16] = [0, 3, 3, 3, 2, 3, 3, 3, 4, 4, 4, 6, 6, 2, 5, 5];
+//! Socket options and address families for native x86-64 calls.
 pub const AF_UNIX: usize = 1;
 pub const AF_INET: usize = 2;
 pub const STREAM: usize = 1;

@@ -36,16 +36,17 @@ pub fn media() -> Result<()> {
     Ok(())
 }
 fn file_calls() -> Result<()> {
-    let mut fs = [0u32; 16];
-    let mut other = [0u32; 16];
+    let mut fs = [0u64; 15];
+    let mut other = [0u64; 15];
     let p = fs.as_mut_ptr() as usize;
     let temp = open("/tmp", RDONLY)?;
     path_call(STATFS, "/tmp", p)?;
     call(FSTATFS, temp, other.as_mut_ptr() as usize, 0)?;
     check(
         fs == other
-            && fs[0] == u32::from(shared::fs::MAGIC)
-            && fs[9] == 255
+            && fs[0] == u64::from(shared::fs::MAGIC)
+            && fs[8] == 255
+            && fs[9] == fs[1]
             && fs[1] == 4096
             && fs[2] > 32000
             && fs[3] > 0
@@ -60,22 +61,23 @@ fn file_calls() -> Result<()> {
     call(FCHOWN, fd, 31, 42)?;
     call(FTRUNCATE, fd, 4, 0)?;
     call(FSYNC, fd, 0, 0)?;
-    let mut stat = [0u32; 16];
-    let ptr = stat.as_mut_ptr() as usize;
+    let mut stat = Stat::default();
+    let ptr = (&raw mut stat) as usize;
     call(FSTAT, fd, ptr, 0)?;
     check(
-        stat[2] & 0xffff == 0o100640
-            && stat[3] == 31 | (42 << 16)
-            && stat[5] == 4
-            && stat[7] == (shared::fs::BLOCK / 512) as u32,
+        stat.mode & 0xffff == 0o100640
+            && stat.uid == 31
+            && stat.gid == 42
+            && stat.size == 4
+            && stat.blocks == (shared::fs::BLOCK / 512) as i64,
     )?;
     let old = open("final", CREAT | RDWR | EXCL)?;
     write(old, b"first")?;
     let name = cstring("final")?;
     path_call(RENAME, "staged", name.as_ptr() as usize)?;
-    let mut info = [0u32; 16];
-    path_call(STAT, "final", info.as_mut_ptr() as usize)?;
-    check(info[1] == stat[1] && info[5] == 4)?;
+    let mut info = Stat::default();
+    path_call(STAT, "final", (&raw mut info) as usize)?;
+    check(info.ino == stat.ino && info.size == 4)?;
     call(LSEEK, old, 0, 0)?;
     let mut data = [0; 8];
     check(read(old, &mut data)? == 5 && &data[..5] == b"first")?;
@@ -86,7 +88,7 @@ fn file_calls() -> Result<()> {
     let link = cstring("sym")?;
     path_call(SYMLINK, "final", link.as_ptr() as usize)?;
     path_call(LSTAT, "sym", ptr)?;
-    check(stat[2] & 0xf000 == 0o120000)?;
+    check(stat.mode & 0xf000 == 0o120000)?;
     let mut entry = [0; 268];
     let mut seen = false;
     loop {
@@ -116,25 +118,21 @@ fn file_calls() -> Result<()> {
 }
 
 fn machine() -> Result<()> {
-    let mut compact = [0u8; 45];
-    call(OLDOLDUNAME, compact.as_mut_ptr() as usize, 0, 0)?;
-    check(&compact[..9] == b"RustLinux")?;
     let mut uts = [0; 390];
-    let mut old = [0; 325];
     let name = b"example.test";
     call(SETDOMAINNAME, name.as_ptr() as usize, name.len(), 0)?;
     call(UNAME, uts.as_mut_ptr() as usize, 0, 0)?;
-    call(OLDUNAME, old.as_mut_ptr() as usize, 0, 0)?;
     check(
-        old == uts[..325]
+        &uts[..9] == b"RustLinux"
+            && &uts[260..266] == b"x86_64"
             && &uts[325..325 + name.len()] == name
             && &uts[130..133] == ABI_RELEASE.as_bytes(),
     )?;
     call(SETDOMAINNAME, b"(none)".as_ptr() as usize, 6, 0)?;
-    let mut sys = [0u32; 16];
+    let mut sys = [0u64; 14];
     let p = sys.as_mut_ptr() as usize;
     call(SYSINFO, p, 0, 0)?;
-    check(sys[4] >= sys[5] && sys[5] > 0 && sys[8] > 0 && sys[10] >= 2)?;
+    check(sys[4] >= sys[5] && sys[5] > 0 && sys[8] > 0 && sys[10] >= 2 && sys[13] == 1)?;
     path_call(SWAPOFF, "/dev/vdb", 0)?;
     call(SYSINFO, p, 0, 0)?;
     check(sys[8] == 0 && sys[9] == 0)?;
@@ -191,8 +189,8 @@ fn process_control() -> Result<()> {
     check(call(GETPGID, pid, 0, 0)? == call(GETPGRP, 0, 0, 0)?)?;
     call(SETPRIORITY, 0, 0, 3)?;
     check(call(GETPRIORITY, 0, pid, 0)? == 12)?;
-    call(IDLE, 0, 0, 0)?;
-    let child = call(CLONE, 0, 0x111, 0)?;
+    call(SCHED_YIELD, 0, 0, 0)?;
+    let child = call(CLONE, 17, 0, 0)?;
     if child == 0 {
         if call(PTRACE, 0, 0, 0).is_err() {
             exit(89);
@@ -220,11 +218,10 @@ fn process_control() -> Result<()> {
         0,
     ))?;
     check(id == child && status == 37 << 8 && usage[71] == 0)?;
-    print!("ok  priority / clone / ptrace / wait4 / vhangup / idle\n");
+    print!("ok  priority / clone / ptrace / wait4 / vhangup / yield\n");
     Ok(())
 }
 fn cpu() -> Result<()> {
-    check(call(VM86, 0, 0, 0) == Err(EOPNOTSUPP))?;
     call(IOPERM, 0x80, 1, 1)?;
     // SAFETY: guest port 0x80 is the QEMU diagnostic delay port. The
     // preceding syscall grants this process access to that one port.
@@ -268,7 +265,7 @@ pub fn run() -> Result<()> {
 }
 
 fn mmap(args: [usize; 6]) -> Result<usize> {
-    call(MMAP, args.as_ptr() as usize, 0, 0)
+    cvt(syscall6(MMAP, args))
 }
 fn mapping() -> Result<()> {
     let private = mmap([0, 2 * PAGE, 3, 0x22, usize::MAX, 0])?;

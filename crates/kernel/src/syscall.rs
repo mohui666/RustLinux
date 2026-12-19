@@ -32,7 +32,8 @@ impl Kernel<'_> {
     pub fn dispatch(&mut self) {
         let i = self.current;
         let f = &self.tasks[i].frame;
-        let (op, a, b, c, d, e) = (f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8);
+        let op = f.rax;
+        let args = [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9];
         if op == SIGRETURN && self.tasks[i].restore().is_ok() {
             if cfg!(feature = "coverage") {
                 self.calls[op / 64] |= 1 << (op % 64);
@@ -41,7 +42,7 @@ impl Kernel<'_> {
         }
         let result = loop {
             self.tasks[i].space.missing.set(None);
-            let result = self.syscall(op, [a, b, c, d, e]);
+            let result = self.syscall(op, args);
             if result == Err(EFAULT)
                 && let Some(va) = self.tasks[i].space.missing.take()
                 && self.page_in(va).is_ok()
@@ -50,42 +51,38 @@ impl Kernel<'_> {
             }
             break result;
         };
-        if cfg!(feature = "coverage") && op < SYSCALL_COUNT {
-            if !matches!(self.tasks[i].state, State::Wait(_) | State::Io)
-                && (result.is_ok() || (matches!(op, PAUSE | SIGSUSPEND) && result == Err(EINTR)))
-            {
-                self.calls[op / 64] |= 1 << (op % 64);
-            }
-            if result == Err(ENOSYS) {
-                self.nosys[op / 64] |= 1 << (op % 64);
-            }
+        if cfg!(feature = "coverage")
+            && op < COVERAGE_WORDS * 64
+            && !matches!(self.tasks[i].state, State::Wait(_) | State::Io)
+            && (result.is_ok() || (matches!(op, PAUSE | SIGSUSPEND) && result == Err(EINTR)))
+        {
+            self.calls[op / 64] |= 1 << (op % 64);
         }
         if cfg!(feature = "trace") && op != READ && op != WRITE {
             crate::arch::log(format_args!(
-                "{}: {} {a:x} {b:x} {c:x} {result:?}\n",
+                "{}: {} {args:x?} {result:?}\n",
                 self.tasks[i].pid, op
             ));
         }
         let t = &mut self.tasks[i];
         if matches!(t.state, State::Wait(_) | State::Io) {
-            // No bytes were consumed. Retry the two-byte int 0x80 on wakeup.
+            // No bytes were consumed. Retry the two-byte SYSCALL on wakeup.
             t.frame.rip = t.frame.rip.wrapping_sub(2);
         } else {
             t.frame.rax = result.unwrap_or_else(|e| e as usize);
         }
     }
-    fn syscall(&mut self, op: usize, [a, b, c, d, e]: [usize; 5]) -> Result<usize> {
+    fn syscall(&mut self, op: usize, args: [usize; 6]) -> Result<usize> {
+        let [a, b, c, d, e, _] = args;
         let i = self.current;
         match op {
-            // Long mode has no virtual-8086 execution environment.
-            VM86 => Err(EOPNOTSUPP),
             GETPRIORITY | SETPRIORITY => self.priority(op, a, b, c),
             SYSLOG => self.syslog(a, b, c),
             SYSINFO => self.sysinfo(a),
             ADJTIMEX => self.adjtimex(a),
             SWAPON | SWAPOFF => self.swap_control(op, a),
             REBOOT => self.reboot(a, b, c),
-            IDLE => {
+            SCHED_YIELD => {
                 self.tasks[i].counter = 0;
                 Ok(0)
             }
@@ -102,7 +99,7 @@ impl Kernel<'_> {
                 }
                 Ok(0)
             }
-            MMAP | MUNMAP | MPROTECT => self.mapping(op, a, b, c),
+            MMAP | MUNMAP | MPROTECT => self.mapping(op, args),
             IPC => {
                 self.tasks[i].sem_wait = None;
                 self.ipc(a, b, c, d, e)
@@ -110,20 +107,22 @@ impl Kernel<'_> {
             CREATE_MODULE | INIT_MODULE | DELETE_MODULE | GET_KERNEL_SYMS => {
                 self.module(op, a, b, c, d)
             }
-            SOCKETCALL => self.socketcall(a, b),
+            SOCKET | BIND | CONNECT | LISTEN | ACCEPT | GETSOCKNAME | GETPEERNAME | SOCKETPAIR
+            | SENDTO | RECVFROM | SHUTDOWN | SETSOCKOPT | GETSOCKOPT => self.socket_call(op, args),
             NETINFO => self.netinfo(a, b),
             GRAPHICS => self.graphics([a, b, c, d, e]),
-            SELECT => self.select(a),
+            SELECT => self.select([a, b, c, d, e]),
             USELIB => self.uselib(a),
             SETITIMER | GETITIMER => self.interval(op, a, b, c),
             SIGPROCMASK | SIGPENDING | SIGSUSPEND => self.signals(op, a, b, c),
-            SETHOSTNAME..=SETGROUPS | SETDOMAINNAME => self.accounting(op, a, b),
+            SETHOSTNAME | SETRLIMIT | GETRLIMIT | GETRUSAGE | GETTIMEOFDAY | SETTIMEOFDAY
+            | GETGROUPS | SETGROUPS | SETDOMAINNAME => self.accounting(op, a, b),
             EXIT => {
                 self.terminate(i, ((a & 255) << 8) as i32)?;
                 Ok(0)
             }
-            FORK => self.fork(0, 0x111),
-            CLONE => self.fork(a, b),
+            FORK => self.fork(0, 17),
+            CLONE => self.fork(b, a),
             PTRACE => self.ptrace(a, b, c, d),
             IOPL | IOPERM | MODIFY_LDT => self.cpu_control(op, a, b, c),
             READ => self.read(a, b, c),
@@ -137,17 +136,17 @@ impl Kernel<'_> {
                 Ok(0)
             }
             OPEN | SYS_CREAT | CHDIR | CHROOT | MKDIR | UNLINK | RMDIR | EXECVE | LINK
-            | OLDSTAT | SYMLINK | READLINK | OLDLSTAT | FULLSTAT | CHMOD | CHOWN | MKNOD
-            | ACCESS | UTIME | MOUNT | UMOUNT | STAT | LSTAT | STATFS | TRUNCATE | RENAME => {
+            | SYMLINK | READLINK | CHMOD | CHOWN | MKNOD | ACCESS | UTIME | MOUNT | UMOUNT
+            | STAT | LSTAT | STATFS | TRUNCATE | RENAME => {
                 let mut path = [0; MAX_PATH];
                 let path = self.tasks[i].space.cstr(a, &mut path)?;
                 match op {
                     OPEN => self.open(path, b, c),
                     SYS_CREAT => self.open(path, WRONLY | CREAT | TRUNC, b),
                     EXECVE => self.exec(path, b, c),
-                    OLDLSTAT | LSTAT => self.stat(Some(self.nofollow(path)?), 0, b, op),
+                    LSTAT => self.stat(Some(self.nofollow(path)?), 0, b),
                     READLINK => self.readlink(path, b, c),
-                    OLDSTAT | FULLSTAT | STAT => self.stat(Some(self.resolve(path)?), 0, b, op),
+                    STAT => self.stat(Some(self.resolve(path)?), 0, b),
                     UMOUNT => self.mount(path, None, 0),
                     LINK | MOUNT | SYMLINK | RENAME => {
                         let mut other = [0; MAX_PATH];
@@ -167,7 +166,7 @@ impl Kernel<'_> {
             }
             FCHDIR | FCHMOD | FCHOWN | FTRUNCATE | FSTATFS | FSYNC => self.file_op(op, a, b, c),
             READDIR => self.readdir(a, b),
-            OLDFSTAT | FSTAT => self.stat(None, a, b, op),
+            FSTAT => self.stat(None, a, b),
             FCNTL => self.fcntl(a, b, c),
             IOCTL => self.ioctl(a, b, c),
             CLOSE => self.close(i, a),
@@ -175,17 +174,13 @@ impl Kernel<'_> {
             DUP => self.duplicate(a, None),
             DUP2 => self.duplicate(a, Some(b)),
             PIPE => self.pipe(a),
-            WAITPID | WAIT4 => self.wait(
-                a as i32 as isize as usize,
-                b,
-                c,
-                if op == WAIT4 { d } else { 0 },
-            ),
+            WAIT4 => self.wait(a as i32 as isize as usize, b, c, d),
             GETPID => Ok(self.tasks[i].pid),
             GETPPID => Ok(self.tasks[i].ppid),
-            UNAME | OLDUNAME | GETPGID | SETPGID | GETPGRP | SETSID | SETUID | GETUID | TIME
-            | STIME | NICE | TIMES | SETGID | GETGID | GETEUID | GETEGID | OLDOLDUNAME | UMASK
-            | SETREUID | SETREGID => self.system(op, a, b),
+            UNAME | GETPGID | SETPGID | GETPGRP | SETSID | SETUID | GETUID | TIME | STIME
+            | NICE | TIMES | SETGID | GETGID | GETEUID | GETEGID | UMASK | SETREUID | SETREGID => {
+                self.system(op, a, b)
+            }
             SIGNAL | KILL | ALARM | PAUSE | SIGACTION | SGETMASK | SSETMASK => {
                 self.signals(op, a, b, c)
             }
@@ -197,7 +192,10 @@ impl Kernel<'_> {
             BRK => self.tasks[i].space.resize(&mut self.mem, a),
             GETCWD => {
                 let mut buf = [0; MAX_PATH];
-                let n = self.cwd(&mut buf[..b.min(MAX_PATH)])?;
+                let n = self.cwd(&mut buf)? + 1;
+                if n > b {
+                    return Err(ERANGE);
+                }
                 self.tasks[i].space.write(&mut self.mem, a, &buf[..n])?;
                 Ok(n)
             }

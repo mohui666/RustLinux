@@ -1,13 +1,22 @@
-//! Native socket helpers. Socket descriptors work with ordinary read, write,
-//! select, dup, fork, fcntl and close as well as the multiplexed interface.
+//! Socket descriptors use the same native ABI as ordinary files.
 use crate::*;
 pub use shared::socket::*;
 
 pub fn call(op: usize, args: &[usize]) -> Result<usize> {
-    if op == 0 || WORDS.get(op) != Some(&args.len()) {
+    let count = match op {
+        LISTEN | SHUTDOWN => 2,
+        SOCKET | BIND | CONNECT | ACCEPT | GETSOCKNAME | GETPEERNAME => 3,
+        SOCKETPAIR => 4,
+        SETSOCKOPT | GETSOCKOPT => 5,
+        SENDTO | RECVFROM => 6,
+        _ => return Err(EINVAL),
+    };
+    if args.len() != count {
         return Err(EINVAL);
     }
-    cvt(syscall(SOCKETCALL, op, args.as_ptr() as usize, 0))
+    let mut words = [0; 6];
+    words[..count].copy_from_slice(args);
+    cvt(syscall6(op, words))
 }
 pub fn socket(domain: usize, kind: usize, proto: usize) -> Result<usize> {
     call(SOCKET, &[domain, kind, proto])
@@ -43,10 +52,13 @@ pub fn reuse(fd: usize) -> Result<()> {
     Ok(())
 }
 pub fn send(fd: usize, data: &[u8]) -> Result<usize> {
-    call(SEND, &[fd, data.as_ptr() as usize, data.len(), 0])
+    call(SENDTO, &[fd, data.as_ptr() as usize, data.len(), 0, 0, 0])
 }
 pub fn recv(fd: usize, data: &mut [u8], flags: usize) -> Result<usize> {
-    call(RECV, &[fd, data.as_mut_ptr() as usize, data.len(), flags])
+    call(
+        RECVFROM,
+        &[fd, data.as_mut_ptr() as usize, data.len(), flags, 0, 0],
+    )
 }
 pub fn shutdown(fd: usize, how: usize) -> Result<()> {
     call(SHUTDOWN, &[fd, how])?;
@@ -56,8 +68,8 @@ pub fn readable(fd: usize, seconds: u32) -> Result<bool> {
     if fd >= FD_COUNT {
         return Err(EBADF);
     }
-    let mut mask = 1u32 << fd;
-    let mut tv = [seconds, 0u32];
+    let mut mask = 1usize << fd;
+    let mut tv = [seconds as usize, 0];
     let set = [
         fd + 1,
         (&raw mut mask) as usize,
@@ -65,5 +77,5 @@ pub fn readable(fd: usize, seconds: u32) -> Result<bool> {
         0,
         tv.as_mut_ptr() as usize,
     ];
-    Ok(cvt(syscall(SELECT, set.as_ptr() as usize, 0, 0))? != 0)
+    Ok(cvt(syscall5(SELECT, set[0], set[1], set[2], set[3], set[4]))? != 0)
 }

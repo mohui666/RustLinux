@@ -42,7 +42,7 @@ macOS 也可以双击 [RustLinux.command](../scripts/macos/RustLinux.command) �
 
 - `./scripts/build.sh` 生成 `target/images/boot.img`、`root.img` 和 `swap.img`。启动卷只保存 UEFI 应用和内嵌负载，128 MiB ext2 根盘和 8 MiB 交换盘分别对应 `/dev/vda` 与 `/dev/vdb`。
 - `RUSTLINUX_MEDIA="$PWD/data.img" ./run --fresh` 可另接一块只读数据盘。用 512 字节的整数倍作为介质长度。程序对 `/dev/vdc` 调用 `open`、`lseek`、`read` 可按字节读取，文件格式由用户程序解释。没有挂载数据盘时，打开该节点返回 `ENODEV`。
-- `./run --fresh` 对模板启用快照，关机后放弃本次写入。默认的 `./run` 首次复制模板至 `disks/main/root.img`，此后复用。更新代码或重建模板不会替换已有持久盘中的用户程序。
+- `./run --fresh` 对模板启用快照，关机后放弃本次写入。默认的 `./run` 首次复制模板至 `disks/main/system.img`，此后复用。此前的 `disks/main/root.img` 使用不同的用户程序入口，保留原件。更新代码或重建模板不会替换已有持久盘中的用户程序。
 - 请在关机后备份根盘。要使用新模板，可先将原持久盘另存到单独位置，再启动。历史镜像保持原样，对应代码见[历史发布](https://github.com/mohui666/RustLinux/releases)。主线不迁移、格式化或试用旧磁盘。
 - `df` 查看可用空间，`sync` 刷新磁盘。测试使用自己的临时盘。安装了 e2fsprogs 时，可在虚拟机关机后用 `e2fsck -fn target/images/test-root.img` 只读检查回归盘。
 
@@ -73,6 +73,6 @@ netstat
 
 ## 来源
 
-- [Linux 1.0 源码档案](https://www.kernel.org/pub/linux/kernel/v1.0/)与[校验值](https://cdn.kernel.org/pub/linux/kernel/v1.0/sha256sums.asc)用于核对接口编号和行为。仓库维护独立的 Rust 实现。
+- [Linux 长期维护分支](https://www.kernel.org/category/releases.html)的 [x86-64 系统调用表](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/arch/x86/entry/syscalls/syscall_64.tbl?h=linux-6.18.y)用于核对原生调用号。仓库维护独立的 Rust 实现。
 - [RustNet](https://github.com/mohui666/RustNet) 由内核清单和锁文件固定到特定提交。项目采用 [MIT 许可](../LICENSE)。
 - 拉丁字形来自 [noto-sans-mono-bitmap](https://docs.rs/noto-sans-mono-bitmap/)，见[软件许可](licenses/noto-sans-mono-bitmap.txt)与[字体许可](licenses/noto-sans-mono.txt)。宽字形提取自 [GNU Unifont](https://unifoundry.com/unifont/) 的 libbaremetal-unifont 数据，见[许可](licenses/unifont.txt)。
