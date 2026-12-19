@@ -15,11 +15,16 @@ fn populate(fs: &mut Fs<'_>, sh: &[u8], commands: &[u8]) -> Result<()> {
         ("ram", BLK, 0x101),
         ("vda", BLK, 0xfe00),
         ("vdb", BLK, 0xfe10),
+        ("vdc", BLK, 0xfe20),
     ] {
         let n = fs.create(
             ROOT,
             &format!("/dev/{name}"),
-            kind | if name == "null" { 0o666 } else { 0o600 },
+            kind | match name {
+                "null" => 0o666,
+                "vdc" => 0o444,
+                _ => 0o600,
+            },
         )?;
         let mut m = fs.meta(n)?;
         m.device = device;
@@ -80,6 +85,7 @@ fn populate(fs: &mut Fs<'_>, sh: &[u8], commands: &[u8]) -> Result<()> {
         "tcpecho",
         "nettest",
         "kerneltest",
+        "mediatest",
         "guitest",
         "swapon",
         "swapoff",

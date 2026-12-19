@@ -24,25 +24,33 @@ impl Buffers {
 static mut BUFFERS: [Buffers; 3] = [const { Buffers::EMPTY }; 3];
 static mut IMAGE: [u8; SIZE] = [0; SIZE];
 const FLUSH: u32 = 1 << 9;
+const READ_ONLY: u32 = 1 << 5;
 
 pub struct Disk {
     queue: Queue,
     sectors: usize,
     ptr: *mut Buffers,
     failed: bool,
+    read_only: bool,
+    cached_page: Option<usize>,
 }
 impl Disk {
     pub fn open(slot: u8) -> Result<Self> {
         let index = match slot {
             virtio::ROOT => 0,
             virtio::SWAP => 1,
+            virtio::MEDIA => 2,
             _ => return Err(ENODEV),
         };
-        let mut transport = Transport::open(slot, 2, FLUSH)?;
-        if transport.features & FLUSH == 0 {
+        let mut transport = Transport::open(slot, 2, FLUSH | READ_ONLY)?;
+        let read_only = transport.features & READ_ONLY != 0;
+        if read_only != (slot == virtio::MEDIA) || (!read_only && transport.features & FLUSH == 0) {
             return Err(EOPNOTSUPP);
         }
         let sectors = transport.sectors();
+        if sectors == 0 || sectors > isize::MAX as usize / 512 {
+            return Err(EINVAL);
+        }
         // SAFETY: each block device is opened once during bootstrap and
         // uses a distinct, pinned set of buffers for its lifetime.
         let (ptr, ring) = unsafe {
@@ -58,10 +66,21 @@ impl Disk {
             sectors,
             ptr,
             failed: false,
+            read_only,
+            cached_page: None,
         })
     }
     fn request(&mut self, op: u32, lba: usize, len: usize) -> Result<()> {
-        if self.failed || len > PAGE || !len.is_multiple_of(512) || lba + len / 512 > self.sectors {
+        if self.read_only && op != 0 {
+            return Err(EROFS);
+        }
+        self.cached_page = None;
+        if self.failed
+            || len > PAGE
+            || !len.is_multiple_of(512)
+            || lba > self.sectors.saturating_sub(len / 512)
+            || len / 512 > self.sectors
+        {
             return Err(EIO);
         }
         // SAFETY: static transport buffers belong to this disk. There is
@@ -100,6 +119,38 @@ impl Disk {
         }
         self.failed = true;
         Err(ETIMEDOUT)
+    }
+    pub fn capacity(&self) -> usize {
+        self.sectors * 512
+    }
+    /// Byte-addressable reads, including cross-page ranges and short reads at EOF.
+    /// Only immutable media may retain the last DMA page between requests.
+    pub fn read_at(&mut self, pos: usize, out: &mut [u8]) -> Result<usize> {
+        if !self.read_only {
+            return Err(EINVAL);
+        }
+        let len = out.len().min(self.capacity().saturating_sub(pos));
+        let mut copied = 0;
+        while copied < len {
+            let addr = pos + copied;
+            let page = addr & !(PAGE - 1);
+            let start = addr - page;
+            let n = (PAGE - start).min(len - copied);
+            if self.cached_page != Some(page) {
+                self.request(0, page / 512, PAGE.min(self.capacity() - page))?;
+                self.cached_page = Some(page);
+            }
+            // SAFETY: a completed read-only DMA request owns the entire requested
+            // slice. Both offsets are bounded by capacity and this page's end.
+            unsafe {
+                let src = core::ptr::addr_of!((*self.ptr).data)
+                    .cast::<u8>()
+                    .add(start);
+                core::ptr::copy_nonoverlapping(src, out[copied..].as_mut_ptr(), n);
+            }
+            copied += n;
+        }
+        Ok(copied)
     }
     pub fn read(&mut self, lba: usize, buf: &mut [u8]) -> Result<()> {
         self.request(0, lba, buf.len())?;

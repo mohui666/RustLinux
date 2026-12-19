@@ -10,6 +10,7 @@ use shared::abi::*;
 pub const ROOT: u8 = 5;
 pub const SWAP: u8 = 6;
 pub const NET: u8 = 7;
+pub const MEDIA: u8 = 13;
 pub const QUEUE: usize = 32;
 const AVAIL: usize = QUEUE * 16;
 const USED: usize = 1024;

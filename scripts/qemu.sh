@@ -28,6 +28,10 @@ set -- -device virtio-keyboard-pci,disable-legacy=on,addr=8 \
     -device virtio-blk-pci,disable-legacy=on,drive=root,addr=5 \
     -drive file="$out/swap.img",if=none,id=swap,format=raw,snapshot=on \
     -device virtio-blk-pci,disable-legacy=on,drive=swap,addr=6 "$@"
+if [[ -n "${RUSTLINUX_MEDIA:-}" ]]; then
+    set -- -drive file="$RUSTLINUX_MEDIA",if=none,id=media,format=raw,readonly=on,snapshot=off \
+        -device virtio-blk-pci,disable-legacy=on,drive=media,addr=0xd "$@"
+fi
 if [[ ${RUSTLINUX_NET:-user} == none ]]; then
     set -- -nic none "$@"
 else

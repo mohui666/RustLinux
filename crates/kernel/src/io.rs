@@ -2,6 +2,7 @@ use crate::{
     arch,
     process::{Kernel, State},
     procfs,
+    vfs::MEDIA,
 };
 use shared::{
     abi::*,
@@ -131,6 +132,12 @@ impl Kernel<'_> {
                     m.changed = m.time;
                     self.fs.update(n, m)?;
                 }
+            }
+        }
+        if kind == BLK && m.device == MEDIA {
+            self.fs.media()?;
+            if flags & 3 != RDONLY || flags & TRUNC != 0 {
+                return Err(EROFS);
             }
         }
         if kind == CHAR && m.device == 0x500 && !self.tasks[i].has_tty {
@@ -302,6 +309,7 @@ impl Kernel<'_> {
             }
             Kind::Device(n, d) => {
                 let size = match self.fs.meta(n)?.mode & 0xf000 {
+                    BLK if d == MEDIA => self.fs.media()?.read_at(f.pos, &mut buf[..len])?,
                     BLK => self.fs.block(d)?.raw_read(f.pos, &mut buf[..len])?,
                     CHAR if d == 0x103 => 0,
                     CHAR if d == 0x104 => {
@@ -370,6 +378,7 @@ impl Kernel<'_> {
         match f.kind {
             Kind::Device(n, d) => {
                 let size = match self.fs.meta(n)?.mode & 0xf000 {
+                    BLK if d == MEDIA => return Err(EROFS),
                     BLK => self.fs.block(d)?.raw_write(f.pos, buf)?,
                     CHAR if d == 0x103 => buf.len(),
                     CHAR if d == 0x104 => {
@@ -462,16 +471,28 @@ impl Kernel<'_> {
         let (Kind::Disk(n) | Kind::Device(n, _)) = file.kind else {
             return Err(EINVAL);
         };
+        let media =
+            matches!(file.kind, Kind::Device(_, MEDIA)) && self.fs.meta(n)?.mode & 0xf000 == BLK;
+        let max = if media {
+            self.fs.media()?.capacity()
+        } else {
+            MAX_FILE
+        };
         let base = match origin {
             0 => 0,
             1 => file.pos,
+            2 if media => max,
             2 => self.fs.len(n)?,
             _ => return Err(EINVAL),
         };
         let pos = base
-            .checked_add_signed(delta as i32 as isize)
+            .checked_add_signed(if media {
+                delta as isize
+            } else {
+                delta as i32 as isize
+            })
             .ok_or(EINVAL)?;
-        if pos > MAX_FILE {
+        if pos > max {
             return Err(EINVAL);
         }
         file.pos = pos;

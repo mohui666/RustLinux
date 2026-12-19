@@ -8,6 +8,33 @@ fn check(ok: bool) -> Result<()> {
 fn call(n: usize, a: usize, b: usize, c: usize) -> Result<usize> {
     cvt(syscall(n, a, b, c))
 }
+/// Dedicated, deterministic read-only test image supplied by the QEMU harness.
+pub fn media() -> Result<()> {
+    let path = "/dev/vdc";
+    let fd = open(path, RDONLY)?;
+    check(open(path, WRONLY) == Err(EROFS) && open(path, RDWR) == Err(EROFS))?;
+    let bytes = call(LSEEK, fd, 0, 2)?;
+    check(bytes == 17 * 512)?;
+    let mut chunk = [0u8; 2048];
+    check(read(fd, &mut chunk)? == 0)?;
+    for offset in [1, 511, 4090, 4096, 8191, 8703, 0] {
+        call(LSEEK, fd, offset, 0)?;
+        let n = read(fd, &mut chunk)?;
+        check(n == chunk.len().min(bytes - offset))?;
+        check(
+            chunk[..n]
+                .iter()
+                .enumerate()
+                .all(|(i, &v)| v == ((i + offset) % 251) as u8),
+        )?;
+    }
+    check(call(LSEEK, fd, (-9isize) as usize, 2)? == bytes - 9)?;
+    check(read(fd, &mut chunk)? == 9)?;
+    check(write(fd, b"readonly") == Err(EBADF))?;
+    close(fd)?;
+    print!("ok  read-only media / seek / boundaries / EOF\n");
+    Ok(())
+}
 fn file_calls() -> Result<()> {
     let mut fs = [0u32; 16];
     let mut other = [0u32; 16];

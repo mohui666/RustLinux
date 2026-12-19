@@ -9,6 +9,7 @@ use shared::{abi::*, fs::*};
 
 pub const RAM: u16 = 0x0101;
 pub const HD: u16 = 0xfe00;
+pub const MEDIA: u16 = 0xfe20;
 const MASK: u16 = 0x1fff;
 static mut RAM_DISK: [u8; SIZE] = [0; SIZE];
 #[derive(Clone, Copy, Default)]
@@ -18,6 +19,7 @@ struct Mount {
 }
 pub struct Vfs<'a> {
     device: disk::Disk,
+    media: Option<disk::Disk>,
     pub root_dev: u16,
     proc_point: u16,
     disks: [Fs<'a>; 2],
@@ -48,6 +50,11 @@ impl<'a> Vfs<'a> {
         let ram = unsafe { &mut *core::ptr::addr_of_mut!(RAM_DISK) };
         Ok(Self {
             device,
+            media: match disk::Disk::open(crate::virtio::MEDIA) {
+                Ok(media) => Some(media),
+                Err(ENODEV) => None,
+                Err(e) => return Err(e),
+            },
             root_dev: HD,
             proc_point: root.lookup(ROOT, "/proc").unwrap_or(0),
             disks: [root, Fs::format(ram)?],
@@ -126,6 +133,9 @@ impl<'a> Vfs<'a> {
     pub fn sync(&mut self) -> Result<()> {
         self.device.sync(&mut self.disks[0])?;
         Ok(())
+    }
+    pub fn media(&mut self) -> Result<&mut disk::Disk> {
+        self.media.as_mut().ok_or(ENODEV)
     }
     pub fn block(&mut self, device: u16) -> Result<&mut Fs<'a>> {
         let v = index(device, self.root_dev)?;

@@ -360,6 +360,7 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
         "tcpecho" if args.len() == 1 => network::echo(args[0])?,
         "tcp" | "udp" => network::request(command, args)?,
         "kerneltest" => kernelcheck::run()?,
+        "mediatest" => kernelcheck::media()?,
         "guitest" => kernelcheck::display()?,
         "nettest" => network::verify()?,
         "systest" => verify::system_interfaces()?,

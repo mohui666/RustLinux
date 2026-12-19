@@ -73,6 +73,8 @@ def exercise(vm, channel, temp):
 
     send("qmp_capabilities")
     assert b"x86_64 UEFI" in expect(vm, PROMPT)
+    assert b"ok  read-only media / seek / boundaries / EOF" in command("mediatest")
+    print("ok: immutable VirtIO disk, unaligned reads, sector and page boundaries, EOF")
     for code in ("e", "c", "h", "o", "spc", "shift-k", "e", "y", "x", "backspace", "ret"):
         key(code)
     assert b"\nKey\n" in expect(vm, PROMPT)
@@ -147,6 +149,10 @@ def main():
         env.pop(key, None)
     with tempfile.TemporaryDirectory(dir="target") as directory:
         temp = Path(directory).relative_to(Path.cwd()) if os.path.isabs(directory) else Path(directory)
+        media = temp / "media.img"
+        original = bytes(i % 251 for i in range(17 * 512))
+        media.write_bytes(original)
+        env["RUSTLINUX_MEDIA"] = str(media.resolve())
         endpoint = str(temp / "qmp")
         args = ["./scripts/qemu.sh", "-snapshot", "-qmp", "unix:" + endpoint + ",server=on,wait=off"]
         with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as vm:
@@ -162,6 +168,7 @@ def main():
                                 raise
                             time.sleep(0.05)
                     exercise(vm, channel, temp)
+                    assert media.read_bytes() == original
             finally:
                 if vm.poll() is None:
                     vm.kill()
