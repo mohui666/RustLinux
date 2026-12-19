@@ -85,6 +85,15 @@ impl Kernel<'_> {
         let i = self.current;
         match op {
             GETPRIORITY | SETPRIORITY => self.priority(op, a, b, c),
+            SCHED_SETPARAM
+            | SCHED_GETPARAM
+            | SCHED_SETSCHEDULER
+            | SCHED_GETSCHEDULER
+            | SCHED_GET_PRIORITY_MAX
+            | SCHED_GET_PRIORITY_MIN
+            | SCHED_RR_GET_INTERVAL
+            | SCHED_SETATTR
+            | SCHED_GETATTR => self.sched_call(op, a, b, c, d),
             SCHED_SETAFFINITY | SCHED_GETAFFINITY | GETCPU => self.affinity(op, a, b, c),
             SYSLOG => self.syslog(a, b, c),
             SYSINFO => self.sysinfo(a),
@@ -109,7 +118,8 @@ impl Kernel<'_> {
                 }
                 Ok(0)
             }
-            MMAP | MUNMAP | MPROTECT => self.mapping(op, args),
+            MREMAP | MSYNC | MINCORE | MADVISE | MLOCK | MUNLOCK | MLOCKALL | MUNLOCKALL
+            | MLOCK2 | MSEAL | MMAP | MUNMAP | MPROTECT => self.mapping(op, args),
             SHMGET | SHMAT | SHMCTL | SEMGET | SEMOP | SEMCTL | SHMDT | MSGGET | MSGSND
             | MSGRCV | MSGCTL => self.ipc(op, args),
             CREATE_MODULE | INIT_MODULE | DELETE_MODULE | GET_KERNEL_SYMS => {
@@ -135,11 +145,12 @@ impl Kernel<'_> {
             | LLISTXATTR | FLISTXATTR | REMOVEXATTR | LREMOVEXATTR | FREMOVEXATTR | SETXATTRAT
             | GETXATTRAT | LISTXATTRAT | REMOVEXATTRAT | GETDENTS | LCHOWN | GETDENTS64
             | OPENAT | MKDIRAT | MKNODAT | FCHOWNAT | NEWFSTATAT | UNLINKAT | RENAMEAT | LINKAT
-            | SYMLINKAT | READLINKAT | FCHMODAT | FACCESSAT | UTIMENSAT | RENAMEAT2 | STATX
-            | OPENAT2 | FACCESSAT2 | FCHMODAT2 => self.at_call(op, args),
+            | SYMLINKAT | READLINKAT | FCHMODAT | FACCESSAT | UTIMES | FUTIMESAT | UTIMENSAT
+            | RENAMEAT2 | STATX | OPENAT2 | FACCESSAT2 | FCHMODAT2 => self.at_call(op, args),
             POLL | EPOLL_CREATE | EPOLL_WAIT | EPOLL_CTL | PSELECT6 | PPOLL | EPOLL_PWAIT
-            | EVENTFD | EVENTFD2 | EPOLL_CREATE1 | EPOLL_PWAIT2 | TIMERFD_CREATE
-            | TIMERFD_SETTIME | TIMERFD_GETTIME => self.event_call(op, args),
+            | EVENTFD | EVENTFD2 | EPOLL_CREATE1 | EPOLL_PWAIT2 | TIMERFD_CREATE | INOTIFY_INIT
+            | INOTIFY_ADD_WATCH | INOTIFY_RM_WATCH | INOTIFY_INIT1 | TIMERFD_SETTIME
+            | TIMERFD_GETTIME => self.event_call(op, args),
             FLOCK => self.flock(a, b),
             FUTEX | FUTEX_WAITV | FUTEX_WAIT | FUTEX_WAKE | FUTEX_REQUEUE => self.futex(op, args),
             SET_ROBUST_LIST | GET_ROBUST_LIST => self.robust(op, a, b, c),
@@ -149,6 +160,7 @@ impl Kernel<'_> {
                 self.tasks[i].clear_tid = a;
                 Ok(self.tasks[i].pid)
             }
+            CLOCK_SETTIME | CLOCK_ADJTIME => self.wall_clock(op, a, b),
             CLOCK_GETTIME | CLOCK_GETRES | NANOSLEEP | CLOCK_NANOSLEEP => self.time_call(op, args),
             SENDFILE | SPLICE | TEE | VMSPLICE | COPY_FILE_RANGE => self.transfer(op, args),
             READV | WRITEV | PREAD64 | PWRITE64 => self.vector_io(op, args),

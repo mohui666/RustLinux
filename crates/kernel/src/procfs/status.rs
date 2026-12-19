@@ -151,7 +151,7 @@ impl Kernel<'_> {
             " {user} {system} {} {} {} {} {threads} 0 {}",
             t.child_ticks,
             t.child_system,
-            40 - t.priority,
+            t.schedule.proc_priority(t.priority),
             20 - i32::from(t.priority),
             t.start_ticks
         )?;
@@ -173,7 +173,11 @@ impl Kernel<'_> {
             write!(out, " {}", mask & 0x7fff_ffff)?;
         }
         // 35..44: wchan, swap counts, exit signal, CPU, RT/guest stats.
-        write!(out, " 0 0 0 {} 0 0 0 0 0 0", t.exit_signal)?;
+        write!(
+            out,
+            " 0 0 0 {} 0 {} {} 0 0 0",
+            t.exit_signal, t.schedule.realtime, t.schedule.policy
+        )?;
         let (args, size) = if inspect { t.space.cmdline } else { (0, 0) };
         let heap = if inspect { t.space.heap } else { 0 };
         let (env, len) = if inspect { t.space.environ } else { (0, 0) };

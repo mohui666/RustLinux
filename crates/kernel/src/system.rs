@@ -1,4 +1,6 @@
 //! Process credentials, sessions and clock. Time records use explicit field widths.
+mod clock;
+mod sched;
 use crate::process::{Kernel, State};
 use shared::{abi::*, fs::Meta};
 
@@ -411,8 +413,7 @@ impl Kernel<'_> {
                     if seconds > isize::MAX as usize || us >= 1_000_000 {
                         return Err(EINVAL);
                     }
-                    self.micros = (us + 1_000_000 - elapsed % 1_000_000) % 1_000_000;
-                    self.epoch = seconds.wrapping_sub((elapsed + self.micros) / 1_000_000);
+                    self.set_realtime(seconds, us * 1000)?;
                 }
                 self.timezone = zone;
             }
@@ -429,6 +430,7 @@ pub const fn initial_limits() -> [[u64; 2]; 16] {
     limits[4][0] = 0;
     limits[6] = [crate::process::SLOTS as u64; 2];
     limits[7] = [FD_COUNT as u64; 2];
+    limits[8] = [8 << 20; 2];
     limits[11] = [crate::signal::QUEUE_LEN as u64; 2];
     limits[13] = [0; 2];
     limits[14] = [0; 2];

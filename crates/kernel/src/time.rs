@@ -44,10 +44,7 @@ impl Kernel<'_> {
     pub fn clock_ns(&self, id: usize) -> Result<u64> {
         let task = &self.tasks[self.current];
         let ns = match id {
-            0 | 5 => {
-                (self.now() as u64) * SECOND
-                    + ((self.machine.elapsed + self.micros) % 1_000_000) as u64 * 1000
-            }
+            0 | 5 => self.realtime_ns(),
             1 | 4 | 7 => timer::monotonic_ns(),
             2 => self
                 .tasks

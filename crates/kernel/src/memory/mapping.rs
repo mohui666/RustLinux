@@ -13,6 +13,12 @@ pub(super) const SHARED: usize = 1 << 53;
 const READ_ONLY: usize = 1 << 54;
 const SEGMENT: usize = 1 << 55;
 const FIXED: usize = 16;
+const NOREPLACE: usize = 0x100000;
+const MAP_LOCKED: usize = 0x2000;
+const IGNORED: usize = 0x800 | 0x1000 | 0x10000;
+const MAX_SPAN: usize = 1 << 32;
+mod control;
+mod remap;
 const ANON: usize = 32;
 const STACK_HINT: usize = 0x20000;
 const NORESERVE: usize = 0x4000;
@@ -76,6 +82,7 @@ impl Memory {
             .iter_mut()
             .filter(|b| b.node != 0)
             .map(|b| &mut b.name)
+            .chain(self.origins.names())
     }
     pub(super) fn mapped_file(&self, frame: usize) -> Option<(u16, usize, &Name)> {
         self.cache
@@ -83,15 +90,17 @@ impl Memory {
             .iter()
             .find(|b| b.node != 0 && b.frame == frame)
             .map(|b| (b.node, b.offset, &b.name))
+            .or_else(|| self.origins.file(frame))
     }
     pub fn mapped(&self, node: u16) -> bool {
-        node != 0 && self.cache.0.iter().any(|b| b.node == node)
+        node != 0 && (self.cache.0.iter().any(|b| b.node == node) || self.origins.retained(node))
     }
     pub fn mapped_volume(&self, v: usize) -> bool {
         self.cache
             .0
             .iter()
             .any(|b| b.node != 0 && (b.node >> 13) as usize == v)
+            || self.origins.busy(v)
     }
     pub fn refresh(&self, fs: &Vfs<'_>, node: u16) -> Result<()> {
         for b in self.cache.0.iter().filter(|b| b.node == node) {
@@ -155,6 +164,9 @@ impl Memory {
             };
             *slot = back;
             *self.count(frame) += 1;
+        } else if let Err(e) = self.origins.remember(frame, node, *name, offset) {
+            self.release(frame);
+            return Err(e);
         }
         Ok(frame)
     }
@@ -196,7 +208,7 @@ impl Space {
     fn gap(&self, hint: usize, len: usize, fixed: bool) -> Result<usize> {
         let low = self.brk.next_multiple_of(PAGE);
         let high = STACK - PAGE;
-        if len == 0 || len > COUNT * PAGE || len > high.saturating_sub(low) {
+        if len == 0 || len > MAX_SPAN || len > high.saturating_sub(low) {
             return Err(ENOMEM);
         }
         let count = len.div_ceil(PAGE);
@@ -298,7 +310,8 @@ impl Space {
             result |= NX;
         }
         if prot & 2 != 0 {
-            if p & SHARED == 0 && mem.references(p & ADDR) > 1 {
+            if p & SWAPPED != 0 || p & VALID != 0 && p & SHARED == 0 && mem.references(p & ADDR) > 1
+            {
                 result |= COW;
             } else {
                 result |= WRITE;
@@ -313,7 +326,10 @@ impl Space {
         let range = self.bounds(start, size)?;
         for i in range.clone() {
             let p = self.pte(i);
-            if p & VALID == 0 {
+            if p & SEALED != 0 {
+                return Err(EPERM);
+            }
+            if p & (VALID | SWAPPED | ZERO) == 0 {
                 return Err(ENOMEM);
             }
             if p & READ_ONLY != 0 && prot & 2 != 0 {
@@ -332,12 +348,19 @@ impl Kernel<'_> {
         self.mem.flush_pages(&mut self.fs, None, now)
     }
     pub fn reap_mappings(&mut self) -> Result<()> {
+        while let Some(node) = self.mem.origins.retired() {
+            if self.unused(node) {
+                self.notify_unlinked(node);
+                self.fs.reclaim(node)?;
+            }
+        }
         for i in 0..CACHE {
             let b = self.mem.cache.0[i];
             if b.frame != 0 && self.mem.references(b.frame) == 1 {
                 self.mem.cache.0[i] = Backing::EMPTY;
                 self.mem.release(b.frame);
                 if self.unused(b.node) {
+                    self.notify_unlinked(b.node);
                     self.fs.reclaim(b.node)?;
                 }
             }
@@ -348,14 +371,26 @@ impl Kernel<'_> {
         let [a, b, c, ..] = args;
         let i = self.current;
         if op == MPROTECT {
+            if b == 0 && a.is_multiple_of(PAGE) {
+                return Ok(0);
+            }
+            if b > MAX_SPAN {
+                return Err(ENOMEM);
+            }
+            let space = &self.tasks[i].space;
+            let range = space.bounds(a, b)?;
+            space.convert_heap(&mut self.mem, range)?;
             self.tasks[i].space.protect(&self.mem, a, b, c)?;
             return Ok(0);
         }
         if op == MUNMAP {
             let space = &self.tasks[i].space;
             let range = space.bounds(a, b)?;
-            if range.len() > COUNT {
+            if b > MAX_SPAN {
                 return Err(ENOMEM);
+            }
+            if range.clone().any(|j| space.pte(j) & SEALED != 0) {
+                return Err(EPERM);
             }
             if range.clone().any(|j| {
                 let p = space.pte(j);
@@ -368,10 +403,17 @@ impl Kernel<'_> {
             self.reap_mappings()?;
             return Ok(0);
         }
+        if op == MREMAP {
+            return self.remap(args);
+        }
+        if op != MMAP {
+            return self.memory_control(op, args);
+        }
         let space = &self.tasks[i].space;
         let [hint, len, prot, flags, fd, offset] = args;
-        if !matches!(flags & 15, 1 | 2)
-            || flags & !(63 | STACK_HINT | NORESERVE | POPULATE) != 0
+        if !matches!(flags & 15, 1..=3)
+            || flags & !(63 | STACK_HINT | NORESERVE | POPULATE | NOREPLACE | MAP_LOCKED | IGNORED)
+                != 0
             || prot & !7 != 0
             || !offset.is_multiple_of(PAGE)
             || len == 0
@@ -379,8 +421,17 @@ impl Kernel<'_> {
         {
             return Err(EINVAL);
         }
-        let shared = flags & 15 == 1;
-        let addr = space.gap(hint, len, flags & FIXED != 0)?;
+        if len > MAX_SPAN {
+            return Err(ENOMEM);
+        }
+        let shared = flags & 15 != 2;
+        let fixed = flags & (FIXED | NOREPLACE) != 0;
+        let addr = if fixed {
+            space.replaceable(hint, len, flags & NOREPLACE != 0)?;
+            hint
+        } else {
+            space.gap(hint / PAGE * PAGE, len, false)?
+        };
         let (node, writable) = if flags & ANON != 0 {
             (0, true)
         } else {
@@ -394,9 +445,25 @@ impl Kernel<'_> {
             if mode & 3 == WRONLY || shared && prot & 2 != 0 && mode & 3 != RDWR {
                 return Err(EACCES);
             }
-            self.flush_maps()?;
-            (n, mode & 3 == RDWR)
+            if shared && prot & 2 != 0 {
+                self.fs.writable(n)?;
+            }
+            (n, mode & 3 == RDWR && self.fs.writable(n).is_ok())
         };
+        let locked = flags & MAP_LOCKED != 0 || space.lock_future;
+        let lazy = node == 0
+            && !shared
+            && flags & POPULATE == 0
+            && (!locked || (space.lock_onfault && flags & MAP_LOCKED == 0));
+        if locked {
+            self.can_lock(len.div_ceil(PAGE), space.bounds(addr, len)?)?;
+        }
+        if !lazy && len > COUNT * PAGE {
+            return Err(ENOMEM);
+        }
+        if fixed || node != 0 {
+            self.flush_maps()?;
+        }
         let space = &self.tasks[i].space;
         let name = if node == 0 {
             Name::EMPTY
@@ -405,30 +472,82 @@ impl Kernel<'_> {
         };
         space.reserve(&mut self.mem, addr, len)?;
         let range = space.bounds(addr, len)?;
-        for (j, idx) in range.clone().enumerate() {
-            let result = if node == 0 {
-                self.mem.alloc()
-            } else {
-                self.mem
-                    .file_page(&self.fs, node, &name, offset + j * PAGE, shared, writable)
-            };
-            let frame = match result {
-                Ok(frame) => frame,
-                Err(e) => {
-                    space.remove_pages(&mut self.mem, range.start..idx);
-                    self.reap_mappings()?;
-                    return Err(e);
-                }
-            };
-            let mut p = frame | VALID | MAPPED;
-            if shared {
-                p |= SHARED;
-                if !writable {
-                    p |= READ_ONLY;
+        // Prepare materialized pages off to the side. A bad fd, short file
+        // read or memory shortage cannot partially replace an old mapping.
+        let mut staged = [0usize; COUNT];
+        if !lazy {
+            for j in 0..range.len() {
+                let result = if node == 0 {
+                    self.mem.alloc()
+                } else {
+                    self.mem
+                        .file_page(&self.fs, node, &name, offset + j * PAGE, shared, writable)
+                };
+                match result {
+                    Ok(frame) => staged[j] = frame,
+                    Err(e) => {
+                        for frame in &staged[..j] {
+                            self.mem.release(*frame);
+                        }
+                        space.prune_range(&mut self.mem, range);
+                        self.reap_mappings()?;
+                        return Err(e);
+                    }
                 }
             }
+        }
+        let mut flags = MAPPED;
+        if locked {
+            flags |= LOCKED;
+        }
+        if shared {
+            flags |= SHARED;
+            if !writable {
+                flags |= READ_ONLY;
+            }
+        }
+        for (j, idx) in range.enumerate() {
+            let p = flags | if lazy { ZERO } else { VALID | staged[j] };
+            let previous = space.pte(idx);
             space.set_pte(idx, space.permissions(&self.mem, p, prot));
+            self.mem.unmap(previous);
+        }
+        if fixed {
+            self.reap_mappings()?;
         }
         Ok(addr)
+    }
+}
+
+impl Space {
+    fn replaceable(&self, addr: usize, len: usize, no_replace: bool) -> Result<()> {
+        let range = self.bounds(addr, len)?;
+        if len > MAX_SPAN {
+            return Err(ENOMEM);
+        }
+        if addr < self.brk.next_multiple_of(PAGE) && addr + len > self.heap {
+            return Err(if no_replace { EEXIST } else { EINVAL });
+        }
+        for page in range {
+            let p = self.pte(page);
+            if p == 0 {
+                continue;
+            }
+            if no_replace {
+                return Err(EEXIST);
+            }
+            if p & SEALED != 0 {
+                return Err(EPERM);
+            }
+            if p & SEGMENT != 0 {
+                return Err(EINVAL);
+            }
+        }
+        Ok(())
+    }
+    fn prune_range(&self, mem: &mut Memory, range: core::ops::Range<usize>) {
+        for first in (range.start & !511..range.end).step_by(512) {
+            self.prune(mem, first);
+        }
     }
 }

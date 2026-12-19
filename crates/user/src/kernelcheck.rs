@@ -313,6 +313,16 @@ pub fn run() -> Result<()> {
     print!("ok  futex / waitv / bitsets / requeue / robust exit\n");
     crate::timercheck::run()?;
     print!("ok  POSIX timers / absolute time / overrun\n");
+    crate::schedcheck::run()?;
+    print!("ok  scheduling policies and preemption\n");
+    crate::clockcheck::run()?;
+    print!("ok  wall clock / nanosecond adjustment\n");
+    crate::inotifycheck::run()?;
+    print!("ok  inotify / poll / rename pairs / overflow\n");
+    crate::vmcheck::run()?;
+    print!("ok  lazy memory / remap / lock / seal / advice\n");
+    crate::pathcheck::run()?;
+    print!("ok  temporary inodes / timestamps / exchange\n");
     crate::nativecheck::run()?;
     print!("ok  native TLS / clocks / vector IO / descriptor flags\n");
     Ok(())

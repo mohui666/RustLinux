@@ -1,6 +1,7 @@
 mod at;
 mod descriptors;
 mod events;
+pub(crate) use events::inotify;
 mod locks;
 use descriptors::View;
 mod transfer;
@@ -59,6 +60,7 @@ impl Pipe {
 pub struct Files {
     pub views: [View; crate::process::SLOTS + 1],
     pub(crate) names: [crate::vfs::Name; FILES],
+    opened_by: [crate::system::Credentials; FILES],
     table: [File; FILES],
     pipes: [Pipe; PIPES],
     locks: locks::Locks,
@@ -69,6 +71,7 @@ impl Files {
         let mut files = Self {
             views: [View::default(); crate::process::SLOTS + 1],
             names: [crate::vfs::Name::EMPTY; FILES],
+            opened_by: [crate::system::Credentials::default(); FILES],
             table: [File::default(); FILES],
             pipes: [Pipe::EMPTY; PIPES],
             events: events::Events::new(),
@@ -214,11 +217,19 @@ impl Kernel<'_> {
             .locks
             .close(self.tasks[i].files_id, idx, file.kind, file.refs == 0);
         if file.refs == 0 {
+            let kind = file.kind;
+            let mask = if file.flags & 3 == RDONLY {
+                inotify::IN_CLOSE_NOWRITE
+            } else {
+                inotify::IN_CLOSE_WRITE
+            };
+            self.notify_file(idx, mask);
             self.files.events.close(idx);
             self.files.names[idx] = crate::vfs::Name::EMPTY;
-            match file.kind {
+            match kind {
                 Kind::Disk(n) | Kind::Terminal(n, _) | Kind::Device(n, _) => {
                     if self.unused(n) {
+                        self.notify_unlinked(n);
                         self.fs.reclaim(n)?;
                     }
                 }
@@ -474,6 +485,9 @@ impl Kernel<'_> {
         self.tasks[self.current]
             .space
             .write(&mut self.mem, addr, &buf[..n])?;
+        if n != 0 {
+            self.notify_file(idx, inotify::IN_ACCESS);
+        }
         Ok(n)
     }
     pub fn write(&mut self, fd: usize, addr: usize, count: usize) -> Result<usize> {
@@ -498,7 +512,7 @@ impl Kernel<'_> {
         let mut data = [0u8; CHUNK];
         let buf = &mut data[..count.min(CHUNK)];
         task.space.read(addr, buf)?;
-        match f.kind {
+        let written = match f.kind {
             Kind::Device(n, d) => {
                 let size = match self.fs.meta(n)?.mode & 0xf000 {
                     BLK if d == MEDIA => return Err(EROFS),
@@ -552,7 +566,11 @@ impl Kernel<'_> {
                 Ok(bytes)
             }
             _ => Err(EBADF),
+        }?;
+        if written != 0 {
+            self.notify_file(idx, inotify::IN_MODIFY);
         }
+        Ok(written)
     }
     pub fn seek(&mut self, fd: usize, delta: usize, origin: usize) -> Result<usize> {
         let idx = self.file(fd)?;
@@ -624,6 +642,9 @@ impl Kernel<'_> {
         let idx = self.file(fd)?;
         if let Kind::Socket(s) = self.files.table[idx].kind {
             return self.socket_ioctl(s, req, ptr);
+        }
+        if self.files.table[idx].kind == Kind::Event {
+            return self.inotify_ioctl(idx, req, ptr);
         }
         if !matches!(
             self.files.table[idx].kind,
@@ -708,7 +729,12 @@ impl Kernel<'_> {
             .write(&mut self.mem, addr, &data)?;
         Ok(0)
     }
-    pub fn change_size(&mut self, n: u16, len: usize) -> Result<usize> {
+    fn change_size(
+        &mut self,
+        n: u16,
+        len: usize,
+        entry: Option<crate::vfs::Name>,
+    ) -> Result<usize> {
         let mut meta = self.fs.meta(n)?;
         match meta.mode & 0xf000 {
             FILE => {}
@@ -724,6 +750,7 @@ impl Kernel<'_> {
         meta.time = self.now() as u32;
         meta.changed = meta.time;
         self.fs.update(n, meta)?;
+        self.notify_named(n, entry, inotify::IN_MODIFY);
         Ok(0)
     }
     pub fn disk_fd(&self, fd: usize) -> Result<(u16, usize)> {
@@ -754,9 +781,11 @@ impl Kernel<'_> {
                 if flags & 3 == RDONLY {
                     return Err(EINVAL);
                 }
-                return self.change_size(n, b);
+                return self.change_size(n, b, Some(self.files.names[self.file(fd)?]));
             }
-            FCHMOD | FCHOWN => return self.attributes(op, n, b, c),
+            FCHMOD | FCHOWN => {
+                return self.attributes(op, n, b, c, Some(self.files.names[self.file(fd)?]));
+            }
             FSYNC => {
                 self.flush_maps()?;
                 self.fs.sync()?;
@@ -765,7 +794,14 @@ impl Kernel<'_> {
         }
         Ok(0)
     }
-    fn attributes(&mut self, op: usize, n: u16, b: usize, c: usize) -> Result<usize> {
+    fn attributes(
+        &mut self,
+        op: usize,
+        n: u16,
+        b: usize,
+        c: usize,
+        entry: Option<crate::vfs::Name>,
+    ) -> Result<usize> {
         let i = self.current;
         let id = self.tasks[i].id;
         let mut m = self.fs.meta(n)?;
@@ -804,6 +840,7 @@ impl Kernel<'_> {
             m.accessed = a;
         }
         self.fs.update(n, m)?;
+        self.notify_named(n, entry, inotify::IN_ATTRIB);
         Ok(0)
     }
     pub fn path_op(&mut self, op: usize, path: &str, b: usize, c: usize) -> Result<usize> {
@@ -829,11 +866,13 @@ impl Kernel<'_> {
             TRUNCATE => {
                 let n = self.resolve(path)?;
                 id.permit(self.fs.meta(n)?, 2)?;
-                return self.change_size(n, b);
+                let entry = self.file_name(self.tasks[i].cwd, path, n).ok();
+                return self.change_size(n, b, entry);
             }
             CHMOD | CHOWN | UTIME => {
                 let n = self.resolve(path)?;
-                return self.attributes(op, n, b, c);
+                let entry = self.file_name(self.tasks[i].cwd, path, n).ok();
+                return self.attributes(op, n, b, c, entry);
             }
             _ => return Err(ENOSYS),
         }

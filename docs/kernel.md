@@ -21,6 +21,7 @@ RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进�
 [回归程序](../crates/tools/src/bin/smoke.rs) 合并三次启动的结果，核对 `NATIVE_CALLS` 里的每个调用号是否成功执行或取得规定的中断结果。它只统计走过的路径。信号、资源限制、调试接口、文件系统和进程模型仍有语义差异。以下各节记录实际能力和限制。
 
 - [进程表](../crates/kernel/src/process.rs) 允许 64 个槽位，每进程最多 32 个描述符。支持抢占调度、进程组和前台作业。fork、vfork、clone 和 clone3 共用[任务创建逻辑](../crates/kernel/src/process/spawn.rs)。每个线程独立保存栈、TLS、寄存器和信号掩码，按标志共享地址空间、文件描述符表、工作目录、信号处理方式及信号量撤销记录。vfork 调用者等到子进程成功执行新程序或退出后才返回。最后一个线程退出时才产生进程退出事件，[wait4 和 waitid](../crates/kernel/src/process/wait.rs) 共用状态记录。
+- [单核调度](../crates/kernel/src/system/sched.rs) 按策略和优先级选择就绪线程，区分 FIFO、RR、普通、批处理和空闲任务。支持设置调度参数、查询 CPU 亲和性和在派生时重置策略。[实时时钟](../crates/kernel/src/system/clock.rs) 的调整独立于单调时钟。定时中断仍按 100 Hz 产生。
 - [信号](../crates/kernel/src/signal.rs) 使用 64 位掩码、进程和线程待处理队列、备用栈及原生信号帧，保存通用与浮点寄存器。进程定时器按线程组累计，定向投递仍使用线程 ID。[POSIX 定时器](../crates/kernel/src/signal/posix.rs) 支持绝对和相对到期时间、线程投递和超限计数。[调试接口](../crates/kernel/src/debug.rs) 面向受控子进程，并处理长模式下的权限和描述符操作。
 - [futex](../crates/kernel/src/futex.rs) 支持等待、位集、批量唤醒、重排队、向量等待和线程退出时清理普通 robust list。共享映射按物理页代次和偏移识别锁，私有映射使用页表根和虚拟地址。实现依赖单核内核态串行执行，优先级继承锁暂未提供。
 - [System V IPC](../crates/kernel/src/ipc.rs) 通过独立系统调用提供信号量组、消息队列和共享内存。标识符含代次，进程退出时处理 SEM_UNDO。消息类型与共享内存地址使用完整的 64 位。控制块按原生 x86-64 布局传递，未实现全部控制命令与命名空间。
@@ -28,11 +29,11 @@ RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进�
 
 ## 内存和磁盘
 
-[四级页表](../crates/kernel/src/memory/tables.rs) 在 x86-64 的低半规范地址空间内按需分配，页长 4 KiB。用户地址从 64 KiB 开始，32 至 44 MiB 留给内核入口、代码和栈，用户栈的顶部在 `0x7fff_ff00_0000`。顶部保留 48 页栈，物理页池共 32 MiB。遍历时跳过空目录，解除显式映射后回收空表。fork 共享只读页，第一次私有写入触发复制。[显式映射](../crates/kernel/src/memory/mapping.rs) 支持匿名与文件页、共享和私有映射、保护变更及解除映射。专用交换盘共 8 MiB，第一个槽位保存位图及签名。
+[四级页表](../crates/kernel/src/memory/tables.rs) 在 x86-64 的低半规范地址空间内按需分配，页长 4 KiB。用户地址从 64 KiB 开始，32 至 44 MiB 留给内核入口、代码和栈，用户栈的顶部在 `0x7fff_ff00_0000`。顶部保留 48 页栈，物理页池共 32 MiB。遍历时跳过空目录，解除显式映射后回收空表。fork 共享只读页，第一次私有写入触发复制。[显式映射](../crates/kernel/src/memory/mapping.rs) 支持匿名与文件页、共享和私有映射、保护变更及解除映射。匿名私有映射默认在首次访问时分配物理页。每次映射最多 4 GiB，共享页和文件页在建立映射时填充。私有文件映射保留文件来源直到最后一页解除，以便丢弃修改后重读。支持[驻留查询、锁页、密封和访问建议](../crates/kernel/src/memory/mapping/control.rs)，以及[调整大小、移动和共享别名](../crates/kernel/src/memory/mapping/remap.rs)。专用交换盘共 8 MiB，第一个槽位保存位图及签名。
 
 [ext2 读写器](../crates/shared/src/fs.rs) 与镜像制作工具共享表示，采用[单块组布局](https://www.nongnu.org/ext2-doc/ext2.html)。根盘为 128 MiB，块长 4 KiB，共 4096 个 inode。启动时读取块位图以及已分配的块。写入时用脏位图跟踪变化，刷盘只提交改过的块。目录项用变长记录，文件支持直接块、一级和二级间接块、稀疏区间、截断、硬链接及符号链接。名称最多 255 字节，系统路径缓冲区为 512 字节。[用户扩展属性](../crates/shared/src/fs/xattr.rs) 在 inode 外使用独立 ext2 属性块，按名称排序。共享块修改时先复制，删除最后一个引用时回收。仅挂载受支持的几何布局。没有日志恢复和多块组支持。
 
-[按目录描述符访问文件](../crates/kernel/src/io/at.rs)的路径遍历支持 openat2 解析限制、符号链接、挂载点和根目录边界。文件信息可用 statx 或 fstat 读取。execveat 支持相对目录和空路径执行。sendfile、splice、tee、vmsplice 与 copy_file_range 通过[内核缓冲区](../crates/kernel/src/io/transfer.rs)传递数据。[文件锁](../crates/kernel/src/io/locks.rs) 分别维护整文件锁、进程记录锁和打开文件描述锁，支持阻塞等待及 /proc/locks 查询。事件等待使用 [poll、epoll、eventfd 和 timerfd](../crates/kernel/src/io/events.rs)。
+[按目录描述符访问文件](../crates/kernel/src/io/at.rs)的路径遍历支持 openat2 解析限制、符号链接、挂载点和根目录边界。文件信息可用 statx 或 fstat 读取。execveat 支持相对目录和空路径执行。sendfile、splice、tee、vmsplice 与 copy_file_range 通过[内核缓冲区](../crates/kernel/src/io/transfer.rs)传递数据。[文件锁](../crates/kernel/src/io/locks.rs) 分别维护整文件锁、进程记录锁和打开文件描述锁，支持阻塞等待及 /proc/locks 查询。创建匿名临时文件后可以用 linkat 发布，renameat2 支持原子交换目录项。[inotify](../crates/kernel/src/io/events/inotify.rs) 提供文件和目录监听、重命名配对、溢出通知和卸载事件。事件等待使用 [poll、epoll、eventfd 和 timerfd](../crates/kernel/src/io/events.rs)。
 
 [procfs](../crates/kernel/src/procfs.rs) 按读取时状态生成只读内容，提供 task、fd、fdinfo、maps、cmdline、environ、auxv、limits、exe、cwd 和 root 等条目。用 `cat /proc/self/status` 查看调用者，用 `cat /proc/meminfo` 观察内存或交换，用 `ls /proc/net` 查找网络表。
 

@@ -194,6 +194,8 @@ impl Space {
             loader: self.loader,
             layout: self.layout,
             heap: self.heap,
+            lock_future: self.lock_future,
+            lock_onfault: self.lock_onfault,
             brk: self.brk,
             library: self.library,
             ..Self::default()
@@ -222,7 +224,15 @@ impl Space {
             };
             for j in 0..SLOTS {
                 let mut pte = entry(pt, j);
-                if pte & ADDR == 0 {
+                if pte == 0 || pte & OMIT != 0 {
+                    continue;
+                }
+                if pte & (ZERO | WIPE) != 0 {
+                    let mut p = (pte & !(ADDR | LOCKED | SWAPPED | VALID | COW | PRIVATE)) | ZERO;
+                    if pte & COW != 0 {
+                        p |= WRITE;
+                    }
+                    set(dest, j, p);
                     continue;
                 }
                 if pte & WRITE != 0 && pte & mapping::SHARED == 0 {
@@ -234,7 +244,7 @@ impl Space {
                 } else {
                     *mem.count(pte & ADDR) += 1;
                 }
-                set(dest, j, pte);
+                set(dest, j, pte & !LOCKED);
             }
         }
         Ok(child)

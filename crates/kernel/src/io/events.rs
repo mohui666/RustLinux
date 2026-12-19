@@ -2,6 +2,7 @@
 //! description, not by a process's fd. dup and fork therefore share counters,
 //! timer expirations, and epoll interests until the last reference is closed.
 mod epoll;
+pub(crate) mod inotify;
 mod ready;
 use super::*;
 use epoll::Interests;
@@ -15,12 +16,14 @@ const TFD_TIMER_ABSTIME: usize = 1;
 enum Event {
     Counter { value: u64, semaphore: bool },
     Timer(Timer),
+    Inotify(usize),
     Epoll { cursor: usize },
 }
 
 pub(super) struct Events {
     objects: [Option<Event>; FILES],
     interests: Interests,
+    monitors: inotify::Monitors,
 }
 
 impl Events {
@@ -28,16 +31,21 @@ impl Events {
         Self {
             objects: [None; FILES],
             interests: Interests::new(),
+            monitors: inotify::Monitors::new(),
         }
     }
     pub(super) fn proc_name(&self, index: usize) -> Option<&'static str> {
         Some(match self.objects.get(index)?.as_ref()? {
             Event::Counter { .. } => "[eventfd]",
             Event::Timer(_) => "[timerfd]",
+            Event::Inotify(_) => "inotify",
             Event::Epoll { .. } => "[eventpoll]",
         })
     }
     pub(super) fn close(&mut self, index: usize) {
+        if let Some(Event::Inotify(slot)) = self.objects[index] {
+            self.monitors.close(slot);
+        }
         self.objects[index] = None;
         self.interests.close(index);
     }
@@ -99,6 +107,9 @@ impl Kernel<'_> {
     pub fn event_call(&mut self, op: usize, args: [usize; 6]) -> Result<usize> {
         let [a, b, c, d, ..] = args;
         match op {
+            INOTIFY_INIT | INOTIFY_INIT1 | INOTIFY_ADD_WATCH | INOTIFY_RM_WATCH => {
+                self.inotify_call(op, args)
+            }
             POLL | PPOLL | PSELECT6 | EPOLL_WAIT | EPOLL_PWAIT | EPOLL_PWAIT2 => {
                 self.event_wait(op, args)
             }
@@ -227,6 +238,9 @@ impl Kernel<'_> {
         count: usize,
         op: usize,
     ) -> Result<usize> {
+        if let Some(Event::Inotify(slot)) = self.files.events.objects[index] {
+            return self.inotify_io(slot, index, addr, count, op);
+        }
         if count < 8 {
             return Err(EINVAL);
         }
@@ -288,6 +302,7 @@ impl Kernel<'_> {
             }
             Event::Timer(timer) => Ok(u32::from(timer.pending(timer.now(self)?) != 0) * IN),
             Event::Epoll { .. } => self.epoll_ready(index),
+            Event::Inotify(slot) => Ok(self.files.events.monitors.ready(slot)),
         }
     }
 }

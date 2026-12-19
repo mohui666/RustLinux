@@ -429,6 +429,11 @@ fn main() -> io::Result<()> {
             "ok  flock / POSIX record locks / OFD locks\n",
             "ok  futex / waitv / bitsets / requeue / robust exit\n",
             "ok  POSIX timers / absolute time / overrun\n",
+            "ok  scheduling policies and preemption\n",
+            "ok  wall clock / nanosecond adjustment\n",
+            "ok  inotify / poll / rename pairs / overflow\n",
+            "ok  lazy memory / remap / lock / seal / advice\n",
+            "ok  temporary inodes / timestamps / exchange\n",
             "ok  native TLS / clocks / vector IO / descriptor flags\n"
         ),
     )?;

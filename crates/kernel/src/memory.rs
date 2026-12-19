@@ -3,6 +3,7 @@
 //! kernel's private identity mapping. Never dereference a user pointer.
 mod mapping;
 mod maps;
+mod origin;
 mod tables;
 use core::ptr;
 use shared::abi::*;
@@ -15,6 +16,13 @@ const VALID: usize = 1;
 const WRITE: usize = 2;
 const USER: usize = 4;
 const COW: usize = 1 << 9;
+// Non-present private anonymous entries keep permissions until first use.
+// The upper software bits are available without CR4.PKE or CR4.PKS.
+const ZERO: usize = 1 << 56;
+const LOCKED: usize = 1 << 57;
+const SEALED: usize = 1 << 58;
+const OMIT: usize = 1 << 59;
+const WIPE: usize = 1 << 60;
 // Never share a library page after it was privately modified.
 const PRIVATE: usize = 1 << 10;
 const NX: usize = 1 << 63;
@@ -31,6 +39,7 @@ pub enum Access {
 
 pub struct Memory {
     cache: mapping::Cache,
+    origins: origin::Origins,
     refs: [u16; COUNT],
     generation: [u32; COUNT],
     pub copies: usize,
@@ -42,6 +51,7 @@ impl Memory {
     pub const fn new() -> Self {
         Self {
             cache: mapping::Cache::new(),
+            origins: origin::Origins::new(),
             refs: [0; COUNT],
             generation: [0; COUNT],
             copies: 0,
@@ -83,6 +93,7 @@ impl Memory {
     fn release(&mut self, p: usize) {
         *self.count(p) -= 1;
         if *self.count(p) == 0 {
+            self.origins.release(p);
             self.free += 1;
         }
     }
@@ -107,6 +118,8 @@ pub struct Space {
     pub interp_name: crate::vfs::Name,
     pub loader: maps::Image,
     pub layout: [usize; 4],
+    pub lock_future: bool,
+    pub lock_onfault: bool,
     pub heap: usize,
     pub brk: usize,
     pub library: u16,
@@ -139,7 +152,10 @@ impl Space {
                 Access::Data => NX | WRITE,
                 Access::Code => 0,
             };
-        self.set_pte(i, mem.alloc()? | flags);
+        self.set_pte(
+            i,
+            mem.alloc()? | flags | if self.lock_future { LOCKED } else { 0 },
+        );
         Ok(())
     }
     pub fn resize(&mut self, mem: &mut Memory, end: usize) -> Result<usize> {
@@ -212,7 +228,7 @@ impl Space {
                 }
                 for page in range.start.max(base)..range.end.min(base + 512) {
                     let p = entry(pt, page - base);
-                    if p & mapping::MAPPED != 0
+                    if p & (mapping::MAPPED | LOCKED) != 0
                         || p & VALID == 0
                         || p & (WRITE | COW) == 0
                         || mem.references(p & ADDR) != 1
@@ -291,6 +307,12 @@ impl Space {
         let i = self.index(va)?;
         let p = self.pte(i);
         self.demand(va, p)?;
+        if p & ZERO != 0 {
+            if p & USER == 0 || err & 2 != 0 && p & WRITE == 0 || err & 16 != 0 && p & NX != 0 {
+                return Err(EFAULT);
+            }
+            return self.populate_zero(mem, i);
+        }
         if err & 1 == 0 && self.zero(va) {
             return self.map(mem, va, Access::Data);
         }
@@ -298,6 +320,13 @@ impl Space {
             return self.cow(mem, va);
         }
         Err(EFAULT)
+    }
+    fn populate_zero(&self, mem: &mut Memory, i: usize) -> Result<()> {
+        let p = self.pte(i);
+        if p & ZERO != 0 {
+            self.set_pte(i, (p & !ZERO) | VALID | mem.alloc()?);
+        }
+        Ok(())
     }
     pub fn cow(&mut self, mem: &mut Memory, va: usize) -> Result<()> {
         let i = self.index(va)?;
@@ -312,6 +341,7 @@ impl Space {
             unsafe {
                 ptr::copy_nonoverlapping(phys as *const u8, new as *mut u8, PAGE);
             }
+            mem.origins.duplicate(phys, new);
             mem.release(phys);
             mem.copies += 1;
             phys = new;
@@ -330,7 +360,7 @@ impl Space {
         if p == 0 && self.zero(addr) {
             return Ok((self.root, addr));
         }
-        if p & USER == 0 || p & (VALID | SWAPPED) == 0 {
+        if p & USER == 0 || p & (VALID | SWAPPED | ZERO) == 0 {
             return Err(EFAULT);
         }
         if !private && p & mapping::SHARED != 0 {
@@ -364,6 +394,12 @@ impl Space {
             if self.pte(i) == 0 && self.zero(addr) {
                 self.map(mem, addr, Access::Data)?;
             }
+            if self.pte(i) & ZERO != 0 {
+                if self.pte(i) & (USER | WRITE) != USER | WRITE {
+                    return Err(EFAULT);
+                }
+                self.populate_zero(mem, i)?;
+            }
             if self.pte(i) & WRITE == 0 {
                 self.cow(mem, addr)?;
             }
@@ -373,7 +409,8 @@ impl Space {
     pub fn read(&self, mut va: usize, mut out: &mut [u8]) -> Result<()> {
         while !out.is_empty() {
             let n = out.len().min(PAGE - va % PAGE);
-            if self.zero(va) && self.pte(self.index(va)?) == 0 {
+            let pte = self.pte(self.index(va)?);
+            if self.zero(va) && pte == 0 || pte & (USER | ZERO) == USER | ZERO {
                 out[..n].fill(0);
                 out = &mut out[n..];
                 va += n;

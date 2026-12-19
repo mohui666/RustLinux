@@ -182,7 +182,7 @@ impl Space {
         for (base, pt) in self.leaves() {
             for j in 0..512 {
                 let pte = entry(pt, j);
-                if pte & (VALID | SWAPPED) == 0 {
+                if pte & (VALID | SWAPPED | ZERO) == 0 {
                     continue;
                 }
                 let start = (base + j) * PAGE;
@@ -197,7 +197,7 @@ impl Space {
                 }
                 cursor = cursor.max(start + PAGE);
                 let (source, offset) = if pte & mapping::MAPPED != 0 {
-                    if pte & mapping::SHARED != 0
+                    if pte & VALID != 0
                         && let Some((node, offset, name)) = mem.mapped_file(pte & ADDR)
                     {
                         (Source::File(node, name), offset)

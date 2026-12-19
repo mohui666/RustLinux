@@ -1,5 +1,6 @@
 //! Single-group ext2 for the kernel and the host image builder. The two
 //! use the same 4 KiB block layout and variable-length directory records.
+mod entries;
 mod xattr;
 use crate::abi::*;
 

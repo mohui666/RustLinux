@@ -70,41 +70,49 @@ fn threads() -> io::Result<()> {
     for id in 1..=3 {
         let state = Arc::clone(&state);
         let start = Arc::clone(&start);
-        workers.push(
-            thread::Builder::new()
-                .name(format!("worker-{id}"))
-                .spawn(move || {
-                    SLOT.set(id);
-                    assert_eq!(std::process::id(), pid);
-                    start.wait();
-                    let (lock, condition) = &*state;
-                    let mut guard = condition
-                        .wait_while(lock.lock().unwrap(), |s| !s.0)
-                        .unwrap();
-                    guard.1 += 1;
-                    condition.notify_all();
-                    drop(guard);
-                    thread::yield_now();
-                    SLOT.get()
-                })?,
-        );
+        workers.push(thread::Builder::new().name(format!("worker-{id}")).spawn(
+            move || -> io::Result<usize> {
+                SLOT.set(id);
+                assert_eq!(std::process::id(), pid);
+                start.wait();
+                let (lock, condition) = &*state;
+                let mut guard = condition
+                    .wait_while(
+                        lock.lock()
+                            .map_err(|_| io::Error::other("worker lock poisoned"))?,
+                        |s| !s.0,
+                    )
+                    .map_err(|_| io::Error::other("condition lock poisoned"))?;
+                guard.1 += 1;
+                condition.notify_all();
+                drop(guard);
+                thread::yield_now();
+                Ok(SLOT.get())
+            },
+        )?);
     }
     start.wait();
     assert_eq!(SLOT.get(), 0);
     let (mutex, cond) = &*state;
-    let mut state = mutex.lock().unwrap();
+    let mut state = mutex
+        .lock()
+        .map_err(|_| io::Error::other("main lock poisoned"))?;
     state.0 = true;
     cond.notify_all();
     let (state, result) = cond
         .wait_timeout_while(state, Duration::from_secs(2), |x| x.1 != 3)
-        .unwrap();
+        .map_err(|_| io::Error::other("condition lock poisoned"))?;
     assert!(!result.timed_out());
     assert_eq!(state.1, 3);
     drop(state);
     let slots = workers
         .into_iter()
-        .map(|handle| handle.join().unwrap())
-        .collect::<Vec<_>>();
+        .map(|handle| {
+            handle
+                .join()
+                .map_err(|_| io::Error::other("worker panicked"))?
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     assert_eq!(slots, [1, 2, 3]);
     Ok(())
 }

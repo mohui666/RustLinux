@@ -232,6 +232,8 @@ impl Kernel<'_> {
             }
         }
         self.transfer_advance(b, moved)?;
+        self.notify_file(a.index, inotify::IN_ACCESS);
+        self.notify_file(b.index, inotify::IN_MODIFY);
         Ok(moved)
     }
     fn transfer_advance(&mut self, end: End, n: usize) -> Result<()> {

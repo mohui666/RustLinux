@@ -1,6 +1,8 @@
 //! Native x86-64 directory-relative operations and batched directory reads.
 mod xattr;
 use super::*;
+use crate::io::inotify::{IN_ATTRIB, IN_MODIFY, IN_OPEN};
+use crate::system::Credentials;
 use crate::vfs::{IN_ROOT, Location, Name};
 use shared::fs::LINK_MODE;
 
@@ -12,8 +14,18 @@ const NOCTTY: usize = 0o400;
 const LARGEFILE: usize = 0o100000;
 const SYNC_FLAGS: usize = 0o4010000;
 const PATH_FLAGS: usize = O_PATH | DIRECTORY | CLOEXEC | NOFOLLOW;
-const OPEN_FLAGS: usize =
-    3 | CREAT | EXCL | NOCTTY | TRUNC | APPEND | NONBLOCK | PATH_FLAGS | LARGEFILE | SYNC_FLAGS;
+const TMPFILE_BIT: usize = TMPFILE & !DIRECTORY;
+const OPEN_FLAGS: usize = 3
+    | CREAT
+    | TMPFILE_BIT
+    | EXCL
+    | NOCTTY
+    | TRUNC
+    | APPEND
+    | NONBLOCK
+    | PATH_FLAGS
+    | LARGEFILE
+    | SYNC_FLAGS;
 const UTIME_NOW: i64 = (1 << 30) - 1;
 const UTIME_OMIT: i64 = UTIME_NOW - 1;
 
@@ -23,6 +35,14 @@ fn validate_flags(flags: usize, allowed: usize) -> Result<()> {
     } else {
         Ok(())
     }
+}
+
+// Empty-path hard links require the opener's credentials or root. umask
+// affects creation modes, and unused supplementary slots do not identify a user.
+fn same_opener(a: &Credentials, b: &Credentials) -> bool {
+    (a.uid, a.euid, a.saved_uid) == (b.uid, b.euid, b.saved_uid)
+        && (a.gid, a.egid, a.saved_gid) == (b.gid, b.egid, b.saved_gid)
+        && a.groups[..a.count] == b.groups[..b.count]
 }
 
 // Syscall arguments declared as int can arrive zero- or sign-extended.
@@ -62,6 +82,31 @@ impl Kernel<'_> {
         Ok(n)
     }
 
+    fn resolve_named(
+        &self,
+        fd: usize,
+        path: &str,
+        flags: usize,
+        id: Credentials,
+    ) -> Result<(u16, Name)> {
+        if path.is_empty() {
+            if flags & AT_EMPTY_PATH == 0 {
+                return Err(ENOENT);
+            }
+            let name = if fd == AT_FDCWD {
+                Name::EMPTY
+            } else {
+                self.files.names[self.file(fd)?]
+            };
+            return Ok((self.empty_node(fd)?, name));
+        }
+        let start = self.base_at(fd, path, 0)?;
+        match self.locate(start, path, flags, 0, id, &mut [0; MAX_PATH])? {
+            Location::Found(n, name) => Ok((n, name)),
+            Location::Missing(_) => Err(ENOENT),
+        }
+    }
+
     /// Select the inode and the exact linked name in one walk. The ELF
     /// loader still checks execute permissions for the program and loader.
     pub fn exec_target(&self, fd: usize, path: &str, flags: usize) -> Result<(u16, Name)> {
@@ -88,12 +133,7 @@ impl Kernel<'_> {
             }
             (node, name)
         } else {
-            let start = self.base_at(fd, path, 0)?;
-            let id = self.tasks[self.current].id;
-            match self.locate(start, path, flags, 0, id, &mut [0; MAX_PATH])? {
-                Location::Found(node, name) => (node, name),
-                Location::Missing(_) => return Err(ENOENT),
-            }
+            self.resolve_named(fd, path, flags, self.tasks[self.current].id)?
         };
         match self.fs.meta(target.0)?.mode & 0xf000 {
             LINK_MODE if flags & AT_SYMLINK_NOFOLLOW != 0 => Err(ELOOP),
@@ -142,7 +182,11 @@ impl Kernel<'_> {
             flags
         };
         validate_flags(flags, OPEN_FLAGS)?;
-        if flags & 3 == 3 || flags & (DIRECTORY | CREAT) == DIRECTORY | CREAT {
+        let temporary = flags & TMPFILE_BIT != 0;
+        if flags & 3 == 3
+            || flags & (DIRECTORY | CREAT) == DIRECTORY | CREAT
+            || temporary && (flags & DIRECTORY == 0 || flags & 3 == RDONLY)
+        {
             return Err(EINVAL);
         }
         self.free_fd()?;
@@ -169,7 +213,12 @@ impl Kernel<'_> {
                 if flags & CREAT != 0 && kind == DIR {
                     return Err(EISDIR);
                 }
-                (n, false, name)
+                if temporary {
+                    let child = self.create_tmpfile(n, mode, flags & EXCL == 0)?;
+                    (child, true, Name::anonymous(n, child))
+                } else {
+                    (n, false, name)
+                }
             }
             Location::Missing(name) if flags & CREAT != 0 => (
                 self.create_child(name.parent, name.as_str()?, FILE | (mode as u16 & 0o7777))?,
@@ -178,9 +227,22 @@ impl Kernel<'_> {
             ),
             Location::Missing(..) => return Err(ENOENT),
         };
-        let fd = self.open_node(n, new, flags)?;
+        let fd = match self.open_node(n, new, flags) {
+            Ok(fd) => fd,
+            Err(error) => {
+                if temporary {
+                    self.fs.reclaim(n)?;
+                }
+                return Err(error);
+            }
+        };
         let index = self.file(fd)?;
         self.files.names[index] = name;
+        self.files.opened_by[index] = id;
+        if !new && flags & TRUNC != 0 {
+            self.notify_file(index, IN_MODIFY);
+        }
+        self.notify_file(index, IN_OPEN);
         Ok(fd)
     }
     pub fn proc_fd_label(
@@ -277,7 +339,7 @@ impl Kernel<'_> {
                 OPEN_FLAGS
             },
         )?;
-        if mode & !0o7777 != 0 || mode != 0 && flags & CREAT == 0 {
+        if mode & !0o7777 != 0 || mode != 0 && flags & (CREAT | TMPFILE_BIT) == 0 {
             return Err(EINVAL);
         }
         Ok([flags, mode, usize::from_le_bytes(words[2])])
@@ -297,7 +359,7 @@ impl Kernel<'_> {
         self.stat_data(Some(self.resolve_at(start, path, flags)?), 0)
     }
 
-    fn times_at(&mut self, n: u16, pointer: usize) -> Result<usize> {
+    fn times_at(&mut self, n: u16, name: Name, pointer: usize, micros: bool) -> Result<usize> {
         let now = self.now() as u32;
         let mut times = [(0i64, UTIME_NOW); 2];
         let task = &self.tasks[self.current];
@@ -307,7 +369,12 @@ impl Kernel<'_> {
             for (time, raw) in times.iter_mut().zip(bytes.as_chunks::<16>().0) {
                 let words = raw.as_chunks::<8>().0;
                 *time = (i64::from_le_bytes(words[0]), i64::from_le_bytes(words[1]));
-                if !matches!(time.1, UTIME_NOW | UTIME_OMIT | 0..=999_999_999) {
+                if micros {
+                    if !(0..1_000_000).contains(&time.1) {
+                        return Err(EINVAL);
+                    }
+                    time.1 *= 1000;
+                } else if !matches!(time.1, UTIME_NOW | UTIME_OMIT | 0..=999_999_999) {
                     return Err(EINVAL);
                 }
             }
@@ -331,6 +398,7 @@ impl Kernel<'_> {
         }
         meta.changed = now;
         self.fs.update(n, meta)?;
+        self.notify_named(n, Some(name), IN_ATTRIB);
         Ok(0)
     }
 
@@ -365,22 +433,14 @@ impl Kernel<'_> {
                 id.egid = id.gid;
             }
         }
-        let n = if path.is_empty() {
-            if flags & AT_EMPTY_PATH == 0 {
-                return Err(ENOENT);
-            }
-            self.empty_node(fd)?
-        } else {
-            let start = self.base_at(fd, path, 0)?;
-            self.resolve_as(start, path, flags, id)?
-        };
+        let (n, name) = self.resolve_named(fd, path, flags, id)?;
         match op {
-            FCHOWNAT => self.attributes(CHOWN, n, c, d),
+            FCHOWNAT => self.attributes(CHOWN, n, c, d, Some(name)),
             FCHMODAT | FCHMODAT2 => {
                 if self.fs.meta(n)?.mode & 0xf000 == LINK_MODE {
                     return Err(EOPNOTSUPP);
                 }
-                self.attributes(CHMOD, n, c, 0)
+                self.attributes(CHMOD, n, c, 0, Some(name))
             }
             FACCESSAT | FACCESSAT2 => {
                 let m = self.fs.meta(n)?;
@@ -391,7 +451,7 @@ impl Kernel<'_> {
                 Ok(0)
             }
             READLINKAT => self.readlink_node(n, c, d),
-            UTIMENSAT => self.times_at(n, c),
+            UTIMENSAT | FUTIMESAT | UTIMES => self.times_at(n, name, c, op != UTIMENSAT),
             _ => Err(ENOSYS),
         }
     }
@@ -416,10 +476,20 @@ impl Kernel<'_> {
                     return Err(ENOENT);
                 }
                 let t = &self.tasks[self.current];
-                if t.id.euid != 0 || t.root != shared::fs::ROOT {
+                let (node, name) = self.resolve_named(fd, old, flags, t.id)?;
+                if t.id.euid != 0
+                    && (fd == AT_FDCWD
+                        || !same_opener(&self.files.opened_by[self.file(fd)?], &t.id))
+                {
                     return Err(ENOENT);
                 }
-                self.empty_node(fd)?
+                if t.root != shared::fs::ROOT {
+                    if name.parent == 0 {
+                        return Err(ENOENT);
+                    }
+                    self.in_root(name.parent)?;
+                }
+                node
             } else {
                 let source = self.base_at(fd, old, 0)?;
                 let follow = if flags & AT_SYMLINK_FOLLOW != 0 {
@@ -435,7 +505,7 @@ impl Kernel<'_> {
         if flags & 2 != 0 && flags & 5 != 0 {
             return Err(EINVAL);
         }
-        if flags & !1 != 0 {
+        if flags & 4 != 0 {
             return Err(EOPNOTSUPP);
         }
         let source = self.base_at(fd, old, 0)?;
@@ -507,11 +577,27 @@ impl Kernel<'_> {
             return self.symlink_at(target, dir, name);
         }
         let fd = dirfd(a);
-        if op == UTIMENSAT && b == 0 {
-            if d != 0 || fd == AT_FDCWD {
+        if op == UTIMES {
+            let path = space.cstr(a, &mut first)?;
+            return self.at_metadata(op, AT_FDCWD, path, [b, 0, 0]);
+        }
+        if matches!(op, UTIMENSAT | FUTIMESAT) && b == 0 {
+            if op == UTIMENSAT && d != 0 {
                 return Err(EINVAL);
             }
-            return self.times_at(self.empty_node(fd)?, c);
+            if fd == AT_FDCWD {
+                return Err(EFAULT);
+            }
+            let index = self.file(fd)?;
+            if self.files.table[index].flags & O_PATH != 0 {
+                return Err(EBADF);
+            }
+            return self.times_at(
+                self.empty_node(fd)?,
+                self.files.names[index],
+                c,
+                op == FUTIMESAT,
+            );
         }
         let path = if b == 0
             && ((op == STATX && c & AT_EMPTY_PATH != 0)
@@ -568,9 +654,8 @@ impl Kernel<'_> {
                 self.remove_at(start, path, op)?;
                 Ok(0)
             }
-            FCHMODAT | FCHMODAT2 | FCHOWNAT | FACCESSAT | FACCESSAT2 | READLINKAT | UTIMENSAT => {
-                self.at_metadata(op, fd, path, [c, d, e])
-            }
+            FCHMODAT | FCHMODAT2 | FCHOWNAT | FACCESSAT | FACCESSAT2 | READLINKAT | UTIMENSAT
+            | FUTIMESAT => self.at_metadata(op, fd, path, [c, d, e]),
             _ => Err(ENOSYS),
         }
     }

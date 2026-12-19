@@ -31,6 +31,30 @@ impl Name {
         value.bytes[..name.len()].copy_from_slice(name.as_bytes());
         Ok(value)
     }
+    pub fn anonymous(parent: u16, node: u16) -> Self {
+        let mut name = Self {
+            parent,
+            deleted: true,
+            ..Self::EMPTY
+        };
+        let mut number = node & MASK;
+        let mut pos = 1;
+        name.bytes[0] = b'#';
+        loop {
+            name.bytes[pos] = b'0' + (number % 10) as u8;
+            pos += 1;
+            number /= 10;
+            if number == 0 {
+                break;
+            }
+        }
+        name.bytes[1..pos].reverse();
+        name.len = pos as u8;
+        name
+    }
+    pub fn is_deleted(&self) -> bool {
+        self.deleted
+    }
     fn bytes(&self) -> &[u8] {
         &self.bytes[..self.len as usize]
     }
@@ -53,15 +77,27 @@ impl Kernel<'_> {
         }
         Ok(out)
     }
-    pub(super) fn update_names(&mut self, dir: u16, name: &str, replacement: Option<Name>) {
+    fn tracked_names(&mut self) -> impl Iterator<Item = &mut Name> {
         let fds = self.files.names.iter_mut();
         let programs = self
             .tasks
             .iter_mut()
             .flat_map(|task| [&mut task.exe_name, &mut task.space.interp_name]);
-        for entry in fds
-            .chain(programs)
-            .chain(self.mem.mapping_names())
+        fds.chain(programs).chain(self.mem.mapping_names())
+    }
+    pub(super) fn exchange_names(&mut self, from: Name, to: Name) {
+        // Visit each stored name only once, even if both inodes are open.
+        for entry in self.tracked_names() {
+            if *entry == from {
+                *entry = to;
+            } else if *entry == to {
+                *entry = from;
+            }
+        }
+    }
+    pub(super) fn update_names(&mut self, dir: u16, name: &str, replacement: Option<Name>) {
+        for entry in self
+            .tracked_names()
             .filter(|entry| entry.matches(dir, name))
         {
             if let Some(new) = replacement {

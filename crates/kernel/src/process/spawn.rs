@@ -174,7 +174,9 @@ impl Kernel<'_> {
             }
         };
         self.next_pid = next_pid;
+        let (schedule, priority, counter) = parent.schedule.fork(parent.priority);
         let child = Task {
+            schedule,
             pid,
             tgid: if thread { parent.tgid } else { pid },
             ppid: if flags & (THREAD | PARENT) != 0 {
@@ -215,7 +217,7 @@ impl Kernel<'_> {
             },
             signals: parent.signals.fork(shared && flags & VFORK_FLAG == 0),
             session: parent.session,
-            priority: parent.priority,
+            priority,
             has_tty: parent.has_tty,
             channel: parent.channel,
             limits: parent.limits,
@@ -224,7 +226,7 @@ impl Kernel<'_> {
             fpu: parent.fpu,
             group: parent.group,
             state: State::Ready,
-            counter: parent.priority,
+            counter,
             name: parent.name,
             frame: Frame {
                 rax: 0,

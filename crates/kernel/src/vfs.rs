@@ -4,6 +4,7 @@ mod name;
 mod path;
 use crate::{
     disk,
+    io::inotify::{IN_ATTRIB, IN_CREATE, IN_DELETE},
     process::{Kernel, State},
     procfs,
 };
@@ -15,6 +16,7 @@ pub const RAM: u16 = 0x0101;
 pub const HD: u16 = 0xfe00;
 pub const MEDIA: u16 = 0xfe20;
 const MASK: u16 = 0x1fff;
+const LINK_WORDS: usize = MASK as usize / 64 + 1;
 static mut RAM_DISK: [u8; RAM_SIZE] = [0; RAM_SIZE];
 #[derive(Clone, Copy, Default)]
 struct Mount {
@@ -28,6 +30,8 @@ pub struct Vfs<'a> {
     proc_point: u16,
     disks: [Fs<'a>; 2],
     mounts: [Mount; 2],
+    // Only unlinked O_TMPFILE inodes without O_EXCL can gain a first link.
+    linkable: [[u64; LINK_WORDS]; 2],
 }
 fn volume(n: u16) -> usize {
     usize::from(n >> 13)
@@ -63,6 +67,7 @@ impl<'a> Vfs<'a> {
             proc_point: root.lookup(ROOT, "/proc").unwrap_or(0),
             disks: [root, Fs::format(ram)?],
             mounts: [Mount::default(); 2],
+            linkable: [[0; LINK_WORDS]; 2],
         })
     }
     fn touch(&mut self, n: u16, now: u32, modified: bool) -> Result<()> {
@@ -135,11 +140,26 @@ impl<'a> Vfs<'a> {
         self.writable(n)?;
         self.disks[volume(n)].write(n & MASK, pos, buf)
     }
+    pub fn may_publish(&self, n: u16) -> bool {
+        !procfs::virtual_node(n)
+            && self.linkable[volume(n)][usize::from(n & MASK) / 64] & (1 << (n % 64)) != 0
+    }
+    fn set_publish(&mut self, n: u16, allow: bool) {
+        let word = &mut self.linkable[volume(n)][usize::from(n & MASK) / 64];
+        let bit = 1 << (n % 64);
+        if allow {
+            *word |= bit;
+        } else {
+            *word &= !bit;
+        }
+    }
     pub fn reclaim(&mut self, n: u16) -> Result<()> {
         if procfs::virtual_node(n) {
             return Ok(());
         }
-        self.disks[volume(n)].reclaim(n & MASK)
+        self.disks[volume(n)].reclaim(n & MASK)?;
+        self.set_publish(n, false);
+        Ok(())
     }
     pub fn setup(&mut self) -> Result<()> {
         self.disks[0].validate()?;
@@ -259,6 +279,31 @@ impl Kernel<'_> {
         };
         let v = volume(d);
         let n = encode(v, self.fs.disks[v].create(d & MASK, name, mode)?);
+        self.init_metadata(n, device)?;
+        self.fs.touch(d, self.now() as u32, true)?;
+        // A symlink also needs its target stored before it becomes visible.
+        if mode & 0xf000 != LINK_MODE {
+            self.notify_entry(d, n, name, IN_CREATE);
+        }
+        Ok(n)
+    }
+    pub fn create_tmpfile(&mut self, dir: u16, mode: usize, linkable: bool) -> Result<u16> {
+        let id = self.tasks[self.current].id;
+        self.in_root(dir)?;
+        id.permit(self.fs.meta(dir)?, 3)?;
+        self.fs.writable(dir)?;
+        let v = volume(dir);
+        let mode = FILE | (mode as u16 & 0o7777 & !id.mask);
+        let n = encode(v, self.fs.disks[v].tmpfile(mode)?);
+        if let Err(error) = self.init_metadata(n, 0) {
+            self.fs.reclaim(n)?;
+            return Err(error);
+        }
+        self.fs.set_publish(n, linkable);
+        Ok(n)
+    }
+    fn init_metadata(&mut self, n: u16, device: u16) -> Result<()> {
+        let id = self.tasks[self.current].id;
         let mut m = self.fs.meta(n)?;
         m.uid = id.euid;
         m.gid = id.egid;
@@ -266,9 +311,7 @@ impl Kernel<'_> {
         m.device = device;
         m.accessed = m.time;
         m.changed = m.time;
-        self.fs.update(n, m)?;
-        self.fs.touch(d, m.time, true)?;
-        Ok(n)
+        self.fs.update(n, m)
     }
     pub fn symlink(&mut self, target: &str, new: &str) -> Result<usize> {
         self.symlink_at(target, self.tasks[self.current].cwd, new)
@@ -277,12 +320,15 @@ impl Kernel<'_> {
         if target.is_empty() {
             return Err(ENOENT);
         }
-        let n = self.create_at(dir, new, LINK_MODE | 0o777, 0)?;
+        let (parent, name) = self.parent_at(dir, new)?;
+        let n = self.insert_node(parent, name, LINK_MODE | 0o777, 0)?;
         let result = self.fs.write(n, 0, target.as_bytes());
         if result != Ok(target.len()) {
-            self.remove_at(dir, new, UNLINK)?;
+            self.fs.disks[volume(parent)].unlink(parent & MASK, name, Remove::File)?;
+            self.fs.reclaim(n)?;
             return Err(result.err().unwrap_or(ENOSPC));
         }
+        self.notify_entry(parent, n, name, IN_CREATE);
         Ok(0)
     }
     pub fn readlink(&mut self, path: &str, addr: usize, count: usize) -> Result<usize> {
@@ -313,16 +359,19 @@ impl Kernel<'_> {
     }
     pub fn link_at(&mut self, n: u16, dir: u16, new: &str) -> Result<usize> {
         let (d, name) = self.parent_at(dir, new)?;
-        if self.fs.meta(n)?.links == 0 {
+        if self.fs.meta(n)?.links == 0 && !self.fs.may_publish(n) {
             return Err(ENOENT);
         }
         if volume(d) != volume(n) {
             return Err(EXDEV);
         }
         self.fs.disks[volume(n)].link_inode(n & MASK, d & MASK, name)?;
+        self.fs.set_publish(n, false);
         let now = self.now() as u32;
         self.fs.touch(n, now, false)?;
         self.fs.touch(d, now, true)?;
+        self.notify_node(n, IN_ATTRIB);
+        self.notify_entry(d, n, name, IN_CREATE);
         Ok(0)
     }
     fn may_replace(&self, d: u16, n: u16) -> Result<()> {
@@ -348,19 +397,33 @@ impl Kernel<'_> {
         new: &str,
         flags: usize,
     ) -> Result<usize> {
-        let (src, from) = self.parent_at(old_dir, old)?;
-        let (dst, to) = self.parent_at(new_dir, new)?;
+        if old.is_empty() || new.is_empty() {
+            return Err(ENOENT);
+        }
+        let old_name = old.trim_end_matches('/');
+        let new_name = new.trim_end_matches('/');
+        if old_name.is_empty() || new_name.is_empty() {
+            return Err(EBUSY);
+        }
+        let (src, from) = self.parent_at(old_dir, old_name)?;
+        let (dst, to) = self.parent_at(new_dir, new_name)?;
         if volume(src) != volume(dst) {
             return Err(EXDEV);
         }
         let n = self.resolve_at(src, from, AT_SYMLINK_NOFOLLOW)?;
+        let exchange = flags & 2 != 0;
+        if (old.ends_with('/') || (new.ends_with('/') && !exchange)) && !self.fs.is_dir(n)? {
+            return Err(ENOTDIR);
+        }
         self.may_replace(src, n)?;
-        match self.resolve_at(dst, to, AT_SYMLINK_NOFOLLOW) {
+        let other = match self.resolve_at(dst, to, AT_SYMLINK_NOFOLLOW) {
             Ok(_) if flags & 1 != 0 => return Err(EEXIST),
+            Ok(m) if exchange && new.ends_with('/') && !self.fs.is_dir(m)? => return Err(ENOTDIR),
             Ok(m) if m == n => return Ok(0),
             Ok(m) => {
                 self.may_replace(dst, m)?;
-                if self.fs.is_dir(m)?
+                if !exchange
+                    && self.fs.is_dir(m)?
                     && self.tasks.iter().any(|t| {
                         !matches!(t.state, State::Free | State::Zombie(_))
                             && (t.root == m || t.cwd == m)
@@ -368,25 +431,46 @@ impl Kernel<'_> {
                 {
                     return Err(EBUSY);
                 }
+                Some(m)
             }
-            Err(ENOENT) => {}
+            Err(ENOENT) if !exchange => None,
             Err(e) => return Err(e),
-        }
+        };
+        let id = self.tasks[self.current].id;
         if src != dst && self.fs.is_dir(n)? {
-            self.tasks[self.current].id.permit(self.fs.meta(n)?, 2)?;
+            id.permit(self.fs.meta(n)?, 2)?;
         }
         let v = volume(src);
-        if let Some(index) = self.fs.disks[v].rename(src & MASK, from, dst & MASK, to)? {
-            let m = encode(v, index);
-            if self.unused(m) {
-                self.fs.reclaim(m)?;
+        let now = self.now() as u32;
+        let dest = Name::new(dst, to)?;
+        if exchange {
+            let m = other.ok_or(ENOENT)?;
+            if src != dst && self.fs.is_dir(m)? {
+                id.permit(self.fs.meta(m)?, 2)?;
+            }
+            let source = Name::new(src, from)?;
+            self.fs.disks[v].exchange(src & MASK, from, dst & MASK, to)?;
+            self.exchange_names(source, dest);
+            self.fs.touch(m, now, false)?;
+            self.notify_move((src, from), (dst, to), n, None);
+            self.notify_move((dst, to), (src, from), m, None);
+        } else {
+            let replaced = self.fs.disks[v]
+                .rename(src & MASK, from, dst & MASK, to)?
+                .map(|m| encode(v, m));
+            self.update_names(dst, to, None);
+            self.update_names(src, from, Some(dest));
+            self.notify_move((src, from), (dst, to), n, replaced);
+            if let Some(m) = replaced {
+                self.fs.touch(m, now, false)?;
+                if self.unused(m) {
+                    self.fs.reclaim(m)?;
+                }
             }
         }
-        self.update_names(dst, to, None);
-        self.update_names(src, from, Some(Name::new(dst, to)?));
-        let now = self.now() as u32;
-        for d in [src, dst] {
-            self.fs.touch(d, now, true)?;
+        self.fs.touch(src, now, true)?;
+        if src != dst {
+            self.fs.touch(dst, now, true)?;
         }
         self.fs.touch(n, now, false)?;
         Ok(0)
@@ -430,6 +514,7 @@ impl Kernel<'_> {
         let now = self.now() as u32;
         self.fs.touch(n, now, false)?;
         self.fs.touch(d, now, true)?;
+        self.notify_entry(d, n, name, IN_DELETE);
         if self.unused(n) {
             self.fs.reclaim(n)?;
         }
@@ -467,7 +552,8 @@ impl Kernel<'_> {
                     && (volume(t.cwd) == v
                         || volume(t.root) == v
                         || volume(t.exe) == v
-                        || volume(t.space.library) == v)
+                        || volume(t.space.library) == v
+                        || volume(t.space.interp) == v)
             }) || self.files.volume_busy(v)
                 || self.mem.mapped_volume(v)
             {
@@ -475,6 +561,7 @@ impl Kernel<'_> {
             }
             self.fs.sync()?;
             self.fs.mounts[v] = Mount::default();
+            self.notify_unmount(v);
         }
         Ok(0)
     }

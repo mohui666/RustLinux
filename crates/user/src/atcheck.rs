@@ -10,13 +10,13 @@ macro_rules! check {
         }
     };
 }
-fn p(name: &CStr) -> usize {
+pub(crate) fn p(name: &CStr) -> usize {
     name.as_ptr() as usize
 }
-fn at(n: usize, fd: usize, name: &CStr, c: usize, d: usize, e: usize) -> Result<usize> {
+pub(crate) fn at(n: usize, fd: usize, name: &CStr, c: usize, d: usize, e: usize) -> Result<usize> {
     cvt(syscall5(n, fd, p(name), c, d, e))
 }
-fn open_at(fd: usize, name: &CStr, flags: usize) -> Result<usize> {
+pub(crate) fn open_at(fd: usize, name: &CStr, flags: usize) -> Result<usize> {
     at(OPENAT, fd, name, flags, 0o600, 0)
 }
 fn how(fd: usize, name: &CStr, flags: usize, policy: usize) -> Result<usize> {
@@ -30,7 +30,7 @@ fn how(fd: usize, name: &CStr, flags: usize, policy: usize) -> Result<usize> {
         0,
     )
 }
-fn metadata(fd: usize, name: &CStr, flags: usize) -> Result<Stat> {
+pub(crate) fn metadata(fd: usize, name: &CStr, flags: usize) -> Result<Stat> {
     let mut stat = Stat::default();
     at(NEWFSTATAT, fd, name, (&raw mut stat) as usize, flags, 0)?;
     Ok(stat)
@@ -75,7 +75,7 @@ fn listing(dir: usize) -> Result<()> {
     close(proc)
 }
 
-fn target<'a>(dir: usize, path: &CStr, buf: &'a mut [u8]) -> Result<&'a [u8]> {
+pub(crate) fn target<'a>(dir: usize, path: &CStr, buf: &'a mut [u8]) -> Result<&'a [u8]> {
     let n = at(
         READLINKAT,
         dir,
@@ -86,7 +86,7 @@ fn target<'a>(dir: usize, path: &CStr, buf: &'a mut [u8]) -> Result<&'a [u8]> {
     )?;
     Ok(&buf[..n])
 }
-fn descriptor(fd: usize, name: &mut [u8; 3]) -> Result<&CStr> {
+pub(crate) fn descriptor(fd: usize, name: &mut [u8; 3]) -> Result<&CStr> {
     *name = [b'0' + (fd / 10) as u8, b'0' + (fd % 10) as u8, 0];
     CStr::from_bytes_with_nul(&name[usize::from(fd < 10)..]).map_err(|_| EIO)
 }

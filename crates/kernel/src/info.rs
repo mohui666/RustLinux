@@ -12,6 +12,9 @@ pub struct Machine {
     pub elapsed: usize,
     tick: usize,
     adjust: i64,
+    pub(crate) run_order: u64,
+    pub(crate) submicro: u16,
+    nano: bool,
     pub cad: bool,
     messages: [u8; LOG],
     end: usize,
@@ -26,6 +29,9 @@ impl Machine {
             elapsed: 0,
             tick: 1_000_000 / HZ,
             adjust: 0,
+            run_order: 0,
+            submicro: 0,
+            nano: false,
             cad: true,
             messages: [0; LOG],
             end: 0,
@@ -188,8 +194,8 @@ impl Kernel<'_> {
         Ok(0)
     }
     pub fn adjtimex(&mut self, addr: usize) -> Result<usize> {
-        let now = self.now();
-        let t = &mut self.tasks[self.current];
+        let i = self.current;
+        let t = &mut self.tasks[i];
         let mut data = [0u8; 208];
         t.space.read(addr, &mut data)?;
         t.space.check_write(&mut self.mem, addr, data.len())?;
@@ -198,24 +204,45 @@ impl Kernel<'_> {
         let offset = i64::from_le_bytes(input[1]);
         let tick = usize::from_le_bytes(input[11]);
         let old = self.machine.adjust;
-        if mode != 0 {
+        if !matches!(mode, 0 | 0xa001) {
             t.id.root()?;
-            match mode {
-                0x8001 => self.machine.adjust = offset,
-                0x4000 if (900_000 / HZ..=1_100_000 / HZ).contains(&tick) => {
-                    self.machine.tick = tick
+        }
+        match mode {
+            0 | 0xa001 => {}
+            0x8001 => self.machine.adjust = offset,
+            0x4000 if (900_000 / HZ..=1_100_000 / HZ).contains(&tick) => self.machine.tick = tick,
+            0x1000 | 0x2000 => self.machine.nano = mode == 0x2000,
+            0x100 | 0x1100 | 0x2100 => {
+                let nano = mode & 0x2000 != 0;
+                let sec = i64::from_le_bytes(input[9]);
+                let sub = i64::from_le_bytes(input[10]);
+                let scale = if nano { 1 } else { 1000 };
+                if !(0..1_000_000_000 / scale).contains(&sub) {
+                    return Err(EINVAL);
                 }
-                _ => return Err(EINVAL),
+                let next = i128::from(self.realtime_ns())
+                    + i128::from(sec) * 1_000_000_000
+                    + i128::from(sub * scale);
+                let next = usize::try_from(next).map_err(|_| EINVAL)?;
+                self.set_realtime(next / 1_000_000_000, next % 1_000_000_000)?;
+                if mode & 0x3000 != 0 {
+                    self.machine.nano = nano;
+                }
             }
+            _ => return Err(EINVAL),
         }
         data[4..].fill(0);
         data[8..16].copy_from_slice(&old.to_le_bytes());
+        if self.machine.nano {
+            data[40..44].copy_from_slice(&0x2000u32.to_le_bytes());
+        }
         data[56..64].copy_from_slice(&self.machine.tick.to_le_bytes());
-        data[72..80].copy_from_slice(&now.to_le_bytes());
-        let us = (self.machine.elapsed + self.micros) % 1_000_000;
-        data[80..88].copy_from_slice(&us.to_le_bytes());
+        data[72..80].copy_from_slice(&self.now().to_le_bytes());
+        let ns = self.realtime_ns() % 1_000_000_000;
+        let sub = if self.machine.nano { ns } else { ns / 1000 };
+        data[80..88].copy_from_slice(&sub.to_le_bytes());
         data[88..96].copy_from_slice(&self.machine.tick.to_le_bytes());
-        t.space.write(&mut self.mem, addr, &data)?;
+        self.tasks[i].space.write(&mut self.mem, addr, &data)?;
         Ok(0)
     }
     pub fn syslog(&mut self, kind: usize, p: usize, n: usize) -> Result<usize> {

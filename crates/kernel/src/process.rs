@@ -8,11 +8,7 @@ use crate::{
     io::Files,
     memory::{Memory, Space},
 };
-use shared::{
-    abi::*,
-    fs::ROOT,
-    sched::{Budget, choose},
-};
+use shared::{abi::*, fs::ROOT};
 
 pub const SLOTS: usize = 64;
 const PRIORITY: u16 = 20;
@@ -68,6 +64,7 @@ pub struct Task {
     pub batch: Option<crate::net::Batch>,
     pub sem_wait: Option<(usize, usize, bool)>,
     pub tty_wait: Option<(usize, usize)>,
+    pub schedule: shared::sched::Schedule,
     pub priority: u16,
     pub root: u16,
     pub signals: crate::signal::Signals,
@@ -224,6 +221,7 @@ impl Kernel<'_> {
         };
         let old = self.tasks[i].space.replace_library(&mut self.mem, n);
         if old != 0 && self.unused(old) {
+            self.notify_unlinked(old);
             self.fs.reclaim(old)?;
         }
         Ok(0)
@@ -251,18 +249,6 @@ impl Kernel<'_> {
                 .iter()
                 .any(|t| t.exe == n || t.space.library == n || t.space.interp == n)
     }
-    fn pick(&mut self) -> Option<usize> {
-        let mut budgets: [Budget; SLOTS] = core::array::from_fn(|i| Budget {
-            runnable: self.tasks[i].state == State::Ready,
-            counter: self.tasks[i].counter,
-            priority: self.tasks[i].priority,
-        });
-        let chosen = choose(&mut budgets)?;
-        for (t, b) in self.tasks.iter_mut().zip(budgets) {
-            t.counter = b.counter;
-        }
-        Some(chosen)
-    }
     fn tick(&mut self) -> Result<()> {
         self.ticks += 1;
         let runnable = self
@@ -286,8 +272,7 @@ impl Kernel<'_> {
     }
     fn run(&mut self) -> Result<()> {
         loop {
-            let t = &self.tasks[self.current];
-            if t.state != State::Ready || t.counter == 0 {
+            if self.should_pick() {
                 let Some(next) = self.pick() else {
                     arch::idle();
                     self.idle_ticks += 1;
@@ -517,9 +502,11 @@ impl Kernel<'_> {
         self.reap_mappings()?;
         self.ipc.collect(&mut self.mem);
         if old_interp != 0 && old_interp != old && self.unused(old_interp) {
+            self.notify_unlinked(old_interp);
             self.fs.reclaim(old_interp)?;
         }
         if old != n && self.unused(old) {
+            self.notify_unlinked(old);
             self.fs.reclaim(old)?;
         }
         Ok(0)
@@ -608,12 +595,15 @@ impl Kernel<'_> {
             self.ipc.exit(&mut self.mem, undo_id);
         }
         if self.unused(old) {
+            self.notify_unlinked(old);
             self.fs.reclaim(old)?;
         }
         if interp != 0 && interp != old && interp != library && self.unused(interp) {
+            self.notify_unlinked(interp);
             self.fs.reclaim(interp)?;
         }
         if library != 0 && library != old && self.unused(library) {
+            self.notify_unlinked(library);
             self.fs.reclaim(library)?;
         }
         for child in &mut self.tasks {

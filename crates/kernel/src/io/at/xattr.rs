@@ -88,7 +88,7 @@ impl Kernel<'_> {
             flags,
         })
     }
-    fn xattr_node(&self, req: &Request) -> Result<u16> {
+    fn xattr_node(&self, req: &Request) -> Result<(u16, Name)> {
         let mut bytes = [0; MAX_PATH];
         let path = if req.path == 0 && req.at & AT_EMPTY_PATH != 0 {
             ""
@@ -103,10 +103,8 @@ impl Kernel<'_> {
             if file.flags & O_PATH != 0 {
                 return Err(EBADF);
             }
-            return self.empty_node(req.fd);
         }
-        let start = self.base_at(req.fd, path, 0)?;
-        self.resolve_at(start, path, req.at)
+        self.resolve_named(req.fd, path, req.at, self.tasks[self.current].id)
     }
     fn xattr_key<'b>(&self, ptr: usize, out: &'b mut [u8; NAME + 1]) -> Result<&'b [u8]> {
         // A Linux xattr name is a byte string. Do not require UTF-8.
@@ -137,7 +135,7 @@ impl Kernel<'_> {
         } else {
             self.xattr_key(req.name, &mut key)?
         };
-        let node = self.xattr_node(&req)?;
+        let (node, entry) = self.xattr_node(&req)?;
         let writing = matches!(req.action, Action::Set | Action::Remove);
         if procfs::virtual_node(node) {
             return match req.action {
@@ -176,6 +174,7 @@ impl Kernel<'_> {
             };
             self.fs
                 .set_xattr(node, name, value, req.flags, self.now() as u32)?;
+            self.notify_named(node, Some(entry), IN_ATTRIB);
             return Ok(0);
         }
         let (disk, index) = self.fs.split(node);
