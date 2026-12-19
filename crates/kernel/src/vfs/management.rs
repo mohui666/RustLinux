@@ -52,9 +52,13 @@ impl Kernel<'_> {
     }
 
     pub fn check_mount_source(&mut self, path: &str) -> Result<()> {
-        let m = self.fs.meta(self.resolve(path)?)?;
+        let node = self.resolve(path)?;
+        let m = self.fs.meta(node)?;
         if m.mode & 0xf000 != BLK {
             return Err(ENOTBLK);
+        }
+        if self.fs.options(node).nodev() {
+            return Err(EACCES);
         }
         if index(m.device, self.fs.root_dev)? == 0 {
             return Err(EBUSY);
@@ -70,7 +74,7 @@ impl Kernel<'_> {
         &mut self,
         source: &str,
         point: Option<u16>,
-        readonly: bool,
+        flags: MountFlags,
         sb_readonly: bool,
     ) -> Result<u16> {
         self.reap_detached();
@@ -86,7 +90,7 @@ impl Kernel<'_> {
         }
         let mut mount = Mount {
             point: point.unwrap_or(0),
-            readonly,
+            flags,
             sb_readonly,
             id,
             ..Mount::default()
@@ -111,21 +115,20 @@ impl Kernel<'_> {
         Ok(0)
     }
 
-    pub fn set_mount_mode(&mut self, node: u16, readonly: bool, superblock: bool) -> Result<()> {
+    pub fn set_mount_mode(&mut self, node: u16, change: MountChange) -> Result<()> {
         self.fs.mount_root_id(node)?;
         let v = volume(node);
-        if readonly && self.fs.writable(node).is_ok() {
+        let (old, sb) = self.fs.mount_flags(node);
+        let (flags, sb) = change.apply(old, sb);
+        if (flags.readonly() || sb) && self.fs.writable(node).is_ok() {
             if self.files.volume_writers(v) || self.writable_volume(v) {
                 return Err(EBUSY);
             }
             self.fs.sync_volume(node)?;
         }
         let mount = &mut self.fs.mounts[v];
-        if superblock {
-            mount.sb_readonly = readonly;
-        } else {
-            mount.readonly = readonly;
-        }
+        mount.flags = flags;
+        mount.sb_readonly = sb;
         Ok(())
     }
 }

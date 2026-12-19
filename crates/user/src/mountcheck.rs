@@ -1,5 +1,5 @@
 //! Cross-check the same live mount in procfs, statx, fdinfo and fstatfs.
-use crate::atcheck::{at, descriptor, open_at, p, target};
+use crate::atcheck::{at, descriptor, metadata, open_at, p, target};
 use core::ffi::CStr;
 use user::*;
 
@@ -90,6 +90,70 @@ fn detached() -> Result<(usize, u64)> {
     Ok((fd, sx[18]))
 }
 
+fn change(tree: usize, set: u64, clear: u64) -> Result<usize> {
+    let attrs = [set, clear, 0, 0];
+    at(
+        MOUNT_SETATTR,
+        tree,
+        c"",
+        AT_EMPTY_PATH,
+        attrs.as_ptr() as usize,
+        32,
+    )
+}
+
+fn restrictions(tree: usize) -> Result<()> {
+    use crate::execatcheck::{capture, copy_image};
+    let file = open_at(tree, c"image", CREAT | EXCL | WRONLY)?;
+    copy_image("/bin/box", file)?;
+    cvt(syscall(FCHOWN, file, 44, 45))?;
+    cvt(syscall(FCHMOD, file, 0o6755, 0))?;
+    close(file)?;
+    let file = open_at(tree, c"image", RDONLY | CLOEXEC)?;
+    let argv = [p(c"id"), 0];
+    let env = [0usize];
+    let launch = || {
+        syscall5(
+            EXECVEAT,
+            file,
+            p(c""),
+            argv.as_ptr() as usize,
+            env.as_ptr() as usize,
+            AT_EMPTY_PATH,
+        )
+    };
+    let mut buf = [0; 64];
+    let n = capture(&mut buf, launch)?;
+    check!(&buf[..n] == b"uid=0 gid=0 euid=44 egid=45\n");
+
+    check!(change(tree, 0x10, 0) == Err(EINVAL));
+    change(tree, 0x20_001e, 0x70)?;
+    let mut info = [0u64; 15];
+    cvt(syscall(FSTATFS, tree, info.as_mut_ptr() as usize, 0))?;
+    check!(info[10] == 0x242e);
+    at(MKNODAT, tree, c"device", 0o20600, 0x103, 0)?;
+    check!(open_at(tree, c"device", RDONLY) == Err(EACCES));
+    cvt(syscall(SYMLINKAT, p(c"image"), tree, p(c"alias")))?;
+    check!(open_at(tree, c"alias", RDONLY) == Err(ELOOP));
+    check!(target(tree, c"alias", &mut buf)? == b"image");
+    let times = [100u64, 0, 101, 0];
+    at(UTIMENSAT, tree, c"image", times.as_ptr() as usize, 0, 0)?;
+    check!(read(file, &mut buf)? == buf.len() && metadata(file, c"", AT_EMPTY_PATH)?.atime == 100);
+    check!(at(FACCESSAT2, tree, c"image", 1, 0, 0) == Err(EACCES));
+    check!(launch() == EACCES && syscall6(MMAP, [0, PAGE, 5, 2, file, 0]) == EPERM);
+    let page = cvt(syscall6(MMAP, [0, PAGE, 0, 2, file, 0]))?;
+    check!(syscall(MPROTECT, page, PAGE, 5) == EACCES);
+    cvt(syscall(MUNMAP, page, PAGE, 0))?;
+    change(tree, 0, 8)?;
+    let n = capture(&mut buf, launch)?;
+    check!(&buf[..n] == b"uid=0 gid=0 euid=0 egid=0\n");
+    close(file)?;
+    for name in [c"image", c"device", c"alias"] {
+        at(UNLINKAT, tree, name, 0, 0, 0)?;
+    }
+    Ok(())
+}
+
 fn mount_api() -> Result<()> {
     let (first, old) = detached()?;
     close(first)?;
@@ -113,17 +177,8 @@ fn mount_api() -> Result<()> {
     at(UNLINKAT, tree, c"before", 0, 0, 0)?;
     close(attrs(OPEN_TREE_ATTR)?)?;
     check!(open_at(tree, c"blocked", CREAT | RDWR) == Err(EROFS));
-    let rw = [0u64, 1, 0, 0];
-    at(
-        MOUNT_SETATTR,
-        tree,
-        c"",
-        AT_EMPTY_PATH,
-        rw.as_ptr() as usize,
-        32,
-    )?;
-    let probe = open_at(tree, c".", TMPFILE | RDWR)?;
-    close(probe)?;
+    change(tree, 0, 1)?;
+    restrictions(tree)?;
     let pick = at(FSPICK, tree, c"", 8, 0, 0)?;
     cvt(syscall5(FSCONFIG, pick, 0, p(c"ro"), 0, 0))?;
     cvt(syscall5(FSCONFIG, pick, 7, 0, 0, 0))?;
@@ -162,7 +217,7 @@ pub fn run() -> Result<()> {
     let unique = mount_id(POINT, UNIQUE, true)?;
     mount_queries(id, unique)?;
     let mounts = contents(AT_FDCWD, c"/etc/mtab", &mut other)?;
-    check!(mounts.contains(r"/dev/ram /tmp/mount\040space\011\134x ext2 rw 0 0"));
+    check!(mounts.contains(r"/dev/ram /tmp/mount\040space\011\134x ext2 rw,relatime 0 0"));
     let info = contents(AT_FDCWD, c"/proc/self/mountinfo", &mut other)?;
     check!(info.contains("1 1 254:0 / / rw - ext2 /dev/vda rw\n"));
     check!(info.contains("2 1 0:255 / /proc ro - proc proc ro\n"));
@@ -170,7 +225,7 @@ pub fn run() -> Result<()> {
         .lines()
         .find(|line| line.ends_with(" - ext2 /dev/ram rw"))
         .ok_or(EIO)?;
-    check!(line.contains(r" 1 1:1 / /tmp/mount\040space\011\134x rw "));
+    check!(line.contains(r" 1 1:1 / /tmp/mount\040space\011\134x rw,relatime "));
     check!(line.split_whitespace().next().and_then(|v| v.parse().ok()) == Some(id));
     let dir = open_at(AT_FDCWD, POINT, DIRECTORY)?;
     descriptors(dir, id, false)?;
@@ -184,7 +239,7 @@ pub fn run() -> Result<()> {
     cvt(syscall(UMOUNT, p(POINT), 0, 0))?;
     check!(contents(AT_FDCWD, c"/proc/self/mounts", &mut other)? == baseline);
     check!(stat(&[32, unique, 3, 0, 0], &mut other) == Err(ENOENT));
-    mount(1)?;
+    mount(1 | 8)?;
     check!(mount_id(POINT, UNIQUE, true)? != unique);
     let dir = open_at(AT_FDCWD, POINT, DIRECTORY)?;
     descriptors(dir, mount_id(POINT, MNT_ID, true)?, true)?;
@@ -192,7 +247,7 @@ pub fn run() -> Result<()> {
     check!(open_at(dir, c".", TMPFILE | RDWR) == Err(EROFS));
     check!(
         contents(AT_FDCWD, c"/etc/mtab", &mut other)?
-            .contains(r"/dev/ram /tmp/mount\040space\011\134x ext2 ro 0 0")
+            .contains(r"/dev/ram /tmp/mount\040space\011\134x ext2 ro,noexec,relatime 0 0")
     );
     close(dir)?;
     cvt(syscall(UMOUNT, p(POINT), 0, 0))?;

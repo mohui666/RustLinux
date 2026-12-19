@@ -70,7 +70,7 @@ impl Tracker {
             .ok_or(ENOBUFS)?;
         *slot = Some(Entry {
             socket,
-            inbox: control::Inbox::new(),
+            inbox: control::Inbox::new(false),
             shut: 0,
             listening: false,
             peer: None,
@@ -96,6 +96,19 @@ impl Tracker {
     }
     pub(super) fn inbox(&mut self, socket: Socket) -> Option<&mut control::Inbox> {
         Some(&mut self.get_mut(socket).ok()?.inbox)
+    }
+    pub(super) fn passcred(&self, socket: Socket) -> bool {
+        self.get(socket).is_ok_and(|entry| entry.inbox.passcred)
+    }
+    pub(super) fn want_sender(&self, from: Handle, datagram: Option<Handle>) -> bool {
+        let Ok(sender) = self.get(Socket::Unix(from)) else {
+            return false;
+        };
+        sender.inbox.passcred
+            || match datagram.or(sender.peer) {
+                Some(peer) => self.passcred(Socket::Unix(peer)),
+                None => self.pending.iter().flatten().any(|p| p.client == from),
+            }
     }
     pub(super) fn receiving_end(
         &mut self,
@@ -178,6 +191,7 @@ impl Tracker {
         }
         let source = address::index(unix.name(client).map_err(errno)?);
         let server = self.get(Socket::Unix(listener))?.cred;
+        let passcred = self.passcred(Socket::Unix(listener));
         self.get_mut(Socket::Unix(client))?.cred = server;
         let slot = self
             .pending
@@ -187,7 +201,7 @@ impl Tracker {
         *slot = Some(Pending {
             listener,
             client,
-            inbox: control::Inbox::new(),
+            inbox: control::Inbox::new(passcred),
             source,
             cred,
         });

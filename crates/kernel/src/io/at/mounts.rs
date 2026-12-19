@@ -64,7 +64,7 @@ impl Record {
             self.put32(56, mount.id as u32);
             self.put32(60, mount.parent as u32);
             // The only namespace has private mounts and no propagation groups.
-            self.put64(64, u64::from(mount.readonly));
+            self.put64(64, mount.flags.bits());
             self.put64(72, 1 << 18);
         }
         if mask & MNT_NS_ID != 0 {

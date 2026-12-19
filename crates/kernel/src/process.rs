@@ -229,6 +229,9 @@ impl Kernel<'_> {
                 return Err(ENOEXEC);
             }
             self.tasks[i].id.permit(m, 4)?;
+            if self.fs.options(n).noexec() {
+                return Err(EACCES);
+            }
             n
         };
         let old = self.tasks[i].space.replace_library(&mut self.mem, n);
@@ -408,6 +411,9 @@ impl Kernel<'_> {
         let fd = fd as i32 as isize as usize;
         let mut args = Args::copy(&self.tasks[i].space, argv, env)?;
         let id = self.tasks[i].id;
+        if self.fs.options(n).noexec() {
+            return Err(EACCES);
+        }
         id.permit(self.fs.meta(n)?, 1)?;
         let mut line = [0u8; 1024];
         let len = self.fs.read(n, 0, &mut line)?;
@@ -432,6 +438,10 @@ impl Kernel<'_> {
             exe_name = self.file_name(self.tasks[i].cwd, exe, n)?;
         }
         let m = self.fs.meta(n)?;
+        let options = self.fs.options(n);
+        if options.noexec() {
+            return Err(EACCES);
+        }
         id.permit(m, 1)?;
         let random = self.entropy.seed()?;
         let seed =
@@ -442,6 +452,9 @@ impl Kernel<'_> {
             let loader = self.resolve(path)?;
             if self.fs.is_dir(loader)? {
                 return Err(EISDIR);
+            }
+            if self.fs.options(loader).noexec() {
+                return Err(EACCES);
             }
             id.permit(self.fs.meta(loader)?, 1)?;
             let name = self.file_name(self.tasks[i].cwd, path, loader)?;
@@ -462,7 +475,7 @@ impl Kernel<'_> {
             id,
             random: self.entropy.seed()?,
         };
-        if !self.tasks[i].trace.attached && !self.tasks[i].no_new_privs {
+        if !self.tasks[i].trace.attached && !self.tasks[i].no_new_privs && !options.nosuid() {
             if m.mode & 0o4000 != 0 {
                 start.id.euid = m.uid;
             }

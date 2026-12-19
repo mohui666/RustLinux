@@ -1,6 +1,7 @@
 //! Mapping operations work on the actual page tables, including swapped
 //! pages and unmaterialized anonymous memory. Pins are local to an mm and
 //! are dropped by fork without changing the parent's table.
+mod advice;
 use super::*;
 use core::ops::Range;
 
@@ -154,7 +155,9 @@ impl Kernel<'_> {
         let space = &mut self.tasks[self.current].space;
         match advice {
             0..=2 => Ok(()),
-            3 | 22 | 23 => {
+            3 | 20 | 21 => self.page_hint(self.current, range, advice),
+            25 => Err(EOPNOTSUPP),
+            22 | 23 => {
                 for j in range {
                     let p = space.pte(j);
                     if advice == 22 && p & USER == 0 || advice == 23 && p & (WRITE | COW) == 0 {

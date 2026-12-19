@@ -12,10 +12,10 @@ const RWF_NOAPPEND: usize = 0x20;
 pub(super) const RWF_NOSIGNAL: usize = 0x100;
 const SUPPORTED: usize =
     RWF_HIPRI | RWF_DSYNC | RWF_SYNC | RWF_NOWAIT | RWF_APPEND | RWF_NOAPPEND | RWF_NOSIGNAL;
-pub(super) const MAX_IOV: usize = 1024;
+pub(crate) const MAX_IOV: usize = 1024;
 const MAX_RW_COUNT: usize = (i32::MAX as usize) & !(PAGE - 1);
 
-pub(super) fn fields(raw: &[u8; 16]) -> (usize, usize) {
+pub(crate) fn fields(raw: &[u8; 16]) -> (usize, usize) {
     let words = raw.as_chunks::<8>().0;
     (
         usize::from_le_bytes(words[0]),
@@ -36,6 +36,18 @@ pub(super) fn vector_size(vectors: &[[u8; 16]]) -> Result<usize> {
 }
 
 impl Kernel<'_> {
+    // Import the entire LP64 descriptor list before a syscall can modify
+    // any of the user's memory or mappings. Preserve each original length.
+    pub(crate) fn import_iov(&self, ptr: usize, vectors: &mut [[u8; 16]]) -> Result<usize> {
+        if vectors.len() > MAX_IOV {
+            return Err(EINVAL);
+        }
+        self.tasks[self.current]
+            .space
+            .read(ptr, vectors.as_flattened_mut())?;
+        vector_size(vectors)
+    }
+
     pub fn vector_io(&mut self, op: usize, args: [usize; 6]) -> Result<usize> {
         let flags = if matches!(op, PREADV2 | PWRITEV2) {
             args[5] as u32 as usize
@@ -112,7 +124,8 @@ impl Kernel<'_> {
                 let mut v = [0; 16];
                 v[..8].copy_from_slice(&addr.to_le_bytes());
                 v[8..].copy_from_slice(&count.to_le_bytes());
-                self.transfer_vectors(index, &[v], writing, nosignal)
+                vector_size(&[v])
+                    .and_then(|n| self.transfer_vectors(index, &[v], n, writing, nosignal))
             }
             _ => self.scatter_gather(index, addr, count, writing, nosignal),
         };
@@ -144,24 +157,21 @@ impl Kernel<'_> {
         if count > MAX_IOV {
             return Err(EINVAL);
         }
-        let task = self.current;
         let mut storage = [[0; 16]; MAX_IOV];
         let vectors = &mut storage[..count];
-        self.tasks[task]
-            .space
-            .read(addr, vectors.as_flattened_mut())?;
-        self.transfer_vectors(index, vectors, writing, nosignal)
+        let bytes = self.import_iov(addr, vectors)?;
+        self.transfer_vectors(index, vectors, bytes, writing, nosignal)
     }
 
     fn transfer_vectors(
         &mut self,
         index: usize,
         vectors: &[[u8; 16]],
+        bytes: usize,
         writing: bool,
         nosignal: bool,
     ) -> Result<usize> {
         let task = self.current;
-        let bytes = vector_size(vectors)?;
         if bytes == 0 {
             return Ok(0);
         }

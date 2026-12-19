@@ -157,16 +157,8 @@ fn executable() -> Result<()> {
     add(fd, SHRINK)?;
     close(fd)?;
     let file = create(c"image", EXEC | ALLOW | 1)?;
-    let source = open("/bin/box", RDONLY)?;
-    let mut bytes = [0; PAGE];
-    loop {
-        let n = read(source, &mut bytes)?;
-        if n == 0 {
-            break;
-        }
-        write(file, &bytes[..n])?;
-    }
-    close(source)?;
+    crate::execatcheck::copy_image("/bin/box", file)?;
+    let mut bytes = [0; MAX_PATH];
     add(file, MODE)?;
     check!(get(file)? == MODE | WRITES | FUTURE | GROW | SHRINK);
     check!(syscall(FCHMOD, file, 0o666, 0) == EPERM && write(file, b"x") == Err(EPERM));

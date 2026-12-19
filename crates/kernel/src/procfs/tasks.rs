@@ -87,7 +87,7 @@ impl Kernel<'_> {
         }
         Err(EACCES)
     }
-    pub(super) fn inspect_task(&self, target: &Task) -> bool {
+    pub(crate) fn inspect_task(&self, target: &Task) -> bool {
         let caller = &self.tasks[self.current];
         if caller.root != target.root {
             return false;

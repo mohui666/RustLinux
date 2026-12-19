@@ -4,6 +4,7 @@
 
 use user::*;
 
+mod advisecheck;
 mod aio_check;
 mod atcheck;
 mod attrcheck;
@@ -27,6 +28,7 @@ mod numacheck;
 mod pathcheck;
 mod pidfdcheck;
 mod prctlcheck;
+mod processvmcheck;
 mod resourcecheck;
 mod rseqcheck;
 mod schedcheck;

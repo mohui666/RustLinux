@@ -210,7 +210,7 @@ impl Kernel<'_> {
             Kind::Disk(n) if procfs::virtual_node(n) => return Err(EROFS),
             Kind::Disk(n) => self.write_disk(n, b.pos, bytes, false)?,
             Kind::Device(_, 0x103 | 0x105) => n,
-            Kind::Socket(socket) => self.net.stream_write(socket, bytes)?,
+            Kind::Socket(socket) => self.stream_write(socket, bytes)?,
             Kind::Console | Kind::Terminal(_, _) => {
                 let flags = if nonblock { NONBLOCK } else { 0 };
                 self.write_tty(b.file.kind.channel(), flags, bytes)?

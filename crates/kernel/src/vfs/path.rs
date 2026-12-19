@@ -161,7 +161,10 @@ impl Kernel<'_> {
                 dir = node;
                 continue;
             }
-            if policy & NO_SYMLINKS != 0 || links >= LINK_LIMIT {
+            if policy & NO_SYMLINKS != 0
+                || links >= LINK_LIMIT
+                || self.fs.options(node).nosymfollow()
+            {
                 return Err(ELOOP);
             }
             links += 1;

@@ -37,6 +37,10 @@ pub(crate) fn output(
     script: bool,
     data: &mut [u8],
 ) -> Result<usize> {
+    capture(data, || execute(fd, path, flags, script))
+}
+
+pub(crate) fn capture(data: &mut [u8], launch: impl FnOnce() -> isize) -> Result<usize> {
     let mut pair = [0i32; 2];
     cvt(syscall(PIPE2, pair.as_mut_ptr() as usize, CLOEXEC, 0))?;
     let [r, w] = pair.map(|n| n as usize);
@@ -45,7 +49,7 @@ pub(crate) fn output(
         if syscall(DUP2, w, 1, 0) != 1 {
             exit(120);
         }
-        let result = execute(fd, path, flags, script);
+        let result = launch();
         error!("execveat returned {}\n", result);
         exit(121);
     }
@@ -93,20 +97,23 @@ pub fn mapped(action: &str) -> Result<()> {
     }
     Ok(())
 }
+pub(crate) fn copy_image(path: &str, dest: usize) -> Result<()> {
+    let input = open(path, RDONLY)?;
+    let mut buf = [0; 8192];
+    loop {
+        let n = read(input, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        write(dest, &buf[..n])?;
+    }
+    close(input)
+}
 fn released_images() -> Result<()> {
     for action in ["exit", "exec", "cloexec"] {
-        let input = open("/bin/kerneltest", RDONLY)?;
         let output = open(TEMP_IMAGE, WRONLY | CREAT | EXCL)?;
-        let mut buf = [0; 8192];
-        loop {
-            let n = read(input, &mut buf)?;
-            if n == 0 {
-                break;
-            }
-            write(output, &buf[..n])?;
-        }
+        copy_image("/bin/kerneltest", output)?;
         cvt(syscall(FCHMOD, output, 0o755, 0))?;
-        close(input)?;
         close(output)?;
         let pid = fork()?;
         if pid == 0 {

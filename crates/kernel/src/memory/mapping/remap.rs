@@ -82,6 +82,13 @@ impl Kernel<'_> {
         } else {
             None
         };
+        if growth != 0
+            && tail & NX == 0
+            && let Some((node, ..)) = backing
+            && self.fs.options(node).noexec()
+        {
+            return Err(EPERM);
+        }
         let lazy = tail & (SHARED | LOCKED) == 0 && backing.is_none();
         if !lazy && growth > COUNT {
             return Err(ENOMEM);

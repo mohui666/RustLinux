@@ -1,6 +1,7 @@
 //! Native file-descriptor mount API. Context state belongs to the open
 //! description, so dup, fork and descriptor passing share one transition.
 use super::*;
+use crate::vfs::{MountChange, MountFlags};
 
 const OPEN_CLONE: usize = 1;
 const RECURSIVE: usize = 0x8000;
@@ -10,11 +11,6 @@ const SET_STRING: u32 = 1;
 const CREATE: u32 = 6;
 const RECONFIGURE: u32 = 7;
 const CREATE_EXCL: u32 = 8;
-const ATTR_RO: u64 = 1;
-const ATTR_ATIME: u64 = 0x70;
-const ATTR_IDMAP: u64 = 1 << 20;
-const ATTR_KNOWN: u64 = 0xff | ATTR_IDMAP | (1 << 21);
-const PRIVATE: u64 = 1 << 18;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
@@ -144,7 +140,7 @@ impl Kernel<'_> {
                 }
                 self.in_root(root)?;
                 if let Some(ro) = ctx.readonly.take() {
-                    self.set_mount_mode(root, ro, true)?;
+                    self.set_mount_mode(root, MountChange::Superblock(ro))?;
                 }
             }
             _ => {
@@ -174,13 +170,7 @@ impl Kernel<'_> {
 
     fn fsmount(&mut self, fd: usize, flags: usize, attr: u64) -> Result<usize> {
         validate_flags(flags, 1)?;
-        if attr & !(ATTR_KNOWN & !ATTR_IDMAP) != 0 || !matches!(attr & ATTR_ATIME, 0 | 0x10 | 0x20)
-        {
-            return Err(EINVAL);
-        }
-        if attr & !ATTR_RO != 0 {
-            return Err(EOPNOTSUPP);
-        }
+        let attrs = MountFlags::new(attr)?;
         let (index, ctx) = self.context(fd)?;
         match ctx.phase {
             Phase::Ready => {}
@@ -190,12 +180,8 @@ impl Kernel<'_> {
         self.free_fd()?;
         self.files.available()?;
         let source = self.files.names[index];
-        let node = self.install_mount(
-            source.as_str()?,
-            None,
-            attr & ATTR_RO != 0,
-            ctx.readonly.unwrap_or(false),
-        )?;
+        let node =
+            self.install_mount(source.as_str()?, None, attrs, ctx.readonly.unwrap_or(false))?;
         let id = self.fs.mount_root_id(node)?;
         let mode = O_PATH | if flags == 1 { CLOEXEC } else { 0 };
         let result = self.finish_open(node, false, Name::EMPTY, mode);
@@ -210,7 +196,7 @@ impl Kernel<'_> {
         result
     }
 
-    fn mount_attributes(&self, ptr: usize, len: usize) -> Result<Option<bool>> {
+    fn mount_attributes(&self, ptr: usize, len: usize) -> Result<Option<MountChange>> {
         if len > PAGE {
             return Err(E2BIG);
         }
@@ -229,17 +215,7 @@ impl Kernel<'_> {
         let set = u64::from_le_bytes(fields[0]);
         let clear = u64::from_le_bytes(fields[1]);
         let propagation = u64::from_le_bytes(fields[2]);
-        if (set | clear) & !ATTR_KNOWN != 0
-            || clear & ATTR_ATIME != 0 && clear & ATTR_ATIME != ATTR_ATIME
-            || set & ATTR_ATIME != 0 && clear & ATTR_ATIME == 0
-            || !matches!(set & ATTR_ATIME, 0 | 0x10 | 0x20)
-        {
-            return Err(EINVAL);
-        }
-        if (set | clear) & !ATTR_RO != 0 || !matches!(propagation, 0 | PRIVATE) {
-            return Err(EOPNOTSUPP);
-        }
-        Ok(((set | clear) & ATTR_RO != 0).then_some(set & ATTR_RO != 0))
+        MountChange::parse(set, clear, propagation)
     }
 
     fn open_tree(
@@ -259,15 +235,15 @@ impl Kernel<'_> {
             return Err(EOPNOTSUPP);
         }
         let (node, name) = self.mount_target(fd, path, flags)?;
-        let ro = if attr != 0 {
+        let change = if attr != 0 {
             self.mount_attributes(attr, len)?
         } else {
             None
         };
         self.free_fd()?;
         self.files.available()?;
-        if let Some(ro) = ro {
-            self.set_mount_mode(node, ro, false)?;
+        if let Some(change) = change {
+            self.set_mount_mode(node, change)?;
         }
         self.finish_open(node, false, name, O_PATH | (flags & CLOEXEC))
     }
@@ -306,12 +282,12 @@ impl Kernel<'_> {
             FSMOUNT => self.fsmount(fd, b as u32 as usize, c as u32 as u64),
             MOUNT_SETATTR => {
                 validate_flags(flags, LOOKUP | RECURSIVE)?;
-                if let Some(ro) = self.mount_attributes(d, e)? {
+                if let Some(change) = self.mount_attributes(d, e)? {
                     let (node, _) = self.mount_target(a, b, flags)?;
                     if flags & RECURSIVE != 0 && node == shared::fs::ROOT {
                         return Err(EOPNOTSUPP);
                     }
-                    self.set_mount_mode(node, ro, false)?;
+                    self.set_mount_mode(node, change)?;
                 }
                 Ok(0)
             }

@@ -4,6 +4,7 @@ mod descriptors;
 mod events;
 pub(crate) use events::inotify;
 mod locks;
+mod process_vm;
 use descriptors::View;
 mod transfer;
 mod vector;
@@ -21,6 +22,7 @@ use shared::{
         NO_DUMP,
     },
 };
+pub(crate) use vector::{MAX_IOV, fields as iov_fields};
 
 fn clear_setid(meta: &mut Meta) {
     if meta.mode & 0xf000 == DIR {
@@ -160,6 +162,9 @@ impl Kernel<'_> {
         }
         let m = self.fs.meta(n)?;
         let kind = m.mode & 0xf000;
+        if !path_only && matches!(kind, CHAR | BLK) && self.fs.options(n).nodev() {
+            return Err(EACCES);
+        }
         if !new && !path_only {
             let need = [4, 2, 6, 0][flags & 3] | if flags & TRUNC != 0 { 2 } else { 0 };
             self.tasks[i].id.permit(m, need)?;
@@ -373,13 +378,7 @@ impl Kernel<'_> {
         let stamp = self.now() as u32;
         self.mem.flush_pages(&mut self.fs, Some(node), stamp)?;
         let size = self.fs.read(node, pos, out)?;
-        if self.fs.writable(node).is_ok() {
-            let mut meta = self.fs.meta(node)?;
-            if meta.flags & NO_ATIME == 0 {
-                meta.accessed = stamp;
-                self.fs.update(node, meta)?;
-            }
-        }
+        self.fs.access_time(node, stamp)?;
         Ok(size)
     }
     fn write_disk(&mut self, node: u16, pos: usize, buf: &[u8], append: bool) -> Result<usize> {
@@ -807,7 +806,7 @@ impl Kernel<'_> {
                 NAME
             },
             BLOCK,
-            0x20 | usize::from(self.fs.writable(n).is_err()),
+            self.fs.options(n).statfs(),
         ];
         for (dest, val) in data.as_chunks_mut::<8>().0.iter_mut().zip(fields) {
             dest.copy_from_slice(&val.to_le_bytes());

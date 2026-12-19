@@ -211,6 +211,17 @@ fn check_listener() -> Result<()> {
         socket_option(listener, SO_ACCEPTCONN)? == 0
             && socket_option(listener, SO_DOMAIN)? == AF_UNIX as i32,
     )?;
+    let yes = 1i32;
+    call(
+        SETSOCKOPT,
+        &[
+            listener,
+            SOL_SOCKET,
+            SO_PASSCRED,
+            (&raw const yes) as usize,
+            4,
+        ],
+    )?;
     listen(listener, 2)?;
     expect(socket_option(listener, SO_ACCEPTCONN)? == 1)?;
     expect(syscall5(ACCEPT4, listener, 0, 0, 0, 0) == EAGAIN)?;
@@ -220,6 +231,11 @@ fn check_listener() -> Result<()> {
         let result = socket(AF_UNIX, STREAM, 0).and_then(|first| {
             connect(first, addr)?;
             check_peer(first, parent)?;
+            // SO_PEERCRED remains the connection-time snapshot. The data
+            // sent after dropping privileges bears the new real IDs.
+            cvt(syscall(SETGID, 56, 0, 0))?;
+            cvt(syscall(SETUID, 78, 0, 0))?;
+            write(first, b"ab")?;
             close(first)
         });
         exit(usize::from(result.is_err()));
@@ -230,6 +246,30 @@ fn check_listener() -> Result<()> {
     expect(syscall5(ACCEPT4, listener, 0, 0, 1, 0) == EINVAL)?;
     let gone = cvt(syscall5(ACCEPT4, listener, 0, 0, 0, 0))?;
     check_peer(gone, child)?;
+    let pidfd = socket_option(gone, SO_PEERPIDFD)? as usize;
+    expect(syscall(FCNTL, pidfd, 1, 0) == 1 && ready_flags(pidfd)? & POLLHUP != 0)?;
+    close(pidfd)?;
+    expect(socket_option(gone, SO_PASSCRED)? == 1)?;
+    for expected in b"ab" {
+        let mut control = [0usize; 4];
+        let mut byte = 0u8;
+        let io = [(&raw mut byte) as usize, 1];
+        let mut msg = [
+            0,
+            0,
+            io.as_ptr() as usize,
+            1,
+            control.as_mut_ptr() as usize,
+            32,
+            0,
+        ];
+        expect(syscall(RECVMSG, gone, msg.as_mut_ptr() as usize, 0) == 1 && byte == *expected)?;
+        expect(
+            msg[5] == 32
+                && msg[6] == 0
+                && control == [28, SOL_SOCKET | 2 << 32, child | 78 << 32, 56],
+        )?;
+    }
     expect(ready_flags(gone)? == POLLIN | POLLRDHUP | POLLHUP)?;
     close(gone)?;
     let fd = cvt(syscall5(ACCEPT4, listener, 0, 0, CLOEXEC | NONBLOCK, 0))?;

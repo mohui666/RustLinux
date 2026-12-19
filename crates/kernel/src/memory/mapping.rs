@@ -391,7 +391,14 @@ impl Space {
         }
         result
     }
-    fn protect(&self, mem: &Memory, start: usize, size: usize, prot: usize) -> Result<()> {
+    fn protect(
+        &self,
+        mem: &Memory,
+        fs: &Vfs<'_>,
+        start: usize,
+        size: usize,
+        prot: usize,
+    ) -> Result<()> {
         if prot & !7 != 0 {
             return Err(EINVAL);
         }
@@ -403,6 +410,15 @@ impl Space {
             }
             if p & (VALID | SWAPPED | ZERO) == 0 {
                 return Err(ENOMEM);
+            }
+            // COW copies retain file provenance. Consult the current mount
+            // on both private and shared mappings, including PROT_NONE.
+            if prot & 4 != 0
+                && p & (MAPPED | VALID) == MAPPED | VALID
+                && let Some((node, ..)) = mem.mapped_file(p & ADDR)
+                && fs.options(node).noexec()
+            {
+                return Err(EACCES);
             }
             if p & READ_ONLY != 0 && prot & 2 != 0 {
                 return Err(EACCES);
@@ -479,7 +495,7 @@ impl Kernel<'_> {
             let space = &self.tasks[i].space;
             let range = space.bounds(a, b)?;
             space.convert_heap(&mut self.mem, range)?;
-            self.tasks[i].space.protect(&self.mem, a, b, c)?;
+            self.tasks[i].space.protect(&self.mem, &self.fs, a, b, c)?;
             return Ok(0);
         }
         if op == MUNMAP {
@@ -548,6 +564,9 @@ impl Kernel<'_> {
             }
             if mode & 3 == WRONLY || shared && prot & 2 != 0 && mode & 3 != RDWR {
                 return Err(EACCES);
+            }
+            if prot & 4 != 0 && self.fs.options(n).noexec() {
+                return Err(EPERM);
             }
             if shared && prot & 2 != 0 {
                 self.fs.allow_shared_write(n)?;
@@ -622,6 +641,9 @@ impl Kernel<'_> {
         }
         if fixed {
             self.reap_mappings()?;
+        }
+        if node != 0 {
+            self.fs.access_time(node, self.now() as u32)?;
         }
         Ok(addr)
     }

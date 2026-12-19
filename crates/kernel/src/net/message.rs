@@ -247,7 +247,7 @@ impl Kernel<'_> {
         } else {
             Some(self.net_addr(s, msg.name, msg.name_len, false)?)
         };
-        let transfer = self.outgoing_rights(s, msg.control, msg.control_len)?;
+        let transfer = self.outgoing_rights(s, to.as_ref(), msg.control, msg.control_len)?;
         let n = self.net.send(s, to, &buf[..used], transfer)?;
         if let Some((_, rights)) = transfer
             && (n > 0 || self.net.kind(s)? == DGRAM)
@@ -297,11 +297,10 @@ impl Kernel<'_> {
             }
         }
         let units = if stream { copied } else { 1 };
-        let (control_len, control_flags) = if msg.header != 0
-            && let Some(rights) = self.net.preview_rights(s, units)
-        {
-            self.receive_rights(
-                rights,
+        let (control_len, control_flags) = if msg.header != 0 {
+            self.receive_control(
+                s,
+                units,
                 msg.control,
                 msg.control_len,
                 msg.flags & MSG_CMSG_CLOEXEC != 0,
@@ -375,11 +374,12 @@ impl Kernel<'_> {
     }
 }
 
-impl Network {
+impl Kernel<'_> {
     pub(crate) fn stream_write(&mut self, socket: Socket, data: &[u8]) -> Result<usize> {
-        if self.kind(socket)? != STREAM {
+        if self.net.kind(socket)? != STREAM {
             return Err(EOPNOTSUPP);
         }
-        self.send(socket, None, data, None)
+        let transfer = self.outgoing_rights(socket, None, 0, 0)?;
+        self.net.send(socket, None, data, transfer)
     }
 }

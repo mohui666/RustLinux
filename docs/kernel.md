@@ -20,6 +20,7 @@ RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进�
 
 [回归程序](../crates/tools/src/bin/smoke.rs) 合并三次启动的结果，核对 `NATIVE_CALLS` 里的每个调用号是否成功执行。暂停与挂起等待信号时，按约定返回 EINTR 也计入。io_cancel 成功受理取消时返回 EINPROGRESS，测试还会读回对应完成事件并核对结果。它只统计走过的路径。信号、资源限制、调试接口、文件系统和进程模型仍有语义差异。以下各节记录实际能力和限制。
 
+- [跨进程向量读写](../crates/kernel/src/io/process_vm.rs) 在同一线程组或有跟踪权限的直接子进程间按页检查访问权限，保留写时复制和部分传输语义。[process_madvise](../crates/kernel/src/memory/mapping/control/advice.rs) 使用 pidfd 指定目标。跨地址空间需要检查对方身份并具备 SYS_NICE，可预取、标冷或换出页面。主动换出只处理独占、未锁定的私有匿名页。
 - [进程表](../crates/kernel/src/process.rs) 允许 64 个槽位，每进程最多 32 个描述符。支持抢占调度、进程组和前台作业。close_range 支持区间关闭、标记执行时关闭和分离共享表。unshare 可以分离文件描述符、文件系统上下文及信号量撤销记录。fork、vfork、clone 和 clone3 共用[任务创建逻辑](../crates/kernel/src/process/spawn.rs)。每个线程独立保存栈、TLS、寄存器和信号掩码，按标志共享地址空间、文件描述符表、工作目录、信号处理方式及信号量撤销记录。vfork 调用者等到子进程成功执行新程序或退出后才返回。最后一个线程退出时才产生进程退出事件，[wait4 和 waitid](../crates/kernel/src/process/wait.rs) 共用状态记录。[进程描述符](../crates/kernel/src/io/events/pidfd.rs) 标记特定进程或线程，可等待退出、发送信号和在权限允许时取得打开文件的引用。
 - [子进程接管](../crates/kernel/src/process/reparent.rs) 在创建线程退出后，优先选择同组存活线程，再向上寻找设置了 PR_SET_CHILD_SUBREAPER 的祖先进程，最后交给 PID 1。对已经退出的子进程也会重新投递通知并唤醒等待者。
 - [kcmp](../crates/kernel/src/debug/kcmp.rs) 对本进程和满足跟踪权限的直接子进程比较文件、地址空间、描述符表、目录上下文、信号处理表、信号量撤销记录以及 epoll 目标。尚无独立的 KCMP_IO 调度上下文。
@@ -47,7 +48,7 @@ RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进�
 
 [按目录描述符访问文件](../crates/kernel/src/io/at.rs)的路径遍历支持 openat2 解析限制、符号链接、挂载点和根目录边界。文件信息可用 statx 或 fstat 读取。[文件句柄](../crates/kernel/src/io/at/handles.rs) 按卷、inode 编号和持久化的代次区分已删除又复用的文件。execveat 支持相对目录和空路径执行。[向量读写](../crates/kernel/src/io/vector.rs) 支持 preadv、pwritev 和带标志的变体。sendfile、splice、tee、vmsplice 与 copy_file_range 通过[内核缓冲区](../crates/kernel/src/io/transfer.rs)传递数据。[文件锁](../crates/kernel/src/io/locks.rs) 分别维护整文件锁、进程记录锁和打开文件描述锁，支持阻塞等待及 /proc/locks 查询。创建匿名临时文件后可以用 linkat 发布，renameat2 支持原子交换目录项。[inotify](../crates/kernel/src/io/events/inotify.rs) 提供文件和目录监听、重命名配对、溢出通知和卸载事件。通过 [signalfd](../crates/kernel/src/signal/signalfd.rs) 可以按掩码读取当前任务的待处理信号。事件等待使用 [poll、epoll、eventfd 和 timerfd](../crates/kernel/src/io/events.rs)。
 
-[挂载接口](../crates/kernel/src/io/at/mount_api.rs) 使用文件描述符表示文件系统配置和挂载对象。fsopen、fsconfig、fsmount 与 move_mount 可以分步创建和挂接卷。在接入目录树之前，仍可相对挂载描述符查找文件。fspick 支持重新配置，open_tree 和 open_tree_attr 可获取挂载路径，mount_setattr 可切换只读状态。当前仍使用一个挂载命名空间，不支持任意子树克隆、共享传播或挂载身份映射。
+[挂载接口](../crates/kernel/src/io/at/mount_api.rs) 使用文件描述符表示文件系统配置和挂载对象。fsopen、fsconfig、fsmount 与 move_mount 可以分步创建和挂接卷。在接入目录树之前，仍可相对挂载描述符查找文件。fspick 支持重新配置，open_tree 和 open_tree_attr 可获取挂载路径，mount_setattr 支持只读、nosuid、nodev、noexec、nosymfollow 和访问时间策略。打开、路径解析、执行、映射及更改页权限时按挂载属性检查。当前仍使用一个挂载命名空间，不支持任意子树克隆、共享传播或挂载身份映射。
 
 [文件属性](../crates/kernel/src/io/at/attr.rs) 由 file_getattr、file_setattr 和两组 ioctl 共享。ext2 的 i_flags 持久保存不可变、仅追加、不转储和不更新访问时间四个标志。设置受保护标志时检查权限和现有的可写共享映射。写入、截断、重命名和删除会重新检查当前属性。
 
@@ -59,7 +60,7 @@ RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进�
 
 RustLinux 负责校验地址、描述符生命周期、阻塞唤醒、就绪通知、时钟和网卡。内核把 sendmsg、recvmsg 和批量收发的用户向量转换为协议栈的字节缓冲区，维护本地地址命名空间和对端身份。独立协议栈负责本地套接字、回环、ARP、IPv4、ICMP、UDP 和 TCP。内核分配 24 个网络槽和 16 个本地槽。TCP 支持监听、主动连接、重传与关闭，一个连接同一时间保留一个未确认段。使用静态 IPv4 地址，未实现 DHCP、IPv6、完整拥塞控制和发送端分片。
 
-[本地套接字传递文件](../crates/kernel/src/net/control.rs) 使用 SCM_RIGHTS。发送成功后，内核持有打开文件的引用。stream 以字节位置标记传递边界，datagram 以消息数标记，支持空数据报。接收时分配新描述符并共享文件偏移，可设置 MSG_CMSG_CLOEXEC。预读保留排队内容，控制区不足时返回 MSG_CTRUNC。全局最多有 64 条携带文件的记录。暂不允许传递本地套接字或 io_uring，避免嵌套引用形成环。
+[本地套接字传递文件](../crates/kernel/src/net/control.rs) 使用 SCM_RIGHTS。发送成功后，内核持有打开文件的引用。stream 以字节位置标记传递边界，datagram 以消息数标记，支持空数据报。接收时分配新描述符并共享文件偏移，可设置 MSG_CMSG_CLOEXEC。预读保留排队内容，控制区不足时返回 MSG_CTRUNC。SO_PASSCRED 可随消息接收发送时的进程身份，显式 SCM_CREDENTIALS 需通过权限检查。SO_PEERCRED 和 SO_PEERPIDFD 取连接建立时的对端身份和进程句柄。全局最多有 64 条控制消息记录。暂不允许传递本地套接字或 io_uring，避免嵌套引用形成环。
 
 [完整验收](guide.md#构建和验证) 同时覆盖用户态网络自测、宿主主动连接、客体主动连接和无网卡启动。图形回归通过 QMP 逐键输入、切换虚拟终端和点击窗口按钮，检查文字区恢复、关机标记及退出码。
 

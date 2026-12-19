@@ -15,6 +15,7 @@ const SWAPPED: usize = 1 << 11;
 const VALID: usize = 1;
 const WRITE: usize = 2;
 const USER: usize = 4;
+const ACCESSED: usize = 1 << 5;
 const COW: usize = 1 << 9;
 // Non-present private anonymous entries keep permissions until first use.
 // The upper software bits are available without CR4.PKE or CR4.PKS.
@@ -252,39 +253,54 @@ impl Space {
         }
         Ok(())
     }
+    // Both explicit PAGEOUT and memory pressure use the same swap format.
+    // Save the data before releasing the only live reference to this frame.
+    fn page_out(&self, mem: &mut Memory, page: usize, p: usize) -> Result<()> {
+        let slot = mem.swap.save(p & ADDR)?;
+        self.set_pte(page, (p & !(VALID | ADDR)) | SWAPPED | (slot * PAGE));
+        mem.release(p & ADDR);
+        Ok(())
+    }
     pub fn evict(&mut self, mem: &mut Memory) -> Result<bool> {
         if !mem.swap.active {
             return Ok(false);
         }
-        // Rotate through resident heap and data pages. Do not page out
-        // stack, shared mappings or file-backed pages.
-        let last = self.brk.div_ceil(PAGE);
-        let cursor = self.scan.min(last);
-        for range in [cursor..last, 0..cursor] {
+        // A second-chance scan prefers unreferenced pages, including those
+        // cooled by MADV_COLD. No advice survives replacement of the PTE.
+        // Never swap a stack, shared mapping or privately mapped file.
+        let end = STACK / PAGE;
+        let cursor = self.scan.min(end);
+        let mut fallback = None;
+        for range in [cursor..end, 0..cursor] {
             for (base, pt) in self.leaves() {
                 if base >= range.end {
                     break;
                 }
                 for page in range.start.max(base)..range.end.min(base + 512) {
                     let p = entry(pt, page - base);
-                    if p & (mapping::MAPPED | LOCKED) != 0
-                        || p & VALID == 0
+                    if p & (VALID | LOCKED | mapping::SHARED) != VALID
                         || p & (WRITE | COW) == 0
+                        || (p & mapping::MAPPED == 0 && page * PAGE >= self.brk)
                         || mem.references(p & ADDR) != 1
+                        || mem.origins.file(p & ADDR).is_some()
                     {
                         continue;
                     }
-                    let slot = mem.swap.save(p & ADDR)?;
-                    set(
-                        pt,
-                        page - base,
-                        (p & !(VALID | ADDR)) | SWAPPED | (slot * PAGE),
-                    );
-                    mem.release(p & ADDR);
+                    if p & ACCESSED != 0 {
+                        set(pt, page - base, p & !ACCESSED);
+                        fallback.get_or_insert((page, p & !ACCESSED));
+                        continue;
+                    }
+                    self.page_out(mem, page, p)?;
                     self.scan = page + 1;
                     return Ok(true);
                 }
             }
+        }
+        if let Some((page, p)) = fallback {
+            self.page_out(mem, page, p)?;
+            self.scan = page + 1;
+            return Ok(true);
         }
         Ok(false)
     }
@@ -415,10 +431,16 @@ impl Space {
         }
     }
     fn translate(&self, va: usize) -> Result<usize> {
-        let pte = self.pte(self.index(va)?);
+        let page = self.index(va)?;
+        let pte = self.pte(page);
         self.demand(va, pte)?;
         if pte & USER == 0 || pte & VALID == 0 {
             return Err(EFAULT);
+        }
+        // Kernel copyin/copyout uses the identity map, so the hardware
+        // does not update the corresponding user PTE for those accesses.
+        if pte & ACCESSED == 0 {
+            self.set_pte(page, pte | ACCESSED);
         }
         Ok((pte & ADDR) + va % PAGE)
     }

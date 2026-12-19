@@ -108,6 +108,8 @@ impl Kernel<'_> {
             }
             OPEN_TREE | MOVE_MOUNT | FSOPEN | FSCONFIG | FSMOUNT | FSPICK | MOUNT_SETATTR
             | OPEN_TREE_ATTR => self.mount_call(op, args),
+            PROCESS_VM_READV | PROCESS_VM_WRITEV => self.process_vm(op, args),
+            PROCESS_MADVISE => self.process_madvise(a, b, c, d, e),
             SECCOMP => self.seccomp(a, b, c),
             MEMFD_CREATE => self.memfd_create(a, b),
             IO_URING_SETUP | IO_URING_ENTER | IO_URING_REGISTER => self.uring_call(op, args),

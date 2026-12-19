@@ -457,6 +457,9 @@ impl Kernel<'_> {
             FACCESSAT | FACCESSAT2 => {
                 let m = self.fs.meta(n)?;
                 id.permit(m, c as u16)?;
+                if c & 1 != 0 && m.mode & 0xf000 == FILE && self.fs.options(n).noexec() {
+                    return Err(EACCES);
+                }
                 if c & 2 != 0 && matches!(m.mode & 0xf000, FILE | DIR) {
                     if m.flags & IMMUTABLE != 0 {
                         return Err(EACCES);
@@ -761,6 +764,9 @@ impl Kernel<'_> {
         self.tasks[self.current]
             .space
             .write(&mut self.mem, addr, &out[..used])?;
+        if used != 0 {
+            self.fs.access_time(n, self.now() as u32)?;
+        }
         self.files.table[idx].pos = pos;
         Ok(used)
     }

@@ -147,7 +147,25 @@ impl Network {
             )),
         }
     }
+    fn autobind(&mut self, h: Handle) -> Result<()> {
+        if self.tracker.passcred(Socket::Unix(h))
+            && self.unix.name(h).map_err(errno)? == Name::UNNAMED
+        {
+            let name = self.local_address(h, &[], true)?;
+            self.unix.bind(h, name).map_err(errno)?;
+            self.names.activate(name, h);
+        }
+        Ok(())
+    }
+
     fn option(&mut self, s: Socket, level: usize, opt: usize, value: Option<i32>) -> Result<i32> {
+        if level == SOL_SOCKET && opt == SO_PASSCRED && matches!(s, Socket::Unix(_)) {
+            let inbox = self.tracker.inbox(s).ok_or(EBADF)?;
+            if let Some(value) = value {
+                inbox.passcred = value != 0;
+            }
+            return Ok(i32::from(inbox.passcred));
+        }
         if let Some(v) = value {
             let Socket::Inet(h) = s else {
                 return Err(ENOPROTOOPT);
@@ -392,6 +410,7 @@ impl Kernel<'_> {
                         result
                     }
                     (Socket::Unix(h), Address::Unix(addr)) => {
+                        self.net.autobind(h)?;
                         let result = self.net.unix.connect(h, addr);
                         if result.is_ok() {
                             self.net.tracker.connect(
@@ -467,6 +486,24 @@ impl Kernel<'_> {
                 let mut word = [0; 4];
                 self.tasks[i].space.read(d, &mut word)?;
                 self.net.option(s, b, c, Some(i32::from_le_bytes(word)))?;
+                Ok(())
+            }
+            GETSOCKOPT if b == SOL_SOCKET && c == SO_PEERPIDFD => {
+                if self.output_room(d, e, 4)? < 4 {
+                    return Err(EINVAL);
+                }
+                let cred = self.net.tracker.peer_cred(s)?;
+                let pid = u32::from_le_bytes(cred.as_chunks::<4>().0[0]) as usize;
+                if pid == 0 {
+                    return Err(ENODATA);
+                }
+                // PIDs are never reused; a dead peer produces a stale pidfd.
+                let reservation = self.reserve_pidfd(d)?;
+                reservation.write(&mut self.tasks[i], &mut self.mem)?;
+                self.tasks[i]
+                    .space
+                    .write(&mut self.mem, e, &4u32.to_le_bytes())?;
+                reservation.install(self, pid, false);
                 Ok(())
             }
             GETSOCKOPT => {

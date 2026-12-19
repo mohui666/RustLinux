@@ -22,7 +22,7 @@ pub struct MountView<'a> {
     pub kind: &'static str,
     pub device: u16,
     pub magic: u64,
-    pub readonly: bool,
+    pub flags: MountFlags,
     pub sb_readonly: bool,
 }
 impl MountView<'_> {
@@ -48,15 +48,15 @@ impl Display for Path<'_> {
 }
 
 impl Vfs<'_> {
-    pub(super) fn mount_flags(&self, node: u16) -> (bool, bool) {
+    pub(super) fn mount_flags(&self, node: u16) -> (MountFlags, bool) {
         if procfs::virtual_node(node) {
-            return (true, true);
+            return (MountFlags::DEFAULT.with_superblock(true), true);
         }
         if memfd(node) {
-            return (false, false);
+            return (MountFlags::DEFAULT, false);
         }
         let mount = &self.mounts[volume(node)];
-        (mount.readonly, mount.sb_readonly)
+        (mount.flags, mount.sb_readonly)
     }
     pub fn mount_id(&self, device: u16) -> Option<u64> {
         match device {
@@ -85,7 +85,7 @@ impl Vfs<'_> {
             }
             let device = self.dev(root);
             let id = self.mount_id(device)?;
-            let (readonly, sb_readonly) = self.mount_flags(root);
+            let (flags, sb_readonly) = self.mount_flags(root);
             Some(MountView {
                 id,
                 parent: ROOT_ID,
@@ -94,7 +94,7 @@ impl Vfs<'_> {
                 kind,
                 device,
                 magic,
-                readonly,
+                flags,
                 sb_readonly,
             })
         }))
@@ -125,7 +125,7 @@ impl Kernel<'_> {
                 kind,
                 device: dev,
                 source,
-                readonly,
+                flags,
                 sb_readonly,
                 ..
             } = view;
@@ -137,11 +137,7 @@ impl Kernel<'_> {
             };
             let source = Path(source);
             let path = Path(core::str::from_utf8(&buf[..len]).map_err(|_| EIO)?);
-            let mode = if readonly || (!info && sb_readonly) {
-                "ro"
-            } else {
-                "rw"
-            };
+            let mode = flags.with_superblock(!info && sb_readonly);
             let sb_mode = if sb_readonly { "ro" } else { "rw" };
             if info {
                 let major = dev >> 8;
@@ -162,15 +158,10 @@ impl Kernel<'_> {
         let Some(target) = target else {
             return self.unmount(path, flags);
         };
-        const RDONLY: usize = 1;
-        const SILENT: usize = 1 << 15;
-        if flags & !(RDONLY | SILENT) != 0 {
-            return Err(EOPNOTSUPP);
-        }
+        let options = MountFlags::legacy(flags)?;
         self.check_mount_source(path)?;
         let point = self.resolve(target)?;
-        let readonly = flags & RDONLY != 0;
-        self.install_mount(path, Some(point), readonly, readonly)?;
+        self.install_mount(path, Some(point), options, options.readonly())?;
         Ok(0)
     }
 

@@ -71,6 +71,14 @@ impl Kernel<'_> {
         Ok((pid, flags & NONBLOCK != 0, flags & PIDFD_THREAD != 0))
     }
 
+    pub(crate) fn pidfd_task_target(&self, fd: usize) -> Result<(usize, bool)> {
+        match fd as i32 {
+            SELF_THREAD => Ok((self.tasks[self.current].pid, true)),
+            SELF_GROUP => Ok((self.tasks[self.current].tgid, false)),
+            _ => self.pidfd_target(fd).map(|(pid, _, thread)| (pid, thread)),
+        }
+    }
+
     pub(super) fn pidfd_call(&mut self, op: usize, [a, b, c, d, ..]: [usize; 6]) -> Result<usize> {
         match op {
             PIDFD_OPEN => {
@@ -118,14 +126,7 @@ impl Kernel<'_> {
                 if flags & !7 != 0 || flags.count_ones() > 1 {
                     return Err(EINVAL);
                 }
-                let (pid, thread) = match a as i32 {
-                    SELF_THREAD => (self.tasks[self.current].pid, true),
-                    SELF_GROUP => (self.tasks[self.current].tgid, false),
-                    _ => {
-                        let (pid, _, thread) = self.pidfd_target(a)?;
-                        (pid, thread)
-                    }
-                };
+                let (pid, thread) = self.pidfd_task_target(a)?;
                 self.pidfd_signal(pid, thread, b as u32 as usize, c, flags as usize)
             }
             _ => Err(ENOSYS),

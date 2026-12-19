@@ -4,6 +4,7 @@ mod handles;
 mod management;
 mod mounts;
 mod name;
+mod options;
 mod path;
 mod seals;
 use crate::{
@@ -15,6 +16,7 @@ use crate::{
 };
 pub use mounts::{MountView, UNIQUE_ID_BASE};
 pub use name::Name;
+pub use options::{MountChange, MountFlags};
 pub use path::{IN_ROOT, Location};
 use seals::ANON_DEVICE;
 pub use seals::memfd;
@@ -29,7 +31,7 @@ static mut RAM_DISK: [u8; RAM_SIZE] = [0; RAM_SIZE];
 #[derive(Clone, Copy)]
 struct Mount {
     point: u16,
-    readonly: bool,
+    flags: MountFlags,
     sb_readonly: bool,
     id: u64,
     source: [u8; MAX_PATH],
@@ -38,7 +40,7 @@ impl Default for Mount {
     fn default() -> Self {
         Self {
             point: 0,
-            readonly: false,
+            flags: MountFlags::DEFAULT,
             sb_readonly: false,
             id: 0,
             source: [0; MAX_PATH],
@@ -123,8 +125,11 @@ impl<'a> Vfs<'a> {
         (&self.disks[volume(n)], n & MASK)
     }
     pub fn writable(&self, n: u16) -> Result<()> {
-        let (mount, sb) = self.mount_flags(n);
-        if mount || sb { Err(EROFS) } else { Ok(()) }
+        if self.options(n).readonly() {
+            Err(EROFS)
+        } else {
+            Ok(())
+        }
     }
     // Opening an append-only file with O_APPEND and creating a new
     // directory entry both add data. Removal and replacement never do.
@@ -459,6 +464,7 @@ impl Kernel<'_> {
         self.tasks[self.current]
             .space
             .write(&mut self.mem, addr, &data[..len])?;
+        self.fs.access_time(n, self.now() as u32)?;
         Ok(len)
     }
     pub fn hard_link(&mut self, old: &str, new: &str) -> Result<usize> {
