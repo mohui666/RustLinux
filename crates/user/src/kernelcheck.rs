@@ -333,6 +333,10 @@ pub fn run() -> Result<()> {
     print!("ok  vectored positioned I/O\n");
     crate::capcheck::run()?;
     print!("ok  filesystem IDs / capabilities\n");
+    crate::mqcheck::run()?;
+    print!("ok  POSIX message queues\n");
+    crate::sparsecheck::run()?;
+    print!("ok  ext2 allocation / holes / zero ranges\n");
     crate::nativecheck::run()?;
     print!("ok  native TLS / clocks / vector IO / descriptor flags\n");
     Ok(())

@@ -70,7 +70,50 @@ fn script_path(fd: usize, path: &CStr, flags: usize, suffix: &str) -> Result<()>
     Ok(())
 }
 
+const TEMP_IMAGE: &str = "/tmp/.exec-mapping";
+
+// No parent descriptor pins this image. The last references are held by
+// the executable itself and by either its mapping or a CLOEXEC descriptor.
+pub fn mapped(action: &str) -> Result<()> {
+    let fd = open(TEMP_IMAGE, RDONLY | CLOEXEC)?;
+    path_call(UNLINK, TEMP_IMAGE, 0)?;
+    if action != "cloexec" {
+        cvt(syscall6(MMAP, [0, PAGE, 1, 2, fd, 0]))?;
+        close(fd)?;
+    }
+    if action != "exit" {
+        exec("/bin/cat", &["cat", "/dev/null"])?;
+        return Err(EIO);
+    }
+    Ok(())
+}
+fn released_images() -> Result<()> {
+    for action in ["exit", "exec", "cloexec"] {
+        let input = open("/bin/kerneltest", RDONLY)?;
+        let output = open(TEMP_IMAGE, WRONLY | CREAT | EXCL)?;
+        let mut buf = [0; 8192];
+        loop {
+            let n = read(input, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            write(output, &buf[..n])?;
+        }
+        cvt(syscall(FCHMOD, output, 0o755, 0))?;
+        close(input)?;
+        close(output)?;
+        let pid = fork()?;
+        if pid == 0 {
+            let _ = exec(TEMP_IMAGE, &["kerneltest", "mapped-exe", action]);
+            exit(120)
+        }
+        check!(wait(pid, 0)? == (pid, 0));
+        check!(open(TEMP_IMAGE, RDONLY) == Err(ENOENT));
+    }
+    Ok(())
+}
 pub fn run() -> Result<()> {
+    released_images()?;
     let bin = open("/bin", O_PATH | DIRECTORY | CLOEXEC)?;
     let file = open("/bin/echo", O_PATH | CLOEXEC)?;
     let mut data = [0; MAX_PATH];

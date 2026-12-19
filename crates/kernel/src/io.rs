@@ -229,6 +229,9 @@ impl Kernel<'_> {
         let file = &mut self.files.table[idx];
         file.refs -= 1;
         self.files
+            .events
+            .close_queue(idx, self.tasks[i].tgid, file.refs == 0, &mut self.mem);
+        self.files
             .locks
             .close(self.tasks[i].files_id, idx, file.kind, file.refs == 0);
         if file.refs == 0 {
@@ -592,6 +595,9 @@ impl Kernel<'_> {
     }
     pub fn seek(&mut self, fd: usize, delta: usize, origin: usize) -> Result<usize> {
         let idx = self.file(fd)?;
+        if matches!(origin, 3 | 4) {
+            return self.seek_sparse(idx, delta, origin == 3);
+        }
         let file = &mut self.files.table[idx];
         if file.flags & O_PATH != 0 {
             return Err(EBADF);
@@ -674,6 +680,11 @@ impl Kernel<'_> {
         tty.control(&mut self.tasks[self.current].space, &mut self.mem, req, ptr)
     }
     fn stat_data(&self, n: Option<u16>, fd: usize) -> Result<Stat> {
+        if n.is_none()
+            && let Some(stat) = self.files.events.queue_stat(self.file(fd)?)
+        {
+            return Ok(stat);
+        }
         let (n, m, len) = match n.map(Kind::Disk) {
             Some(k) => k,
             None => self.files.table[self.file(fd)?].kind,
@@ -690,8 +701,8 @@ impl Kernel<'_> {
             ino: (n & 0x1fff).into(),
             mode: m.mode.into(),
             nlink: m.links.into(),
-            uid: m.uid.into(),
-            gid: m.gid.into(),
+            uid: m.uid,
+            gid: m.gid,
             rdev: m.device.into(),
             size: len as i64,
             blksize: BLOCK as i64,
@@ -839,12 +850,12 @@ impl Kernel<'_> {
                 let uid = if b as u32 == u32::MAX {
                     m.uid
                 } else {
-                    u16::try_from(b as u32).map_err(|_| EINVAL)?
+                    b as u32
                 };
                 let gid = if c as u32 == u32::MAX {
                     m.gid
                 } else {
-                    u8::try_from(c as u32).map_err(|_| EINVAL)?
+                    c as u32
                 };
                 if id.fsuid != m.uid || uid != m.uid || (gid != m.gid && !id.in_group(gid)) {
                     id.require(caps::CHOWN)?;

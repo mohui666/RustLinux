@@ -318,51 +318,11 @@ fn coverage() -> io::Result<()> {
     );
     Ok(())
 }
-// The tools run inside the guest against a separate filesystem, never the
-// mounted root. Check their output and the exit status in the same shell.
-fn ext2_fixture() -> io::Result<Vec<u8>> {
-    use shared::fs::{FILE, Fs, RAM_SIZE, ROOT};
-    let mut img = vec![0; RAM_SIZE];
-    let disk_error = |e| io::Error::other(format!("ext2 test fixture ({e})"));
-    let mut volume = Fs::format(&mut img).map_err(disk_error)?;
-    let ino = volume
-        .create(ROOT, "sample", FILE | 0o644)
-        .map_err(disk_error)?;
-    volume
-        .write(ino, 0, b"RustLinux ext2 image\n")
-        .map_err(disk_error)?;
-    volume
-        .set_xattr(ino, b"user.rustlinux", Some(b"ext2-persist"), 0)
-        .map_err(disk_error)?;
-    Ok(img)
-}
-fn check_ext2_tools(g: &mut Guest) -> io::Result<()> {
-    let output =
-        g.command("/bin/busybox sh -c '/bin/e2fsck -fn /tmp/volume.img && echo fsck-ok'")?;
-    ensure!(
-        output.ends_with("fsck-ok\n")
-            && (1..=5).all(|p| output.contains(&format!("Pass {p}:")))
-            && !output.contains("missing mtab")
-            && !output.contains("ext2fs_check_if_mount"),
-        format!("e2fsck failed: {output}")
-    )?;
-    for (op, expected) in [
-        ("cat", "RustLinux ext2 image\n"),
-        ("ea_list", "user.rustlinux (12) = \"ext2-persist\"\n"),
-    ] {
-        let output = g.command(&format!("/bin/debugfs -R '{op} /sample' /tmp/volume.img"))?;
-        ensure!(
-            output.ends_with(expected),
-            format!("debugfs {op}: {output}")
-        )?;
-    }
-    g.verify_output("rm /tmp/volume.img", "")?;
-    println!("ok: dynamic e2fsck (five passes, exit 0) and debugfs (file and xattr)");
-    Ok(())
-}
-fn prepare_test_disk(probe: bool, alpine: Option<&std::path::Path>, e2fs: bool) -> io::Result<()> {
+#[path = "smoke/alpine.rs"]
+mod alpine;
+fn prepare_test_disk(probe: bool, fixtures: &alpine::Fixtures) -> io::Result<()> {
     use shared::fs::{FILE, Fs, ROOT};
-    if !probe && alpine.is_none() {
+    if !probe && fixtures.is_empty() {
         fs::copy(out("root.img"), out("test-root.img"))?;
         return Ok(());
     }
@@ -387,41 +347,13 @@ fn prepare_test_disk(probe: bool, alpine: Option<&std::path::Path>, e2fs: bool) 
             insert(&format!("/bin/{name}"), bytes)?;
         }
     }
-    if let Some(path) = alpine {
-        for (src, dst) in [
-            ("busybox.static", "/bin/busybox.static"),
-            ("busybox", "/bin/busybox"),
-            ("ld-musl-x86_64.so.1", "/lib/ld-musl-x86_64.so.1"),
-        ] {
-            insert(dst, fs::read(path.join(src))?)?;
-        }
-        if e2fs {
-            for name in ["e2fsck", "debugfs"] {
-                insert(&format!("/bin/{name}"), fs::read(path.join(name))?)?;
-            }
-            for name in [
-                "libblkid.so.1",
-                "libcom_err.so.2",
-                "libe2p.so.2",
-                "libeconf.so.0",
-                "libext2fs.so.2",
-                "libss.so.2",
-                "libuuid.so.1",
-            ] {
-                insert(&format!("/lib/{name}"), fs::read(path.join(name))?)?;
-            }
-            insert("/tmp/volume.img", ext2_fixture()?)?;
-        }
-    }
+    fixtures.install(insert)?;
     fs::write(out("test-root.img"), disk)
 }
 fn main() -> io::Result<()> {
     let probe = std::env::args().any(|s| s == "--linux-probe");
-    let alpine = std::env::var_os("RUSTLINUX_ALPINE").map(std::path::PathBuf::from);
-    let e2fs = alpine
-        .as_ref()
-        .is_some_and(|dir| dir.join("e2fsck").is_file());
-    prepare_test_disk(probe, alpine.as_deref(), e2fs)?;
+    let fixtures = alpine::Fixtures::from_env();
+    prepare_test_disk(probe, &fixtures)?;
     let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
         .local_addr()?
         .port();
@@ -440,19 +372,7 @@ fn main() -> io::Result<()> {
         }
         println!("ok: unmodified Linux Rust std programs (ET_EXEC, static PIE)");
     }
-    if alpine.is_some() {
-        g.verify_output("/bin/busybox.static echo static-ok", "static-ok\n")?;
-        g.verify_output("/bin/busybox echo dynamic-ok", "dynamic-ok\n")?;
-        g.verify_output(
-            "/bin/busybox sh -c 'echo hello | /bin/busybox wc -c'",
-            "6\n",
-        )?;
-        g.verify_output("/bin/busybox uname -m", "x86_64\n")?;
-        println!("ok: Alpine BusyBox, static PIE and dynamic PIE with musl PT_INTERP");
-        if e2fs {
-            check_ext2_tools(&mut g)?;
-        }
-    }
+    fixtures.check(&mut g)?;
     g.verify_output(
         "check",
         concat!(
@@ -504,6 +424,8 @@ fn main() -> io::Result<()> {
             "ok  unshare / close_range / timed System V wait\n",
             "ok  vectored positioned I/O\n",
             "ok  filesystem IDs / capabilities\n",
+            "ok  POSIX message queues\n",
+            "ok  ext2 allocation / holes / zero ranges\n",
             "ok  native TLS / clocks / vector IO / descriptor flags\n"
         ),
     )?;
@@ -648,6 +570,7 @@ fn main() -> io::Result<()> {
     g.shutdown()?;
     println!("ok: 72 successive execs without losing free frames; clean shutdown");
     let mut g = Guest::boot(2)?;
+    fixtures.after_reboot(&mut g)?;
     g.verify_output("kerneltest xattr-verify", "ok  ext2 user xattr persisted\n")?;
     println!("ok: ext2 user attributes persisted across reboot");
     local_network(&mut g)?;

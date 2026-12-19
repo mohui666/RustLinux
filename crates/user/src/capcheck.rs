@@ -95,9 +95,12 @@ fn filesystem() -> Result<()> {
     cvt(syscall(UMASK, 0, 0, 0))?;
     path_call(MKDIR, DIR, 0o777)?;
     prctl(1, 10, 0)?;
-    check(syscall(SETFSGID, 19, 0, 0) == 0 && syscall(SETFSUID, 37, 0, 0) == 0)?;
+    check(syscall(SETFSGID, 131091, 0, 0) == 0 && syscall(SETFSUID, 2147483685, 0, 0) == 0)?;
     check(syscall(GETEUID, 0, 0, 0) == 0 && syscall(GETEGID, 0, 0, 0) == 0)?;
-    check(syscall(SETFSUID, usize::MAX, 0, 0) == 37 && syscall(SETFSGID, usize::MAX, 0, 0) == 19)?;
+    check(
+        syscall(SETFSUID, usize::MAX, 0, 0) == 2147483685
+            && syscall(SETFSGID, usize::MAX, 0, 0) == 131091,
+    )?;
     let mut death = 1u32;
     prctl(2, (&raw mut death) as usize, 0)?;
     check(death == 0 && get(0)? == [FULL & !FS, FULL, 0])?;
@@ -107,7 +110,7 @@ fn filesystem() -> Result<()> {
     close(proc)?;
     let fields = &bytes[..n];
     check(status(fields, "CapEff:\t")? == FULL & !FS)?;
-    for line in ["Uid:\t0\t0\t0\t37\n", "Gid:\t0\t0\t0\t19\n"] {
+    for line in ["Uid:\t0\t0\t0\t2147483685\n", "Gid:\t0\t0\t0\t131091\n"] {
         check(
             fields
                 .windows(line.len())
@@ -118,10 +121,16 @@ fn filesystem() -> Result<()> {
     let fd = open(FILE, RDWR | CREAT | EXCL)?;
     let mut meta = Stat::default();
     cvt(syscall(FSTAT, fd, (&raw mut meta) as usize, 0))?;
-    check((meta.uid, meta.gid) == (37, 19) && syscall(FCHOWN, fd, 0, 0) == EPERM)?;
-    check(syscall(SETFSUID, 0, 0, 0) == 37 && syscall(SETFSGID, 0, 0, 0) == 19)?;
+    check((meta.uid, meta.gid) == (2147483685, 131091) && syscall(FCHOWN, fd, 0, 0) == EPERM)?;
+    check(syscall(SETFSUID, 0, 0, 0) == 2147483685 && syscall(SETFSGID, 0, 0, 0) == 131091)?;
     check(get(0)? == [FULL, FULL, 0])?;
+    cvt(syscall(FCHOWN, fd, 0xffff_fffe, 0x8000_0001))?;
+    cvt(syscall(FCHOWN, fd, usize::MAX, usize::MAX))?;
+    cvt(syscall(FSTAT, fd, (&raw mut meta) as usize, 0))?;
+    check((meta.uid, meta.gid) == (0xffff_fffe, 0x8000_0001))?;
     cvt(syscall(FCHOWN, fd, 0, 0))?;
+    cvt(syscall(FSTAT, fd, (&raw mut meta) as usize, 0))?;
+    check((meta.uid, meta.gid) == (0, 0))?;
     close(fd)?;
     path_call(UNLINK, FILE, 0)?;
     path_call(RMDIR, DIR, 0)?;

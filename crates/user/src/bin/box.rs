@@ -355,6 +355,9 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
         "ping" if args.len() == 1 => network::ping(args[0])?,
         "tcpecho" if args.len() == 1 => network::echo(args[0])?,
         "tcp" | "udp" => network::request(command, args)?,
+        "kerneltest" if args.first() == Some(&"mapped-exe") => {
+            execatcheck::mapped(args.get(1).copied().ok_or(EINVAL)?)?
+        }
         "kerneltest" if args == ["xattr-create"] => xattrcheck::run()?,
         "kerneltest" if args == ["xattr-verify"] => xattrcheck::verify()?,
         "kerneltest" => kernelcheck::run()?,
@@ -524,6 +527,8 @@ mod kernelcheck;
 mod lockcheck;
 #[path = "../mountcheck.rs"]
 mod mountcheck;
+#[path = "../mqcheck.rs"]
+mod mqcheck;
 #[path = "../nativecheck.rs"]
 mod nativecheck;
 #[path = "../network.rs"]
@@ -540,6 +545,8 @@ mod schedcheck;
 mod signalcheck;
 #[path = "../signalfdcheck.rs"]
 mod signalfdcheck;
+#[path = "../sparsecheck.rs"]
+mod sparsecheck;
 #[path = "../threadsignal.rs"]
 mod threadsignal;
 #[path = "../timercheck.rs"]

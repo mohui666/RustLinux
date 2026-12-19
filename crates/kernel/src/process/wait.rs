@@ -72,7 +72,7 @@ impl Event {
             cause,
             0,
             child.pid as i32,
-            i32::from(child.id.uid),
+            child.id.uid as i32,
             value,
         ];
         for (dst, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(fields) {

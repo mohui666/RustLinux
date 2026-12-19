@@ -25,10 +25,10 @@ struct Perm {
     used: bool,
     generation: u16,
     key: i32,
-    uid: u16,
-    gid: u16,
-    creator: u16,
-    group: u16,
+    uid: u32,
+    gid: u32,
+    creator: u32,
+    group: u32,
     mode: u16,
     created: u32,
 }
@@ -38,7 +38,7 @@ impl Perm {
             6
         } else if [self.group, self.gid]
             .iter()
-            .any(|g| *g == id.egid as u16 || id.groups[..id.count].contains(&u32::from(*g)))
+            .any(|g| *g == id.egid || id.groups[..id.count].contains(g))
         {
             3
         } else {
@@ -66,10 +66,10 @@ impl Perm {
             self.gid,
             self.creator,
             self.group,
-            self.mode,
-            self.generation,
+            u32::from(self.mode),
+            u32::from(self.generation),
         ]) {
-            dst.copy_from_slice(&u32::from(val).to_le_bytes());
+            dst.copy_from_slice(&val.to_le_bytes());
         }
         out
     }
@@ -78,9 +78,12 @@ impl Perm {
         let mut buf = [0u8; 24];
         t.space.read(addr, &mut buf)?;
         let w = buf.as_chunks::<4>().0;
-        let uid = u16::try_from(u32::from_le_bytes(w[1])).map_err(|_| EINVAL)?;
-        let gid = u16::try_from(u32::from_le_bytes(w[2])).map_err(|_| EINVAL)?;
-        if !t.id.has(caps::SYS_ADMIN) && (uid != t.id.euid || gid != t.id.egid as u16) {
+        let uid = u32::from_le_bytes(w[1]);
+        let gid = u32::from_le_bytes(w[2]);
+        if uid == u32::MAX || gid == u32::MAX {
+            return Err(EINVAL);
+        }
+        if !t.id.has(caps::SYS_ADMIN) && (uid != t.id.euid || gid != t.id.egid) {
             return Err(EPERM);
         }
         self.uid = uid;
@@ -143,9 +146,9 @@ impl<T: Copy + Default> Table<T> {
             generation,
             key: key as i32,
             uid: user.euid,
-            gid: user.egid.into(),
+            gid: user.egid,
             creator: user.euid,
-            group: user.egid.into(),
+            group: user.egid,
             mode: flags as u16 & 0o777,
             created: now,
         };
@@ -159,7 +162,7 @@ impl<T: Copy + Default> Table<T> {
 #[derive(Default, Clone, Copy)]
 struct Sem {
     values: [u16; SEMS],
-    pids: [u16; SEMS],
+    pids: [u32; SEMS],
     count: usize,
     changed: u32,
 }
@@ -283,7 +286,7 @@ impl Kernel<'_> {
                     }
                     let mut segment = Segment {
                         size: b,
-                        creator: t.pid as u32,
+                        creator: t.tgid as u32,
                         ..Segment::default()
                     };
                     self.mem
@@ -357,7 +360,7 @@ impl Kernel<'_> {
                 undo[index] -= delta;
             }
             next.values[index] = value as u16;
-            next.pids[index] = t.pid as u16;
+            next.pids[index] = t.tgid as u32;
         }
         if undo.iter().any(|&n| n != 0) {
             let entries = &mut self.ipc.undo;
@@ -461,6 +464,11 @@ impl Kernel<'_> {
                     }
                 }
                 s.values = values;
+                if cmd == 16 {
+                    s.pids[num] = t.tgid as u32;
+                } else {
+                    s.pids[..s.count].fill(t.tgid as u32);
+                }
                 o.perm.created = now;
             }
             _ => return Err(EINVAL),
@@ -498,7 +506,7 @@ impl Kernel<'_> {
                 slot.queue = id;
                 slot.order = self.ipc.sequence;
                 q.sent = now;
-                q.sender = t.pid as u32;
+                q.sender = t.tgid as u32;
             }
             MSGRCV => {
                 o.perm.access(t.id, 4)?;
@@ -530,7 +538,7 @@ impl Kernel<'_> {
                 t.space.write(&mut self.mem, dest + 8, &msg.data[..n])?;
                 msg.queue = 0;
                 q.received = now;
-                q.receiver = t.pid as u32;
+                q.receiver = t.tgid as u32;
                 return Ok(n);
             }
             MSGCTL => match p {
@@ -582,7 +590,7 @@ impl Kernel<'_> {
                 .find(|o| o.perm.used && o.data.frames[0] == frame)
                 .ok_or(EINVAL)?;
             t.space.detach(&mut self.mem, p, obj.data.pages())?;
-            obj.data.last = t.pid as u32;
+            obj.data.last = t.tgid as u32;
             obj.data.detached = now;
             self.ipc.collect(&mut self.mem);
             return Ok(0);
@@ -603,7 +611,7 @@ impl Kernel<'_> {
                 p
             };
             let address = t.space.attach(&mut self.mem, hint, seg.pages(), readonly)?;
-            seg.last = t.pid as u32;
+            seg.last = t.tgid as u32;
             seg.attached = now;
             return Ok(address);
         } else {

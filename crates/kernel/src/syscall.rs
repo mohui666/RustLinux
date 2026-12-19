@@ -149,7 +149,8 @@ impl Kernel<'_> {
             | OPENAT | MKDIRAT | MKNODAT | FCHOWNAT | NEWFSTATAT | UNLINKAT | RENAMEAT | LINKAT
             | SYMLINKAT | READLINKAT | FCHMODAT | FACCESSAT | UTIMES | FUTIMESAT | UTIMENSAT
             | RENAMEAT2 | STATX | OPENAT2 | FACCESSAT2 | FCHMODAT2 => self.at_call(op, args),
-            POLL | EPOLL_CREATE | EPOLL_WAIT | EPOLL_CTL | PSELECT6 | PPOLL | EPOLL_PWAIT
+            MQ_OPEN | MQ_UNLINK | MQ_TIMEDSEND | MQ_TIMEDRECEIVE | MQ_NOTIFY | MQ_GETSETATTR
+            | POLL | EPOLL_CREATE | EPOLL_WAIT | EPOLL_CTL | PSELECT6 | PPOLL | EPOLL_PWAIT
             | EVENTFD | EVENTFD2 | EPOLL_CREATE1 | EPOLL_PWAIT2 | TIMERFD_CREATE | INOTIFY_INIT
             | INOTIFY_ADD_WATCH | INOTIFY_RM_WATCH | INOTIFY_INIT1 | TIMERFD_SETTIME | SIGNALFD
             | SIGNALFD4 | TIMERFD_GETTIME => self.event_call(op, args),
@@ -241,6 +242,7 @@ impl Kernel<'_> {
             IOCTL => self.ioctl(a, b, c),
             CLOSE => self.close(i, a),
             LSEEK => self.seek(a, b, c),
+            FALLOCATE => self.fallocate(a, b, c, d),
             DUP => self.duplicate(a, None),
             DUP2 => self.duplicate(a, Some(b)),
             PIPE => self.pipe(a, 0),

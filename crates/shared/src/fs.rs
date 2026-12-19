@@ -1,6 +1,7 @@
 //! Single-group ext2 for the kernel and the host image builder. The two
 //! use the same 4 KiB block layout and variable-length directory records.
 mod entries;
+pub mod sparse;
 mod xattr;
 use crate::abi::*;
 
@@ -54,8 +55,8 @@ pub const FILE: u16 = 0o100000;
 
 #[derive(Clone, Copy, Default)]
 pub struct Meta {
-    pub uid: u16,
-    pub gid: u8,
+    pub uid: u32,
+    pub gid: u32,
     pub mode: u16,
     pub time: u32,
     pub accessed: u32,
@@ -292,8 +293,9 @@ impl<'a> Fs<'a> {
         let mode = self.u16(o);
         Ok(Meta {
             mode,
-            uid: self.u16(o + 2),
-            gid: u8::try_from(self.u16(o + 24)).map_err(|_| EIO)?,
+            // Linux keeps both high halves in the OS-specific inode tail.
+            uid: u32::from(self.u16(o + 2)) | (u32::from(self.u16(o + 120)) << 16),
+            gid: u32::from(self.u16(o + 24)) | (u32::from(self.u16(o + 122)) << 16),
             links: self.u16(o + 26),
             accessed: self.word(o + 8),
             changed: self.word(o + 12),
@@ -311,11 +313,13 @@ impl<'a> Fs<'a> {
             return Err(EINVAL);
         }
         self.put16(o, m.mode);
-        self.put16(o + 2, m.uid);
+        self.put16(o + 2, m.uid as u16);
         self.put32(o + 8, m.accessed);
         self.put32(o + 12, m.changed);
         self.put32(o + 16, m.time);
-        self.put16(o + 24, m.gid.into());
+        self.put16(o + 24, m.gid as u16);
+        self.put16(o + 120, (m.uid >> 16) as u16);
+        self.put16(o + 122, (m.gid >> 16) as u16);
         if matches!(m.mode & 0xf000, CHAR | BLK) {
             self.put16(o + 40, m.device);
         }

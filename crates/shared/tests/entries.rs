@@ -70,3 +70,38 @@ fn exchange_needs_no_free_data_blocks() -> Result<()> {
     assert_eq!(fs.counts()[1], 0);
     Ok(())
 }
+
+#[test]
+fn owner_ids_use_linux_ext2_high_words_and_survive_remount() -> Result<()> {
+    let mut disk = vec![0; RAM_SIZE];
+    let mut fs = Fs::format(&mut disk)?;
+    let n = fs.create(ROOT, "owner", FILE | 0o640)?;
+    let mut m = fs.meta(n)?;
+    m.uid = 0x1234_5678;
+    m.gid = 0x9abc_def0;
+    fs.update(n, m)?;
+    fs.set_xattr(n, b"user.note", Some(b"kept"), 0)?;
+    let mut inode = [0; 128];
+    let offset = TABLE + (usize::from(n) - 1) * inode.len();
+    assert_eq!(fs.raw_read(offset, &mut inode)?, inode.len());
+    assert_eq!(&inode[2..4], &[0x78, 0x56]);
+    assert_eq!(&inode[24..26], &[0xf0, 0xde]);
+    assert_eq!(&inode[120..124], &[0x34, 0x12, 0xbc, 0x9a]);
+    let mut fs = Fs::mount(&mut disk)?;
+    let mut saved = fs.meta(n)?;
+    assert_eq!((saved.uid, saved.gid), (m.uid, m.gid));
+    assert_eq!(fs.get_xattr(n, b"user.note")?, b"kept");
+    saved.uid = 8;
+    saved.gid = 9;
+    fs.update(n, saved)?;
+    fs.raw_read(offset, &mut inode)?;
+    assert_eq!(&inode[120..124], &[0; 4]);
+    let mut fs = Fs::mount(&mut disk)?;
+    assert_eq!((fs.meta(n)?.uid, fs.meta(n)?.gid), (8, 9));
+    fs.unlink(ROOT, "owner", Remove::File)?;
+    fs.reclaim(n)?;
+    let new = fs.create(ROOT, "new", FILE | 0o600)?;
+    assert_eq!(new, n);
+    assert_eq!((fs.meta(new)?.uid, fs.meta(new)?.gid), (0, 0));
+    Ok(())
+}

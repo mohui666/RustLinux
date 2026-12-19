@@ -62,6 +62,7 @@ pub struct Task {
     pub clear_tid: usize,
     pub delay: Option<crate::time::Delay>,
     pub batch: Option<crate::net::Batch>,
+    pub mq_receiver: Option<usize>,
     pub sem_until: Option<u64>,
     pub sem_wait: Option<(usize, usize, bool)>,
     pub tty_wait: Option<(usize, usize)>,
@@ -499,6 +500,17 @@ impl Kernel<'_> {
         let name = path.rsplit('/').next().unwrap_or("");
         let count = name.floor_char_boundary(t.name.len().min(name.len()));
         t.name[..count].copy_from_slice(&name.as_bytes()[..count]);
+        // Release old image references before close-on-exec and retiring
+        // mappings. If another kind of reference remains, its last release
+        // owns reclamation. An unlinked inode must only be freed once.
+        if old_interp != 0 && old_interp != old && self.unused(old_interp) {
+            self.notify_unlinked(old_interp);
+            self.fs.reclaim(old_interp)?;
+        }
+        if old != n && self.unused(old) {
+            self.notify_unlinked(old);
+            self.fs.reclaim(old)?;
+        }
         // Pin the new executable and interpreter before dropping the last
         // CLOEXEC reference to an unlinked executable opened by descriptor.
         for fd in 0..FD_COUNT {
@@ -508,14 +520,6 @@ impl Kernel<'_> {
         }
         self.reap_mappings()?;
         self.ipc.collect(&mut self.mem);
-        if old_interp != 0 && old_interp != old && self.unused(old_interp) {
-            self.notify_unlinked(old_interp);
-            self.fs.reclaim(old_interp)?;
-        }
-        if old != n && self.unused(old) {
-            self.notify_unlinked(old);
-            self.fs.reclaim(old)?;
-        }
         Ok(0)
     }
     // Every thread except the caller disappears on successful exec. A
@@ -594,7 +598,6 @@ impl Kernel<'_> {
         t.state = State::Zombie(status);
         let (tid, group, undo_id) = (t.pid, t.tgid, t.undo_id);
         let old = core::mem::take(&mut t.exe);
-        self.reap_mappings()?;
         self.release_vfork(tid);
         if self.tasks.iter().any(|t| t.alive() && t.undo_id == undo_id) {
             self.ipc.collect(&mut self.mem);
@@ -613,6 +616,7 @@ impl Kernel<'_> {
             self.notify_unlinked(library);
             self.fs.reclaim(library)?;
         }
+        self.reap_mappings()?;
         for child in &mut self.tasks {
             if child.creator == tid && child.alive() {
                 child.creator = 1;

@@ -241,6 +241,8 @@ impl Task {
                         | WRITEV
                         | PREADV2
                         | PWRITEV2
+                        | MQ_TIMEDSEND
+                        | MQ_TIMEDRECEIVE
                         | ACCEPT
                         | ACCEPT4
                         | RECVFROM
@@ -305,7 +307,7 @@ impl Kernel<'_> {
 
     // A timer reserves one realtime notification when it is created.
     // Count that reservation once, even while its signal is pending.
-    pub(super) fn queued_resources(&self, uid: u16) -> u64 {
+    pub(super) fn queued_resources(&self, uid: u32) -> u64 {
         self.tasks
             .iter()
             .filter(|t| t.alive() && t.id.uid == uid)
@@ -359,7 +361,34 @@ impl Kernel<'_> {
         Ok(())
     }
 
-    pub fn notify_exit(&mut self, ppid: usize, sig: usize, pid: usize, uid: u16, status: i32) {
+    pub fn notify_mqueue(&mut self, tgid: usize, sig: usize, value: u64) {
+        if !(1..=64).contains(&sig) {
+            return;
+        }
+        let Some(leader) = self
+            .tasks
+            .iter()
+            .position(|t| t.pid == tgid && t.tgid == tgid && t.state != State::Free)
+        else {
+            return;
+        };
+        let recipient = &self.tasks[leader];
+        if sig >= 32 && self.queued_resources(recipient.id.uid) >= recipient.limits[11][0] {
+            return;
+        }
+        let from = &self.tasks[self.current];
+        let info = Info {
+            code: -3, // SI_MESGQ
+            pid: from.tgid as u32,
+            uid: from.id.uid,
+            value: value as usize,
+            ..Info::default()
+        };
+        self.group_job_control(leader, sig);
+        let _ = self.post_process(leader, sig, info);
+    }
+
+    pub fn notify_exit(&mut self, ppid: usize, sig: usize, pid: usize, uid: u32, status: i32) {
         // Wait status contains either an exit code in the high byte or
         // the fatal signal in the low seven bits.
         let (code, value) = if status & 0x7f == 0 {
@@ -377,7 +406,7 @@ impl Kernel<'_> {
         ppid: usize,
         sig: usize,
         pid: usize,
-        uid: u16,
+        uid: u32,
         code: i32,
         value: usize,
     ) {
@@ -397,7 +426,7 @@ impl Kernel<'_> {
         }
         let mut info = Info {
             pid: pid as u32,
-            uid: uid.into(),
+            uid,
             code,
             value,
             ..Info::default()
@@ -492,7 +521,7 @@ impl Kernel<'_> {
         let sender = from.id;
         let mut info = Info {
             pid: tgid as u32,
-            uid: sender.uid.into(),
+            uid: sender.uid,
             code: if directed { -6 } else { 0 },
             ..Info::default()
         };

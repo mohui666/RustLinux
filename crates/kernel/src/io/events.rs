@@ -4,6 +4,7 @@
 mod epoll;
 mod fdinfo;
 pub(crate) mod inotify;
+mod mqueue;
 mod ready;
 use super::*;
 use epoll::Interests;
@@ -18,6 +19,7 @@ enum Event {
     Counter { value: u64, semaphore: bool },
     Timer(Timer),
     Inotify(usize),
+    Queue(usize),
     Signal { mask: u64 },
     Epoll { cursor: usize },
 }
@@ -26,6 +28,7 @@ pub(super) struct Events {
     objects: [Option<Event>; FILES],
     interests: Interests,
     monitors: inotify::Monitors,
+    queues: mqueue::Queues,
 }
 
 impl Events {
@@ -34,13 +37,15 @@ impl Events {
             objects: [None; FILES],
             interests: Interests::new(),
             monitors: inotify::Monitors::new(),
+            queues: mqueue::Queues::new(),
         }
     }
-    pub(super) fn proc_name(&self, index: usize) -> Option<&'static str> {
+    fn proc_name(&self, index: usize) -> Option<&'static str> {
         Some(match self.objects.get(index)?.as_ref()? {
             Event::Counter { .. } => "[eventfd]",
             Event::Timer(_) => "[timerfd]",
             Event::Inotify(_) => "inotify",
+            Event::Queue(_) => return None,
             Event::Signal { .. } => "[signalfd]",
             Event::Epoll { .. } => "[eventpoll]",
         })
@@ -110,6 +115,9 @@ impl Kernel<'_> {
     pub fn event_call(&mut self, op: usize, args: [usize; 6]) -> Result<usize> {
         let [a, b, c, d, ..] = args;
         match op {
+            MQ_OPEN | MQ_UNLINK | MQ_TIMEDSEND | MQ_TIMEDRECEIVE | MQ_NOTIFY | MQ_GETSETATTR => {
+                self.mq_call(op, args)
+            }
             INOTIFY_INIT | INOTIFY_INIT1 | INOTIFY_ADD_WATCH | INOTIFY_RM_WATCH => {
                 self.inotify_call(op, args)
             }
@@ -271,6 +279,9 @@ impl Kernel<'_> {
         count: usize,
         op: usize,
     ) -> Result<usize> {
+        if let Some(Event::Queue(slot)) = self.files.events.objects[index] {
+            return self.mq_status(slot, index, addr, count, op);
+        }
         if let Some(Event::Inotify(slot)) = self.files.events.objects[index] {
             return self.inotify_io(slot, index, addr, count, op);
         }
@@ -349,6 +360,7 @@ impl Kernel<'_> {
                 Ok(u32::from(self.tasks[self.current].signalfd_ready(mask)) * (IN | ready::RDNORM))
             }
             Event::Inotify(slot) => Ok(self.files.events.monitors.ready(slot)),
+            Event::Queue(slot) => Ok(self.files.events.queues.ready(slot)),
         }
     }
 }

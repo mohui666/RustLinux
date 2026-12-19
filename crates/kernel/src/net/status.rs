@@ -14,8 +14,8 @@ type Cred = [u8; 12];
 pub(super) fn credentials(task: &crate::process::Task) -> Cred {
     let mut data = [0; 12];
     data[..4].copy_from_slice(&(task.tgid as u32).to_le_bytes());
-    data[4..8].copy_from_slice(&u32::from(task.id.euid).to_le_bytes());
-    data[8..].copy_from_slice(&u32::from(task.id.egid).to_le_bytes());
+    data[4..8].copy_from_slice(&task.id.euid.to_le_bytes());
+    data[8..].copy_from_slice(&task.id.egid.to_le_bytes());
     data
 }
 

@@ -197,8 +197,8 @@ impl Credentials {
     pub fn require(&self, mask: u64) -> Result<()> {
         if self.has(mask) { Ok(()) } else { Err(EPERM) }
     }
-    pub fn in_group(&self, gid: u8) -> bool {
-        self.fsgid == gid || self.groups[..self.count].contains(&u32::from(gid))
+    pub fn in_group(&self, gid: u32) -> bool {
+        self.fsgid == gid || self.groups[..self.count].contains(&gid)
     }
     pub fn for_access(mut self) -> Self {
         self.fsuid = self.uid;
@@ -245,31 +245,24 @@ impl Credentials {
 impl Task {
     pub(super) fn fsid(&mut self, user: bool, arg: usize) -> usize {
         let id = &mut self.id;
-        let old = if user {
-            u32::from(id.fsuid)
-        } else {
-            u32::from(id.fsgid)
-        };
+        let old = if user { id.fsuid } else { id.fsgid };
         let new = arg as u32;
         let allowed = id.triple(user).contains(&new) || id.has(if user { SETUID } else { SETGID });
-        if new != old && allowed {
+        if new != u32::MAX && new != old && allowed {
             if user {
-                if let Ok(uid) = u16::try_from(new) {
-                    id.fsuid = uid;
-                    if id.caps.secure & NO_SETUID_FIXUP == 0 {
-                        if old == 0 {
-                            id.caps.effective &= !FS_SET;
-                        }
-                        if new == 0 {
-                            id.caps.effective |= id.caps.permitted & FS_SET;
-                        }
+                id.fsuid = new;
+                if id.caps.secure & NO_SETUID_FIXUP == 0 {
+                    if old == 0 {
+                        id.caps.effective &= !FS_SET;
                     }
-                    self.parent_death = 0;
+                    if new == 0 {
+                        id.caps.effective |= id.caps.permitted & FS_SET;
+                    }
                 }
-            } else if let Ok(gid) = u8::try_from(new) {
-                id.fsgid = gid;
-                self.parent_death = 0;
+            } else {
+                id.fsgid = new;
             }
+            self.parent_death = 0;
         }
         old as usize
     }

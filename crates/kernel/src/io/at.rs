@@ -1,4 +1,5 @@
 //! Native x86-64 directory-relative operations and batched directory reads.
+mod sparse;
 mod xattr;
 use super::*;
 use crate::io::inotify::{IN_ATTRIB, IN_MODIFY, IN_OPEN};
@@ -268,11 +269,7 @@ impl Kernel<'_> {
             // retains its description index through dup and fork.
             Kind::Reader(p) | Kind::Writer(p) => write!(out, "pipe:[{}]", p + 1),
             Kind::Socket(_) => write!(out, "socket:[{}]", index + 1),
-            Kind::Event => write!(
-                out,
-                "anon_inode:{}",
-                self.files.events.proc_name(index).ok_or(ENOENT)?
-            ),
+            Kind::Event => self.files.events.proc_event_link(index, out),
             Kind::Console => {
                 let tty = self.resolve("/dev/tty0")?;
                 let meta = self.fs.meta(tty)?;

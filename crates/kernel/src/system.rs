@@ -7,14 +7,14 @@ use shared::{abi::*, fs::Meta};
 
 #[derive(Default, Clone, Copy)]
 pub struct Credentials {
-    pub uid: u16,
-    pub euid: u16,
-    pub saved_uid: u16,
-    pub fsuid: u16,
-    pub gid: u8,
-    pub egid: u8,
-    pub saved_gid: u8,
-    pub fsgid: u8,
+    pub uid: u32,
+    pub euid: u32,
+    pub saved_uid: u32,
+    pub fsuid: u32,
+    pub gid: u32,
+    pub egid: u32,
+    pub saved_gid: u32,
+    pub fsgid: u32,
     pub caps: caps::Caps,
     pub groups: [u32; 32],
     pub count: usize,
@@ -48,9 +48,9 @@ impl Credentials {
     }
     fn triple(&self, user: bool) -> [u32; 3] {
         if user {
-            [self.uid.into(), self.euid.into(), self.saved_uid.into()]
+            [self.uid, self.euid, self.saved_uid]
         } else {
-            [self.gid.into(), self.egid.into(), self.saved_gid.into()]
+            [self.gid, self.egid, self.saved_gid]
         }
     }
     fn ids(&mut self, op: usize, args: [usize; 3]) -> Result<usize> {
@@ -61,16 +61,6 @@ impl Credentials {
         let privileged = self.has(if user { caps::SETUID } else { caps::SETGID });
         let requested = args.map(|id| id as u32);
         let [a, b, _] = requested;
-        let max = if user {
-            u32::from(u16::MAX)
-        } else {
-            u32::from(u8::MAX)
-        };
-        // The current on-disk identity fields are narrower than uid_t and
-        // gid_t. Reject unrepresentable IDs rather than wrapping to root.
-        if requested.iter().any(|&id| id != u32::MAX && id > max) {
-            return Err(EINVAL);
-        }
         match op {
             SETUID | SETGID => {
                 if a == u32::MAX {
@@ -116,10 +106,10 @@ impl Credentials {
         }
         if user {
             self.caps.uid_change(current, next);
-            [self.uid, self.euid, self.saved_uid] = next.map(|id| id as u16);
+            [self.uid, self.euid, self.saved_uid] = next;
             self.fsuid = self.euid;
         } else {
-            [self.gid, self.egid, self.saved_gid] = next.map(|id| id as u8);
+            [self.gid, self.egid, self.saved_gid] = next;
             self.fsgid = self.egid;
         }
         Ok(0)
@@ -224,10 +214,10 @@ impl Kernel<'_> {
         let mut result = 0;
         match op {
             SETFSUID | SETFSGID => result = t.fsid(op == SETFSUID, a),
-            GETUID => result = id.uid.into(),
-            GETEUID => result = id.euid.into(),
-            GETGID => result = id.gid.into(),
-            GETEGID => result = id.egid.into(),
+            GETUID => result = id.uid as usize,
+            GETEUID => result = id.euid as usize,
+            GETGID => result = id.gid as usize,
+            GETEGID => result = id.egid as usize,
             SETUID | SETGID => return t.change_ids(op, [a, 0, 0]),
             SETREUID | SETREGID => return t.change_ids(op, [a, b, 0]),
             UMASK => {
@@ -441,6 +431,7 @@ pub const fn initial_limits() -> [[u64; 2]; 16] {
     limits[7] = [FD_COUNT as u64; 2];
     limits[8] = [8 << 20; 2];
     limits[11] = [crate::signal::QUEUE_LEN as u64; 2];
+    limits[12] = [819_200; 2];
     limits[13] = [0; 2];
     limits[14] = [0; 2];
     limits

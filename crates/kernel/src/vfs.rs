@@ -145,6 +145,15 @@ impl<'a> Vfs<'a> {
         self.writable(n)?;
         self.disks[volume(n)].resize(n & MASK, len)
     }
+    pub fn change_range(
+        &mut self,
+        n: u16,
+        range: core::ops::Range<usize>,
+        op: sparse::RangeOp,
+    ) -> Result<()> {
+        self.writable(n)?;
+        self.disks[volume(n)].change_range(n & MASK, range, op)
+    }
     pub fn truncate(&mut self, n: u16) -> Result<()> {
         self.writable(n)?;
         self.disks[volume(n)].truncate(n & MASK)
@@ -295,7 +304,7 @@ impl Kernel<'_> {
         self.check_parent(dir, name)?;
         self.insert_node(dir, name, mode, 0)
     }
-    fn creation_mode(&self, parent: Meta, mut mode: u16) -> (u16, u8) {
+    fn creation_mode(&self, parent: Meta, mut mode: u16) -> (u16, u32) {
         let id = self.tasks[self.current].id;
         let kind = mode & 0xf000;
         let mut gid = id.fsgid;
@@ -341,7 +350,7 @@ impl Kernel<'_> {
         self.fs.set_publish(n, linkable);
         Ok(n)
     }
-    fn init_metadata(&mut self, n: u16, device: u16, gid: u8) -> Result<()> {
+    fn init_metadata(&mut self, n: u16, device: u16, gid: u32) -> Result<()> {
         let id = self.tasks[self.current].id;
         let mut m = self.fs.meta(n)?;
         m.uid = id.fsuid;

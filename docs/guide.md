@@ -79,6 +79,16 @@ netstat
 
 如果该目录含有原版 `e2fsck`，回归还要求同一发行版的 `debugfs`、`libblkid.so.1`、`libcom_err.so.2`、`libe2p.so.2`、`libeconf.so.0`、`libext2fs.so.2`、`libss.so.2` 和 `libuuid.so.1`。工具在客体内读取独立的 ext2 测试镜像。回归检查文件系统的五个检查阶段、退出状态、文件内容和扩展属性。
 
+同一个临时目录还可以分别放入下列程序及动态库。验收工具根据可执行文件名启用相应检查。
+
+| 文件 | 所需库 | 实测内容 |
+| --- | --- | --- |
+| `sqlite3` | `libreadline.so.8`、`libncursesw.so.6` | 启用 WAL，在事务内写 1000 行，回滚删除操作，重启后复查行数、总和与完整性 |
+| `lua5.4` | `liblua-5.4.so.0`、`libreadline.so.8`、`libncursesw.so.6` | 解释执行循环 |
+| `jq` | `libjq.so.1`、`libonig.so.5` | 执行数组生成和求和 |
+
+库名取自所测试的 Alpine 软件包。临时目录内的共享库按 SONAME 命名。
+
 在上游 Linux 源码树中找到 `arch/x86/entry/syscalls/syscall_64.tbl`。执行 `make smoke` 后运行 `scripts/check-uapi /path/to/syscall_64.tbl --missing`。工具核对名称、编号和三次启动的成功记录。分母包含 common 和 64 记录中的过时槽位，排除 x32。比例只描述调用入口的实测范围，无法代表系统功能完成度。
 
 ## 来源

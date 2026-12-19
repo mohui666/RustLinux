@@ -265,23 +265,32 @@ fn read_ids(op: usize) -> Result<[u32; 3]> {
 }
 
 fn drop_ids() -> Result<()> {
-    cvt(syscall(SETRESGID, 41, 42, 43))?;
-    cvt(syscall(SETRESUID, 44, 45, 46))?;
-    check(read_ids(GETRESGID)? == [41, 42, 43] && read_ids(GETRESUID)? == [44, 45, 46])?;
+    let uids = [0xfedc_0044u32, 0x1_0045, 0x1_0046];
+    let gids = [0x1_0041u32, 0x8100_0042, 0x1_0043];
+    let [a, b, c] = gids.map(|i| i as usize);
+    cvt(syscall(SETRESGID, a, b, c))?;
+    let [a, b, c] = uids.map(|i| i as usize);
+    cvt(syscall(SETRESUID, a, b, c))?;
+    check(read_ids(GETRESGID)? == gids && read_ids(GETRESUID)? == uids)?;
     let keep = usize::MAX;
-    cvt(syscall(SETRESGID, keep, 43, keep))?;
-    cvt(syscall(SETRESUID, keep, 46, keep))?;
+    cvt(syscall(SETRESGID, keep, gids[2] as usize, keep))?;
+    cvt(syscall(SETRESUID, keep, uids[2] as usize, keep))?;
     check(
         syscall(SETRESUID, 0, keep, keep) == EPERM && syscall(SETRESGID, keep, 0, keep) == EPERM,
     )?;
-    check(read_ids(GETRESGID)? == [41, 43, 43] && read_ids(GETRESUID)? == [44, 46, 46])
+    check(
+        read_ids(GETRESGID)? == [gids[0], gids[2], gids[2]]
+            && read_ids(GETRESUID)? == [uids[0], uids[2], uids[2]],
+    )
 }
 
 fn identity(pid: usize) -> Result<()> {
     check(cvt(syscall(GETSID, 0, 0, 0))? == cvt(syscall(GETSID, pid, 0, 0))?)?;
     check(syscall(GETSID, usize::MAX, 0, 0) == ESRCH)?;
     check(syscall(GETRESUID, 0, 0, 0) == EFAULT && syscall(GETRESGID, 0, 0, 0) == EFAULT)?;
-    check(syscall(SETRESUID, 0x1_0000, 0, 0) == EINVAL && syscall(SETRESGID, 256, 0, 0) == EINVAL)?;
+    check(
+        syscall(SETUID, usize::MAX, 0, 0) == EINVAL && syscall(SETGID, usize::MAX, 0, 0) == EINVAL,
+    )?;
     let before = [read_ids(GETRESUID)?, read_ids(GETRESGID)?];
     let child = fork()?;
     if child == 0 {
