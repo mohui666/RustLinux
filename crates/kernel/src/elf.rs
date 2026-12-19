@@ -2,7 +2,7 @@
 //! new image only after validating the executable and building its stack.
 use crate::{
     arch::Frame,
-    memory::{Access, Memory, STACK, Space},
+    memory::{Access, Memory, STACK, Space, user_range},
 };
 use shared::{abi::*, fs::Fs};
 
@@ -155,7 +155,7 @@ fn load(fs: &Fs<'_>, n: u16, mem: &mut Memory, space: &mut Space, args: &Args) -
         let end = base.checked_add(memory).ok_or(ENOEXEC)?;
         if size > memory
             || offset.checked_add(size).ok_or(ENOEXEC)? > fs.len(n)?
-            || base < USER_BASE
+            || memory > 0 && !user_range(base, end)
             || end > STACK - PAGE
         {
             return Err(ENOEXEC);

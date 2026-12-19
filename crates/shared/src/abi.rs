@@ -177,8 +177,8 @@ pub const APPEND: usize = 0o2000;
 pub const HZ: usize = 100;
 pub const MAX_ARGS: usize = 16;
 pub const MAX_PATH: usize = 512;
-pub const USER_BASE: usize = 0x4000_0000;
-pub const USER_END: usize = USER_BASE + (32 << 20);
+pub const USER_BASE: usize = 0x1_0000;
+pub const USER_END: usize = 0x7fff_ff00_0000;
 pub const PAGE: usize = 4096;
 pub const FD_COUNT: usize = 20;
 pub type Result<T> = core::result::Result<T, isize>;
@@ -239,7 +239,7 @@ pub const ECONNREFUSED: isize = -111;
 pub const EALREADY: isize = -114;
 pub const EINPROGRESS: isize = -115;
 
-pub const LIBRARY_OFFSET: usize = 60 << 20;
+pub const LIBRARY_BASE: usize = 0x7fff_ff80_0000;
 
 pub const SWAP_SLOTS: usize = 2048;
 

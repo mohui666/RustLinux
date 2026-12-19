@@ -155,7 +155,11 @@ impl Space {
         if !addr.is_multiple_of(PAGE) || len == 0 {
             return Err(EINVAL);
         }
-        let last = addr.checked_add(len - 1).ok_or(EINVAL)?;
+        let end = addr.checked_add(len).ok_or(EINVAL)?;
+        if !user_range(addr, end) {
+            return Err(EINVAL);
+        }
+        let last = end - 1;
         let start = self.index(addr).map_err(|_| EINVAL)?;
         let end = self.index(last).map_err(|_| EINVAL)? + 1;
         Ok(start..end)
@@ -163,12 +167,13 @@ impl Space {
     fn gap(&self, hint: usize, len: usize, fixed: bool) -> Result<usize> {
         let low = self.brk.next_multiple_of(PAGE);
         let high = STACK - PAGE;
-        if len == 0 || len > high.saturating_sub(low) {
+        if len == 0 || len > COUNT * PAGE || len > high.saturating_sub(low) {
             return Err(ENOMEM);
         }
         let count = len.div_ceil(PAGE);
-        if hint >= low
-            && hint <= high - count * PAGE
+        if hint <= high - count * PAGE
+            && user_range(hint, hint + count * PAGE)
+            && (hint >= low || hint + count * PAGE <= self.heap)
             && hint.is_multiple_of(PAGE)
             && self.bounds(hint, len)?.all(|i| self.pte(i) == 0)
         {
@@ -179,7 +184,7 @@ impl Space {
         }
         let mut n = 0;
         for va in (low..high).step_by(PAGE).rev() {
-            if self.pte(self.index(va)?) == 0 {
+            if self.index(va).is_ok_and(|i| self.pte(i) == 0) {
                 n += 1;
                 if n == count {
                     return Ok(va);
@@ -191,8 +196,14 @@ impl Space {
         Err(ENOMEM)
     }
     fn reserve(&self, mem: &mut Memory, addr: usize, len: usize) -> Result<()> {
-        for i in self.bounds(addr, len)? {
-            self.prepare(mem, i)?;
+        let range = self.bounds(addr, len)?;
+        for first in (range.start & !511..range.end).step_by(512) {
+            if let Err(e) = self.prepare(mem, first) {
+                for prev in (range.start & !511..=first).step_by(512) {
+                    self.prune(mem, prev);
+                }
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -236,12 +247,17 @@ impl Space {
         Ok(())
     }
     fn remove_pages(&self, mem: &mut Memory, range: core::ops::Range<usize>) {
+        let start = range.start;
+        let end = range.end;
         for i in range {
             let p = self.pte(i);
             if p != 0 {
                 mem.unmap(p);
                 self.set_pte(i, 0);
             }
+        }
+        for first in (start & !511..end).step_by(512) {
+            self.prune(mem, first);
         }
     }
     fn permissions(&self, mem: &Memory, p: usize, prot: usize) -> usize {
@@ -309,6 +325,9 @@ impl Kernel<'_> {
         if op == MUNMAP {
             let space = &self.tasks[i].space;
             let range = space.bounds(a, b)?;
+            if range.len() > COUNT {
+                return Err(ENOMEM);
+            }
             if range.clone().any(|j| {
                 let p = space.pte(j);
                 p != 0 && p & (MAPPED | SEGMENT) != MAPPED

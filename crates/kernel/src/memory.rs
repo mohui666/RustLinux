@@ -1,9 +1,11 @@
 //! Per-process sparse page tables for native ELF64.
-//! The first GiB is an identity-mapped, supervisor-only window. Kernel
-//! copies go through this window, never through untrusted virtual pointers.
+//! User virtual addresses are always translated while running on the
+//! kernel's private identity mapping. Never dereference a user pointer.
 mod mapping;
+mod tables;
 use core::ptr;
 use shared::abi::*;
+pub use tables::user_range;
 
 const FIRST: usize = crate::handoff::STACK_TOP;
 const COUNT: usize = (crate::handoff::LIMIT - FIRST) / PAGE;
@@ -17,7 +19,7 @@ const PRIVATE: usize = 1 << 10;
 const NX: usize = 1 << 63;
 const ADDR: usize = 0x000f_ffff_ffff_f000;
 pub const STACK: usize = USER_END - 48 * PAGE;
-pub const LIBRARY_END: usize = 64 << 20;
+const LIBRARY_END: usize = LIBRARY_BASE + (4 << 20);
 
 #[derive(Clone, Copy)]
 pub enum Access {
@@ -92,7 +94,7 @@ impl Memory {
 /// Exclusive ownership of the tables moves on exec and is released on exit.
 #[derive(Default)]
 pub struct Space {
-    tables: [usize; 4],
+    root: usize,
     pub heap: usize,
     pub brk: usize,
     pub library: u16,
@@ -112,146 +114,6 @@ fn set(table: usize, i: usize, value: usize) {
     }
 }
 impl Space {
-    fn index(&self, va: usize) -> Result<usize> {
-        let offset = va.checked_sub(USER_BASE).ok_or(EFAULT)?;
-        if self.is_library(va) {
-            return Ok(offset / PAGE);
-        }
-        if offset >= USER_END - USER_BASE {
-            return Err(EFAULT);
-        }
-        Ok(offset / PAGE)
-    }
-    fn pte(&self, i: usize) -> usize {
-        let pt = entry(self.tables[2], i / 512) & ADDR;
-        if pt == 0 { 0 } else { entry(pt, i % 512) }
-    }
-    fn set_pte(&self, i: usize, x: usize) {
-        set(entry(self.tables[2], i / 512) & ADDR, i % 512, x);
-    }
-    fn prepare(&self, mem: &mut Memory, i: usize) -> Result<()> {
-        if entry(self.tables[2], i / 512) == 0 {
-            set(self.tables[2], i / 512, mem.alloc()? | VALID | WRITE | USER);
-        }
-        Ok(())
-    }
-
-    pub fn new(mem: &mut Memory) -> Result<Self> {
-        let mut tables = [0usize; 4];
-        for i in 0..4 {
-            match mem.alloc() {
-                Ok(p) => tables[i] = p,
-                Err(e) => {
-                    for &p in &tables[..i] {
-                        mem.release(p);
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        let [root, pdpt, pd, pt] = tables;
-        let access = VALID | WRITE | USER;
-        set(root, 0, pdpt | access);
-        set(pdpt, 0, crate::handoff::LOW | VALID | WRITE);
-        set(pdpt, 1, pd | access);
-        set(pd, 0, pt | access);
-        Ok(Self {
-            tables,
-            heap: USER_BASE,
-            brk: USER_BASE,
-            ..Self::default()
-        })
-    }
-    pub fn pages(&self, mem: &Memory) -> [usize; 3] {
-        let mut counters = [0; 3];
-        if self.root() == 0 {
-            return counters;
-        }
-        for j in 0..32 {
-            if entry(self.tables[2], j) == 0 {
-                continue;
-            }
-            for i in j * 512..(j + 1) * 512 {
-                let p = self.pte(i);
-                if p & VALID != 0 {
-                    counters[0] += 1;
-                    if mem.references(p & ADDR) > 1 {
-                        counters[2] += 1;
-                    }
-                } else if p & SWAPPED != 0 {
-                    counters[1] += 1;
-                }
-            }
-        }
-        counters
-    }
-    pub fn root(&self) -> usize {
-        self.tables[0]
-    }
-    pub fn share(&self, mem: &mut Memory) -> Self {
-        *mem.count(self.root()) += 1;
-        Self {
-            tables: self.tables,
-            heap: self.heap,
-            brk: self.brk,
-            library: self.library,
-            ..Self::default()
-        }
-    }
-    pub fn fork(&mut self, mem: &mut Memory) -> Result<Self> {
-        let mut child = Self::new(mem)?;
-        child.heap = self.heap;
-        child.brk = self.brk;
-        child.library = self.library;
-        for j in 0..32 {
-            if entry(self.tables[2], j) == 0 {
-                continue;
-            }
-            if let Err(e) = child.prepare(mem, j * 512) {
-                child.destroy(mem);
-                return Err(e);
-            }
-            for i in j * 512..(j + 1) * 512 {
-                let mut pte = self.pte(i);
-                if pte & ADDR == 0 {
-                    continue;
-                }
-                if pte & WRITE != 0 && pte & mapping::SHARED == 0 {
-                    pte = (pte & !WRITE) | COW;
-                    self.set_pte(i, pte);
-                }
-                if pte & SWAPPED != 0 {
-                    mem.swap.retain((pte & ADDR) / PAGE);
-                } else {
-                    *mem.count(pte & ADDR) += 1;
-                }
-                child.set_pte(i, pte);
-            }
-        }
-        Ok(child)
-    }
-    pub fn destroy(self, mem: &mut Memory) {
-        if self.root() == 0 {
-            return;
-        }
-        if *mem.count(self.root()) > 1 {
-            mem.release(self.root());
-            return;
-        }
-        for j in 0..32 {
-            let pt = entry(self.tables[2], j) & ADDR;
-            if pt == 0 {
-                continue;
-            }
-            for i in 0..512 {
-                mem.unmap(entry(pt, i));
-            }
-            mem.release(pt);
-        }
-        for &p in &self.tables[..3] {
-            mem.release(p);
-        }
-    }
     pub fn map(&mut self, mem: &mut Memory, va: usize, access: Access) -> Result<()> {
         let i = self.index(va)?;
         self.prepare(mem, i)?;
@@ -272,54 +134,52 @@ impl Space {
         if end == 0 {
             return Ok(self.brk);
         }
-        let guard = STACK - PAGE;
-        if !(self.heap..=guard).contains(&end) {
-            return Err(ENOMEM);
+        if end < self.heap || end > STACK - PAGE || (end > self.heap && !user_range(self.heap, end))
+        {
+            return Ok(self.brk);
         }
-        for va in (self.brk.next_multiple_of(PAGE)..end.next_multiple_of(PAGE)).step_by(PAGE) {
-            if self.pte(self.index(va)?) & mapping::MAPPED != 0 {
-                return Err(ENOMEM);
+        let from = self.brk.min(end).div_ceil(PAGE);
+        let to = self.brk.max(end).div_ceil(PAGE);
+        for (base, pt) in self.leaves() {
+            if base >= to {
+                break;
             }
-        }
-        for va in (end.next_multiple_of(PAGE)..self.brk.next_multiple_of(PAGE)).step_by(PAGE) {
-            let i = self.index(va)?;
-            let p = self.pte(i);
-            if p != 0 {
+            for page in from.max(base)..to.min(base + 512) {
+                let p = entry(pt, page - base);
+                if p == 0 {
+                    continue;
+                }
+                if end > self.brk {
+                    return Ok(self.brk);
+                }
                 mem.unmap(p);
-                self.set_pte(i, 0);
+                set(pt, page - base, 0);
             }
         }
         self.brk = end;
         Ok(end)
     }
     pub fn is_library(&self, va: usize) -> bool {
-        self.library != 0 && (USER_BASE + LIBRARY_OFFSET..USER_BASE + LIBRARY_END).contains(&va)
+        self.library != 0 && (LIBRARY_BASE..LIBRARY_END).contains(&va)
     }
     pub fn replace_library(&mut self, mem: &mut Memory, n: u16) -> u16 {
-        for j in LIBRARY_OFFSET / (PAGE * 512)..32 {
-            let pt = entry(self.tables[2], j) & ADDR;
-            if pt == 0 {
-                continue;
-            }
+        for (base, pt) in self
+            .leaves()
+            .filter(|&(base, _)| base >= LIBRARY_BASE / PAGE)
+        {
             for k in 0..512 {
                 mem.unmap(entry(pt, k));
+                set(pt, k, 0);
             }
-            mem.release(pt);
-            set(self.tables[2], j, 0);
+            self.prune(mem, base);
         }
         core::mem::replace(&mut self.library, n)
     }
     pub fn unswap(&mut self, mem: &mut Memory, fs: &crate::vfs::Vfs<'_>) -> Result<()> {
-        if self.root() == 0 {
-            return Ok(());
-        }
-        for j in 0..32 {
-            if entry(self.tables[2], j) == 0 {
-                continue;
-            }
-            for i in j * 512..(j + 1) * 512 {
-                if self.pte(i) & SWAPPED != 0 {
-                    self.page_in(mem, USER_BASE + i * PAGE, fs, 0, None)?;
+        for (base, pt) in self.leaves() {
+            for j in 0..512 {
+                if entry(pt, j) & SWAPPED != 0 {
+                    self.page_in(mem, (base + j) * PAGE, fs, 0, None)?;
                 }
             }
         }
@@ -329,30 +189,35 @@ impl Space {
         if !mem.swap.active {
             return Ok(false);
         }
-        if self.root() == 0 {
-            return Ok(false);
-        }
-        let pages = (USER_END - USER_BASE) / PAGE;
-        // Keep stack pages resident for signal delivery. Scan data and heap
-        // pages with a rotating cursor so a recent fault can make progress.
-        for _ in 0..pages {
-            let i = self.scan;
-            self.scan = (i + 1) % pages;
-            if i * PAGE + USER_BASE >= self.brk {
-                continue;
+        // Rotate through resident heap and data pages. Do not page out
+        // stack, shared mappings or file-backed pages.
+        let last = self.brk.div_ceil(PAGE);
+        let cursor = self.scan.min(last);
+        for range in [cursor..last, 0..cursor] {
+            for (base, pt) in self.leaves() {
+                if base >= range.end {
+                    break;
+                }
+                for page in range.start.max(base)..range.end.min(base + 512) {
+                    let p = entry(pt, page - base);
+                    if p & mapping::MAPPED != 0
+                        || p & VALID == 0
+                        || p & (WRITE | COW) == 0
+                        || mem.references(p & ADDR) != 1
+                    {
+                        continue;
+                    }
+                    let slot = mem.swap.save(p & ADDR)?;
+                    set(
+                        pt,
+                        page - base,
+                        (p & !(VALID | ADDR)) | SWAPPED | (slot * PAGE),
+                    );
+                    mem.release(p & ADDR);
+                    self.scan = page + 1;
+                    return Ok(true);
+                }
             }
-            let p = self.pte(i);
-            if p & mapping::MAPPED != 0
-                || p & VALID == 0
-                || p & (WRITE | COW) == 0
-                || *mem.count(p & ADDR) != 1
-            {
-                continue;
-            }
-            let slot = mem.swap.save(p & ADDR)?;
-            self.set_pte(i, (p & !(VALID | ADDR)) | SWAPPED | (slot * PAGE));
-            mem.release(p & ADDR);
-            return Ok(true);
         }
         Ok(false)
     }
@@ -392,7 +257,7 @@ impl Space {
             self.set_pte(i, p);
         } else {
             let mut buf = [0; PAGE];
-            fs.read(n, 1024 + va - USER_BASE - LIBRARY_OFFSET, &mut buf)?;
+            fs.read(n, 1024 + va - LIBRARY_BASE, &mut buf)?;
             self.prepare(mem, i)?;
             self.set_pte(i, mem.alloc()? | VALID | USER | COW);
             self.initialize(va, &buf)?;
@@ -454,9 +319,13 @@ impl Space {
         if len == 0 {
             return Ok(());
         }
-        let last = self.index(va.checked_add(len - 1).ok_or(EFAULT)?)?;
+        let end = va.checked_add(len).ok_or(EFAULT)?;
+        if !user_range(va, end) && !(self.is_library(va) && self.is_library(end - 1)) {
+            return Err(EFAULT);
+        }
+        let last = self.index(end - 1)?;
         for i in self.index(va)?..=last {
-            let addr = USER_BASE + i * PAGE;
+            let addr = i * PAGE;
             self.demand(addr, self.pte(i))?;
             if self.pte(i) == 0 && self.zero(addr) {
                 self.map(mem, addr, Access::Data)?;

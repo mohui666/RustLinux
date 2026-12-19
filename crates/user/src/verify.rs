@@ -305,7 +305,7 @@ pub fn system_interfaces() -> Result<()> {
     cvt(syscall(USELIB, link, 0, 0))?;
     cvt(syscall(UNLINK, link, 0, 0))?;
     cvt(syscall(UNLINK, path, 0, 0))?;
-    let p = (USER_BASE + LIBRARY_OFFSET) as *const u8;
+    let p = LIBRARY_BASE as *const u8;
     // SAFETY: uselib reserved the library window until the unload below.
     if unsafe { p.read_volatile() } != b'L' {
         return Err(EIO);

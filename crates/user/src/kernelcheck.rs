@@ -270,6 +270,20 @@ fn mmap(args: [usize; 6]) -> Result<usize> {
 fn mapping() -> Result<()> {
     let private = mmap([0, 2 * PAGE, 3, 0x22, usize::MAX, 0])?;
     let shared = mmap([0, PAGE, 3, 0x21, usize::MAX, 0])?;
+    check(private > u32::MAX as usize && shared > u32::MAX as usize)?;
+    let hint = 0x3000_0000_0000;
+    let distant = mmap([hint, PAGE, 3, 0x32, usize::MAX, 0])?;
+    check(distant == hint)?;
+    check(mmap([32 << 20, PAGE, 3, 0x32, usize::MAX, 0]).is_err())?;
+    check(call(WRITE, 1, 32 << 20, 1) == Err(EFAULT))?;
+    check(call(MPROTECT, 32 << 20, PAGE, 3).is_err())?;
+    check(call(MUNMAP, 32 << 20, PAGE, 0).is_err())?;
+    check(call(BRK, usize::MAX, 0, 0)? == call(BRK, 0, 0, 0)?)?;
+    // SAFETY: distant is a freshly allocated private mapping.
+    unsafe {
+        (distant as *mut u64).write_volatile(17);
+    }
+
     let fd = open("/tmp/pages", CREAT | RDWR | EXCL)?;
     write(fd, b"before")?;
     let file = mmap([0, PAGE, 3, 1, fd, 0])?;
@@ -291,6 +305,7 @@ fn mapping() -> Result<()> {
         // SAFETY: child owns a writable private mapping and a shared page.
         unsafe {
             (private as *mut u32).write_volatile(7);
+            (distant as *mut u64).write_volatile(23);
             (shared as *mut u32).write_volatile(8);
         }
         exit(0)
@@ -299,7 +314,8 @@ fn mapping() -> Result<()> {
     // SAFETY: both mappings remain readable in the parent.
     unsafe {
         check(
-            (private as *const u32).read_volatile() == 1
+            (distant as *const u64).read_volatile() == 17
+                && (private as *const u32).read_volatile() == 1
                 && (shared as *const u32).read_volatile() == 8,
         )?;
     }
@@ -317,7 +333,7 @@ fn mapping() -> Result<()> {
     path_call(UNLINK, "/tmp/pages", 0)?;
     call(MPROTECT, private, PAGE, 0)?;
     check(call(WRITE, 1, private, 1) == Err(EFAULT))?;
-    for addr in [private, private + PAGE, shared, file, alias] {
+    for addr in [private, private + PAGE, shared, file, alias, distant] {
         call(MUNMAP, addr, PAGE, 0)?;
     }
     check(call(WRITE, 1, private, 1) == Err(EFAULT))?;

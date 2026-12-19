@@ -340,7 +340,9 @@ impl Kernel<'_> {
         }
         let saved_mask = s.suspended.take().unwrap_or(s.mask);
         let f = &mut t.frame;
-        if !(USER_BASE..USER_END).contains(&a.handler) || s.depth >= s.saved.len() {
+        if !crate::memory::user_range(a.handler, a.handler.saturating_add(1))
+            || s.depth >= s.saved.len()
+        {
             return Err(EFAULT);
         }
         s.saved[s.depth] = (*f, saved_mask);

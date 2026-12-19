@@ -13,7 +13,8 @@ pub const CJK: usize = TRAP_TOP;
 pub const CJK_LEN: usize = 0x7100 * 32;
 const _: () = assert!(CJK + CJK_LEN <= BASE + 0x200000);
 pub const STACK_TOP: usize = BASE + 0xc00000;
-const _: () = assert!(ENTRY < TRAP_TOP && STACK_TOP < LIMIT && DEVICES == PDPT + 8192);
+const _: () =
+    assert!(ENTRY < TRAP_TOP && STACK_TOP < LIMIT && LOW == PDPT + 4096 && DEVICES == LOW + 4096);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
