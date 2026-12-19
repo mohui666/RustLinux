@@ -112,6 +112,7 @@ impl Kernel<'_> {
             }
             SOCKETCALL => self.socketcall(a, b),
             NETINFO => self.netinfo(a, b),
+            GRAPHICS => self.graphics([a, b, c, d, e]),
             SELECT => self.select(a),
             USELIB => self.uselib(a),
             SETITIMER | GETITIMER => self.interval(op, a, b, c),

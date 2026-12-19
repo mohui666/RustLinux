@@ -322,6 +322,7 @@ impl Kernel<'_> {
             if trace_stop || (19..=22).contains(&sig) {
                 t.state = State::Stopped(sig);
                 let parent = t.ppid;
+                self.release_screen(i);
                 if let Some(p) = self.tasks.iter_mut().find(|p| p.pid == parent) {
                     if p.signals.actions[CHILD - 1].flags & 1 == 0 {
                         p.post(CHILD);

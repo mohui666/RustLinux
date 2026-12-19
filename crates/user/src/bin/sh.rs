@@ -226,7 +226,24 @@ fn shell(args: &[&str]) -> Result<()> {
             let mut scratch = [0; LINE];
             return execute(&shell::parse(args[2].as_bytes(), &mut scratch)?).map(|_| ());
         }
-        let fd = open(args[1], RDONLY)?;
+        return script(open(args[1], RDONLY)?);
+    }
+    if syscall(GETPID, 0, 0, 0) == 1 {
+        cvt(syscall(SETUP, 0, 0, 0))?;
+        match open("/etc/rc", RDONLY) {
+            Ok(fd) => {
+                if let Err(e) = script(fd) {
+                    error!("sh: /etc/rc: {}\n", reason(e));
+                }
+            }
+            Err(ENOENT) => {}
+            Err(e) => error!("sh: /etc/rc: {}\n", reason(e)),
+        }
+    }
+    interactive()
+}
+fn script(fd: usize) -> Result<()> {
+    let result = (|| {
         let mut line = [0; LINE];
         let mut used = 0;
         loop {
@@ -247,12 +264,11 @@ fn shell(args: &[&str]) -> Result<()> {
                 used += 1;
             }
         }
-        return close(fd);
-    }
-    if syscall(GETPID, 0, 0, 0) == 1 {
-        cvt(syscall(SETUP, 0, 0, 0))?;
-    }
-
+        Ok(())
+    })();
+    result.and(close(fd))
+}
+fn interactive() -> Result<()> {
     if is_terminal(1) {
         print!(
             "\x1b[2J\x1b[H\x1b[95mRustLinux\x1b[0m \x1b[90m{ABI_RELEASE}  /  x86_64\x1b[0m   \x1b[36mhelp\x1b[0m for commands\n\n"

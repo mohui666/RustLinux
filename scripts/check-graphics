@@ -80,6 +80,17 @@ def exercise(vm, channel, temp):
     command("cd /home")
     width, height, first = view()
     assert width >= 800 and height >= 600
+    vm.stdin.write(b"guitest\n")
+    vm.stdin.flush()
+    expect(vm, b"surface waiting for input")
+    pixels = view()[2]
+    start = 3 * (25 * width + 12)
+    assert pixels[start:start + 300] == bytes.fromhex("16c5ab") * 100
+    key("a")
+    click(40, 30)
+    assert b"pixels input and ownership ok" in expect(vm, PROMPT)
+    first = view()[2]
+    assert first[start:start+300] != pixels[start:start+300]
     key("alt-f2")
     assert view()[2] != first
     key("alt-f1")

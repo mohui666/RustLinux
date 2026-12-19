@@ -452,6 +452,7 @@ impl Kernel<'_> {
                 self.close(i, fd)?;
             }
         }
+        self.release_screen(i);
         let t = &mut self.tasks[i];
         t.signals.reset_exec();
         t.cpu = crate::debug::Cpu::default();
@@ -485,6 +486,7 @@ impl Kernel<'_> {
         Ok(0)
     }
     pub fn terminate(&mut self, i: usize, status: i32) -> Result<()> {
+        self.release_screen(i);
         self.flush_maps()?;
         if i == 0 {
             self.fs.sync()?;

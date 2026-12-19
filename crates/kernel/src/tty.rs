@@ -225,6 +225,9 @@ impl Tty {
     }
 }
 impl Kernel<'_> {
+    pub fn redraw_terminal(&mut self) {
+        self.terminals[self.active].console.show();
+    }
     pub fn poll_tty(&mut self) -> Result<()> {
         while let Some(action) = self
             .pointer
@@ -243,6 +246,9 @@ impl Kernel<'_> {
                 };
                 tty.push(b);
             }
+        }
+        if crate::display::app::input(&mut self.keyboard) {
+            return Ok(());
         }
         loop {
             let key = self.terminals[0].console.key(&mut self.keyboard);

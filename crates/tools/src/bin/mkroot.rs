@@ -80,6 +80,7 @@ fn populate(fs: &mut Fs<'_>, sh: &[u8], commands: &[u8]) -> Result<()> {
         "tcpecho",
         "nettest",
         "kerneltest",
+        "guitest",
         "swapon",
         "swapoff",
         "domainname",

@@ -1,6 +1,7 @@
 #![no_std]
 use core::fmt::{self, Write};
 pub use shared::abi::*;
+pub mod gui;
 pub mod net;
 
 #[panic_handler]

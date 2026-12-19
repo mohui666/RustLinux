@@ -411,3 +411,75 @@ fn modules() -> Result<()> {
     print!("ok  module symbols / relocation / init / cleanup\n");
     Ok(())
 }
+
+/// Exercise bounds, input and ownership using a real foreground process.
+pub fn display() -> Result<()> {
+    use user::gui::{Event, Screen};
+    let screen = Screen::acquire()?;
+    check(matches!(Screen::acquire(), Err(EBUSY)))?;
+    check(screen.glyph('云')?.iter().any(|&v| v != 0))?;
+    check(screen.glyph('a') == Err(EINVAL))?;
+    check(screen.blit(screen.width, 0, 1, 1, &[0]) == Err(EINVAL))?;
+    check(
+        syscall5(
+            GRAPHICS,
+            shared::gui::BLIT,
+            0,
+            shared::gui::pair(1, 1),
+            usize::MAX,
+            1,
+        ) == EINVAL,
+    )?;
+    check(
+        syscall5(
+            GRAPHICS,
+            shared::gui::BLIT,
+            0,
+            shared::gui::pair(1, 1),
+            0,
+            1,
+        ) == EFAULT,
+    )?;
+    match fork()? {
+        0 => exit(usize::from(
+            syscall(GRAPHICS, shared::gui::RELEASE, 0, 0) != EPERM,
+        )),
+        child => check(wait(child, 0)?.1 == 0)?,
+    }
+    screen.blit(12, 20, 100, 25, &[0x16c5ab; 2500])?;
+    print!("surface waiting for input\n");
+    let mut clicked = false;
+    let mut typed = false;
+    let mut released = false;
+    let end = call(TICKS, 0, 0, 0)? + 10 * HZ;
+    while !clicked || !typed || !released {
+        check(call(TICKS, 0, 0, 0)? < end)?;
+        match screen.poll()? {
+            Some(Event::Key {
+                code: 30,
+                down: true,
+            }) => typed = true,
+            Some(Event::Button {
+                x: 35..=45,
+                y: 25..=35,
+                button: 0x110,
+                down,
+            }) => {
+                if down {
+                    clicked = true;
+                } else {
+                    released = true;
+                }
+            }
+            None => {
+                call(SLEEP, 1, 0, 0)?;
+            }
+            _ => {}
+        }
+    }
+    screen.release()?;
+    let _held = Screen::acquire()?;
+    print!("pixels input and ownership ok\n");
+    // Bypass Drop to test automatic cleanup on process death.
+    exit(0)
+}

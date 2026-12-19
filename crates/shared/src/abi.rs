@@ -149,6 +149,7 @@ pub const POWEROFF: usize = 260;
 pub const MEMINFO: usize = 261;
 pub const FULLSTAT: usize = 262;
 pub const NETINFO: usize = 263;
+pub const GRAPHICS: usize = 264;
 
 pub const RDONLY: usize = 0;
 pub const WRONLY: usize = 1;

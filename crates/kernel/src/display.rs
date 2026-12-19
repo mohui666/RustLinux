@@ -1,4 +1,5 @@
 //! UEFI GOP linear framebuffer. Compare cells to limit MMIO writes.
+pub mod app;
 use crate::{
     arch,
     console::{COL, ROW, SIZE},
@@ -18,6 +19,7 @@ const PANEL: u32 = 0x242534;
 const TITLE: u32 = 0xc6cadf;
 const CURSOR: u32 = 0xc0caf5;
 struct Display {
+    app: app::Client,
     base: usize,
     screen: Screen,
     ox: usize,
@@ -73,6 +75,7 @@ pub fn init() {
         (9, 20, Size20)
     };
     let video = Display {
+        app: app::Client::default(),
         title: [0; 48],
         pointer: Pointer::default(),
         zoom: false,
@@ -99,7 +102,7 @@ pub fn present(page: usize, cells: &[u32; SIZE], cursor: usize, title: &[u8; 48]
     let Some(v) = (unsafe { &mut *core::ptr::addr_of_mut!(VIDEO) }) else {
         return;
     };
-    if v.hidden || v.confirming {
+    if v.hidden || v.confirming || v.app.pid != 0 {
         return;
     }
     v.erase_pointer();
@@ -402,7 +405,23 @@ pub fn pointer(kind: u16, code: u16, value: u32) -> Option<Action> {
             v.pointer.shown = true;
             [v.pointer.x, v.pointer.y] = v.pointer.target;
             v.draw_pointer();
+            if v.app.pid != 0 {
+                v.app.push(shared::gui::Event::Motion {
+                    x: v.pointer.x as u16,
+                    y: v.pointer.y as u16,
+                });
+            }
         }
+        (1, 0x110..=0x117, _) if v.app.pid != 0 => {
+            let [x, y] = v.pointer.target.map(|n| n as u16);
+            v.app.push(shared::gui::Event::Button {
+                x,
+                y,
+                button: code,
+                down: value != 0,
+            });
+        }
+        (2, 8, _) if v.app.pid != 0 => v.app.push(shared::gui::Event::Wheel(value as i16)),
         (1, 0x110, 1) => {
             let [x, y] = v.pointer.target;
             v.erase_pointer();
