@@ -1,6 +1,8 @@
 //! Periodic xAPIC timer. Calibrate against the Q35 HPET at boot.
 use crate::arch::device_window;
+use core::sync::atomic::{AtomicU64, Ordering};
 use shared::abi::HZ;
+static TICKS_PER_SECOND: AtomicU64 = AtomicU64::new(0);
 
 const LAPIC: usize = 0xbf00_0000;
 const HPET: usize = 0xbef0_0000;
@@ -18,7 +20,7 @@ fn write(reg: usize, value: u32) {
     // SAFETY: the single CPU owns the Q35 xAPIC mapping.
     unsafe { ((LAPIC + reg) as *mut u32).write_volatile(value) }
 }
-fn counter() -> u64 {
+pub fn counter() -> u64 {
     // SAFETY: Q35 supplies a 64-bit HPET main counter at offset 0xf0.
     unsafe { ((HPET + 0xf0) as *const u64).read_volatile() }
 }
@@ -39,7 +41,9 @@ pub fn init() {
         period
     };
     assert!((1..=100_000_000).contains(&period));
-    let ticks = 1_000_000_000_000_000u64 / u64::from(period) / HZ as u64;
+    let frequency = 1_000_000_000_000_000u64 / u64::from(period);
+    TICKS_PER_SECOND.store(frequency, Ordering::Relaxed);
+    let ticks = frequency / HZ as u64;
     write(0x3e0, 3); // divide by 16
     write(LVT_TIMER, MASK | VECTOR);
     write(INITIAL, u32::MAX);
@@ -54,6 +58,9 @@ pub fn init() {
     assert!((1..=u32::MAX as u64).contains(&reload));
     write(LVT_TIMER, PERIODIC | VECTOR);
     write(INITIAL, reload as u32);
+}
+pub fn elapsed_seconds(start: u64, seconds: u32) -> bool {
+    counter().wrapping_sub(start) >= u64::from(seconds) * TICKS_PER_SECOND.load(Ordering::Relaxed)
 }
 pub fn pending() -> bool {
     read(0x210) & 1 != 0

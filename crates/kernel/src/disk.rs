@@ -105,7 +105,11 @@ impl Disk {
         self.queue.descriptor(2, status as usize, 1, true, None);
         self.queue.submit(0);
         self.queue.kick();
-        for _ in 0..2_000_000 {
+        // A host flush can be delayed by I/O scheduling. Monitor elapsed
+        // HPET time even while CPU interrupts are masked for this request.
+        let start = crate::timer::counter();
+        let mut polls = 0u8;
+        loop {
             if let Some((id, n)) = self.queue.pop() {
                 // SAFETY: the used ring has returned ownership to the CPU.
                 let ok = unsafe { status.read_volatile() == 0 };
@@ -114,6 +118,10 @@ impl Disk {
                 } else {
                     Err(EIO)
                 };
+            }
+            polls = polls.wrapping_add(1);
+            if polls == 0 && crate::timer::elapsed_seconds(start, 5) {
+                break;
             }
             core::hint::spin_loop();
         }
