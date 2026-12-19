@@ -296,8 +296,15 @@ impl Space {
         if fixed {
             return Err(EINVAL);
         }
+        // Keep explicit hints independent of the automatic arena. If a
+        // large heap leaves no room below the random base, use all gaps.
+        let ceiling = if self.mmap_base.saturating_sub(low) >= len {
+            self.mmap_base
+        } else {
+            high
+        };
         let mut n = 0;
-        for va in (low..high).step_by(PAGE).rev() {
+        for va in (low..ceiling).step_by(PAGE).rev() {
             if self.index(va).is_ok_and(|i| self.pte(i) == 0) {
                 n += 1;
                 if n == count {
@@ -627,10 +634,13 @@ impl Kernel<'_> {
             if prot & 4 != 0 && self.fs.options(n).noexec() {
                 return Err(EPERM);
             }
+            let write = self
+                .check_text_write(n)
+                .and_then(|()| self.fs.allow_shared_write(n));
             if shared && prot & 2 != 0 {
-                self.fs.allow_shared_write(n)?;
+                write?;
             }
-            (n, mode & 3 == RDWR && self.fs.allow_shared_write(n).is_ok())
+            (n, mode & 3 == RDWR && write.is_ok())
         };
         let locked = flags & MAP_LOCKED != 0 || space.lock_future;
         let lazy = node == 0

@@ -18,6 +18,10 @@ impl Vfs<'_> {
         id.permit(meta, need)
     }
 
+    pub fn remove_file_caps(&mut self, n: u16) -> Result<()> {
+        self.disks[volume(n)].remove_file_caps(n & MASK)
+    }
+
     pub fn set_xattr(
         &mut self,
         n: u16,
@@ -47,6 +51,9 @@ impl Vfs<'_> {
             // Linux's set_acl operation ignores CREATE and REPLACE.
             self.disks[volume(n)].set_acl(n & MASK, name, acl, keep_setgid)?;
         } else {
+            if name == file_caps::KEY {
+                id.require(caps::SETFCAP)?;
+            }
             self.disks[volume(n)].set_xattr(n & MASK, name, value, flags)?;
         }
         self.touch(n, now, false)

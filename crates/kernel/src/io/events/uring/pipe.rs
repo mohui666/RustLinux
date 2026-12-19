@@ -20,7 +20,8 @@ enum Vectors {
 pub(super) struct PipeIo {
     pub target: usize,
     pub priority: u16,
-    bytes: usize,
+    pub bytes: usize,
+    pub nowait: bool,
     vectors: Vectors,
     nosignal: bool,
 }
@@ -53,6 +54,9 @@ impl PipeIo {
     }
 
     pub fn retry(self, kernel: &mut Kernel<'_>, owner: usize) -> Result<usize> {
+        if self.bytes == 0 {
+            return Ok(0);
+        }
         let index = self.target;
         let pending = match kernel.files.table[index].kind {
             Kind::Reader(i) => {
@@ -112,13 +116,12 @@ impl PipeIo {
 }
 
 impl Kernel<'_> {
-    pub(super) fn submit_pipe(
+    pub(super) fn prepare_pipe(
         &mut self,
-        slot: usize,
         target: usize,
-        [word, _, addr, length, data, ..]: [usize; 8],
+        [word, _, addr, length, ..]: [usize; 8],
         priority: u16,
-    ) -> Result<Option<Await>> {
+    ) -> Result<Await> {
         let op = word & 255;
         let (writing, vectored) = submit::pipe_mode(op);
         let flags = length >> 32;
@@ -142,25 +145,15 @@ impl Kernel<'_> {
             &mut storage[..1]
         };
         let bytes = vector_size(vectors)?;
-        let nosignal = flags & RWF_NOSIGNAL != 0;
-        let result = self.uring_pipe_io(self.current, target, vectors, bytes, nosignal);
-        // Linux pipes advertise FMODE_NOWAIT, so O_NONBLOCK alone still
-        // permits asynchronous retry. Only RWF_NOWAIT opts out.
-        if result == Err(EAGAIN) && flags & RWF_NOWAIT == 0 {
-            let vectors = Vectors::snapshot(&mut self.mem, vectors)?;
-            return Ok(Some(Await::Pipe(PipeIo {
-                target,
-                priority,
-                bytes,
-                vectors,
-                nosignal,
-            })));
-        }
-        if result == Err(EFAULT) {
-            return Err(EFAULT);
-        }
-        self.complete_uring(slot, data, result.map_or_else(|e| e, |n| n as isize));
-        Ok(None)
+        let vectors = Vectors::snapshot(&mut self.mem, vectors)?;
+        Ok(Await::Pipe(PipeIo {
+            target,
+            priority,
+            bytes,
+            vectors,
+            nowait: flags & RWF_NOWAIT != 0,
+            nosignal: flags & RWF_NOSIGNAL != 0,
+        }))
     }
 
     fn uring_pipe_io(

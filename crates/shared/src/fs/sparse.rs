@@ -86,6 +86,7 @@ impl Fs<'_> {
         if range.end > MAX_FILE {
             return Err(EFBIG);
         }
+        self.remove_file_caps(n)?;
         let size = self.len(n)?;
         let blocks = range.start / BLOCK..range.end.div_ceil(BLOCK);
         if op != RangeOp::Punch {

@@ -81,7 +81,8 @@ impl Kernel<'_> {
             {
                 task.uffd = None;
                 if task.state == PARKED {
-                    if filled {
+                    // WAKE alone may only cause another fault on the same page.
+                    if filled && task.space.uffd_resolved(fault.address) {
                         task.perf.fault(false);
                     }
                     task.state = State::Ready;

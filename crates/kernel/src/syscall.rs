@@ -117,6 +117,8 @@ impl Kernel<'_> {
             LANDLOCK_CREATE_RULESET | LANDLOCK_ADD_RULE | LANDLOCK_RESTRICT_SELF => {
                 self.landlock_call(op, args)
             }
+            ADD_KEY | REQUEST_KEY | KEYCTL => self.key_call(op, args),
+            PERSONALITY => self.tasks[i].set_personality(a as u32),
             RESTART_SYSCALL => self.restart_syscall(),
             SECCOMP => self.seccomp(a, b, c),
             MEMFD_SECRET => self.memfd_secret(a),

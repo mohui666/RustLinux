@@ -148,6 +148,35 @@ impl Files {
 }
 
 impl Kernel<'_> {
+    // Executable pages can be faulted in after exec. Keep their data
+    // stable across all aliases including descriptors held by other tasks.
+    pub(crate) fn check_text(&self, node: u16) -> Result<()> {
+        if procfs::virtual_node(node) || self.fs.meta(node)?.mode & 0xf000 != FILE {
+            return Err(EACCES);
+        }
+        let writer = !crate::vfs::memfd(node)
+            && self
+                .files
+                .table
+                .iter()
+                .any(|f| f.refs != 0 && f.kind == Kind::Disk(node) && f.flags & 3 != RDONLY);
+        if writer || self.writable_shared(node) {
+            return Err(ETXTBSY);
+        }
+        Ok(())
+    }
+    // The original anonymous memfd is itself O_RDWR. Its retained aliases
+    // must check for a live image at write time as well as at open.
+    pub(crate) fn check_text_write(&self, node: u16) -> Result<()> {
+        if self
+            .tasks
+            .iter()
+            .any(|t| t.exe == node || t.space.library == node || t.space.interp == node)
+        {
+            return Err(ETXTBSY);
+        }
+        Ok(())
+    }
     pub(crate) fn fd_limit(&self) -> usize {
         (self.tasks[self.current].limits[7][0] as usize).min(FD_COUNT)
     }
@@ -197,6 +226,7 @@ impl Kernel<'_> {
                 return Err(EISDIR);
             }
             if kind == FILE {
+                self.check_text_write(n)?;
                 self.fs.allow_write(n, flags & (APPEND | TRUNC) == APPEND)?;
                 if flags & TRUNC != 0 {
                     self.fs.truncate(n)?;
@@ -418,6 +448,7 @@ impl Kernel<'_> {
     fn write_disk(&mut self, node: u16, pos: usize, buf: &[u8], append: bool) -> Result<usize> {
         // Flags may have changed since open. A positioned write at EOF
         // without O_APPEND is not an append-only operation.
+        self.check_text_write(node)?;
         self.fs.allow_write(node, append)?;
         let stamp = self.now() as u32;
         self.mem.flush_pages(&mut self.fs, Some(node), stamp)?;
@@ -904,6 +935,7 @@ impl Kernel<'_> {
             DIR => return Err(EISDIR),
             _ => return Err(EINVAL),
         }
+        self.check_text_write(n)?;
         self.fs.allow_write(n, false)?;
         if len > self.tasks[self.current].limits[1][0] as usize {
             return Err(EFBIG);
@@ -1005,6 +1037,9 @@ impl Kernel<'_> {
                 };
                 if id.fsuid != m.uid || uid != m.uid || (gid != m.gid && !id.in_group(gid)) {
                     id.require(caps::CHOWN)?;
+                }
+                if m.mode & 0xf000 != DIR {
+                    self.fs.remove_file_caps(n)?;
                 }
                 m.uid = uid;
                 m.gid = gid;

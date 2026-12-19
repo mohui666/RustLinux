@@ -142,7 +142,7 @@ fn stack_growth() -> Result<()> {
     let mut old = [0u64; 2];
     cvt(syscall(GETRLIMIT, 3, old.as_mut_ptr() as usize, 0))?;
     check!(old[0] >= 2 << 20);
-    let page = USER_END - (2 << 20);
+    let page = ((&raw const old) as usize & !(PAGE - 1)) - (2 << 20);
     check!(resident(page)? == 0);
     let pid = fork()?;
     if pid == 0 {

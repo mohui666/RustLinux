@@ -31,6 +31,7 @@ pub const SYS_RESOURCE: u64 = 1 << 24;
 pub const SYS_TIME: u64 = 1 << 25;
 pub const SYS_TTY_CONFIG: u64 = 1 << 26;
 pub const MKNOD: u64 = 1 << 27;
+pub const SETFCAP: u64 = 1 << 31;
 const MAC_OVERRIDE: u64 = 1 << 32;
 pub const SYSLOG: u64 = 1 << 34;
 const FS_SET: u64 = CHOWN
@@ -211,33 +212,53 @@ impl Credentials {
         }
         self
     }
-    pub fn exec_caps(&mut self, limited: bool, changed: bool) {
-        self.saved_uid = self.euid;
-        self.fsuid = self.euid;
-        self.saved_gid = self.egid;
-        self.fsgid = self.egid;
+    /// Derive the new capability sets and tell the loader whether this
+    /// image requires secure execution (AT_SECURE).
+    pub fn exec_caps(
+        &mut self,
+        limited: bool,
+        changed: bool,
+        file: Option<shared::fs::file_caps::FileCaps>,
+    ) -> Result<bool> {
         let c = &mut self.caps;
-        if changed {
-            c.ambient = 0;
+        let mut effective = false;
+        let mut permitted = 0;
+        if let Some(caps) = file {
+            let requested = caps.permitted & FULL;
+            permitted = (c.bounding & requested) | (c.inheritable & caps.inheritable);
+            effective = caps.effective;
+            // Programs with the effective flag rely on the complete set.
+            // Refuse execution if a bounding-set drop would silently lose it.
+            if effective && requested & !permitted != 0 {
+                return Err(EPERM);
+            }
         }
-        // No file capabilities are represented by the current filesystems.
-        // A regular image inherits only ambient capabilities, except for
-        // Linux's special root rules. Tracing and no_new_privs cap the gain.
-        let root = c.secure & NO_ROOT == 0;
-        let mut permitted = c.ambient;
-        if root && (self.euid == 0 || self.uid == 0) {
-            permitted |= c.bounding | c.inheritable;
+        // With both setuid-root and file capabilities, an unprivileged
+        // caller receives only the powers specified on the file.
+        let setuid_caps = file.is_some() && self.uid != 0 && self.euid == 0;
+        if c.secure & NO_ROOT == 0 && !setuid_caps {
+            if self.euid == 0 || self.uid == 0 {
+                permitted = c.bounding | c.inheritable;
+            }
+            effective |= self.euid == 0;
         }
         if limited {
             permitted &= c.permitted;
         }
-        c.permitted = permitted;
-        c.effective = if root && self.euid == 0 {
-            permitted
-        } else {
-            c.ambient
-        };
+        if changed || file.is_some() {
+            c.ambient = 0;
+        }
+        c.permitted = permitted | c.ambient;
+        c.effective = if effective { c.permitted } else { c.ambient };
         c.secure &= !KEEP_CAPS;
+        self.saved_uid = self.euid;
+        self.fsuid = self.euid;
+        self.saved_gid = self.egid;
+        self.fsgid = self.egid;
+        Ok(changed
+            || self.uid != self.euid
+            || self.gid != self.egid
+            || self.uid != 0 && (effective || c.permitted & !c.ambient != 0))
     }
 }
 

@@ -20,7 +20,13 @@ struct Key<'a> {
     name: &'a [u8],
 }
 impl<'a> Key<'a> {
-    fn user(full: &'a [u8]) -> Result<Self> {
+    fn attribute(full: &'a [u8]) -> Result<Self> {
+        if full == file_caps::KEY {
+            return Ok(Self {
+                index: file_caps::INDEX,
+                name: file_caps::SHORT,
+            });
+        }
         if full.len() > NAME {
             return Err(ERANGE);
         }
@@ -269,7 +275,7 @@ impl Fs<'_> {
         Ok(())
     }
     pub fn get_xattr(&self, n: u16, name: &[u8]) -> Result<&[u8]> {
-        self.get_key(n, Key::user(name)?)
+        self.get_key(n, Key::attribute(name)?)
     }
     pub(super) fn get_acl_ea(&self, n: u16, name: &[u8]) -> Result<&[u8]> {
         self.get_key(n, Key::acl(name)?)
@@ -289,6 +295,8 @@ impl Fs<'_> {
         walk(self.attributes(self.inode(n)?)?, |key, _| {
             let prefix = if key.index == USER_INDEX {
                 Some(PREFIX)
+            } else if key.index == file_caps::INDEX && key.name == file_caps::SHORT {
+                Some(file_caps::PREFIX)
             } else {
                 acl::name(key.index)
             };
@@ -319,10 +327,14 @@ impl Fs<'_> {
         if !matches!(flags, 0 | CREATE | REPLACE) {
             return Err(EINVAL);
         }
-        if !matches!(self.mode(n)? & 0xf000, FILE | DIR) {
+        if name == file_caps::KEY {
+            if let Some(raw) = value {
+                file_caps::FileCaps::parse(raw)?;
+            }
+        } else if !matches!(self.mode(n)? & 0xf000, FILE | DIR) {
             return Err(EPERM);
         }
-        self.set_key(n, Key::user(name)?, value, flags)
+        self.set_key(n, Key::attribute(name)?, value, flags)
     }
     pub(super) fn set_acl_ea(&mut self, n: u16, name: &[u8], value: Option<&[u8]>) -> Result<()> {
         self.set_key(n, Key::acl(name)?, value, 0)

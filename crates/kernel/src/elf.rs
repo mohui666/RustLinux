@@ -12,8 +12,10 @@ pub struct Startup<'a> {
     pub stack_limit: u64,
     pub path: &'a str,
     pub id: crate::system::Credentials,
+    pub secure: bool,
     pub random: [u8; 16],
     pub vdso_seed: u32,
+    pub layout_seed: u32,
 }
 
 const BYTES: usize = 120 * 1024;
@@ -115,11 +117,10 @@ impl Args {
         start: &Startup<'_>,
         image: Auxiliary,
     ) -> Result<()> {
-        let entropy = USER_END - 16;
+        let entropy = space.choose_layout(start.layout_seed) - 16;
         let filename = entropy - start.path.len() - 1;
         let data = filename - self.used;
         let id = start.id;
-        let secure = id.uid != id.euid || id.gid != id.egid;
         let aux = [
             (3usize, image.phdr),
             (4, 56),
@@ -134,7 +135,7 @@ impl Args {
             (14, id.egid as usize),
             (16, core::arch::x86_64::__cpuid(1).edx as usize),
             (17, HZ),
-            (23, usize::from(secure)),
+            (23, usize::from(start.secure)),
             (25, entropy),
             (26, 0),
             (27, 28), // AT_RSEQ_FEATURE_SIZE

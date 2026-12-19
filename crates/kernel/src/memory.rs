@@ -30,7 +30,9 @@ const WIPE: usize = 1 << 60;
 const PRIVATE: usize = 1 << 10;
 const NX: usize = 1 << 63;
 const ADDR: usize = 0x000f_ffff_ffff_f000;
-pub const STACK: usize = USER_END - (8 << 20);
+pub const STACK_BYTES: usize = 8 << 20;
+// Lowest possible stack reservation, plus one guard page below it.
+pub const STACK: usize = USER_END - STACK_BYTES - (16 << 20);
 const LIBRARY_END: usize = LIBRARY_BASE + (4 << 20);
 
 #[derive(Clone, Copy)]
@@ -132,6 +134,8 @@ pub struct Space {
     pub numa_modes: [u16; 3],
     pub lock_onfault: bool,
     stack_floor: usize,
+    stack_top: usize,
+    mmap_base: usize,
     pub heap: usize,
     pub brk: usize,
     pub library: u16,
@@ -152,29 +156,37 @@ fn set(table: usize, i: usize, value: usize) {
     }
 }
 impl Space {
+    // The low twelve bits choose the stack within a 16 MiB window.
+    // Independent upper bits select a top-down arena for anonymous mmap.
+    pub fn choose_layout(&mut self, seed: u32) -> usize {
+        self.stack_top = USER_END - (seed as usize & 0xfff) * PAGE;
+        self.mmap_base = STACK - PAGE - (seed as usize >> 12) * PAGE;
+        self.stack_top
+    }
     pub fn set_stack_limit(&mut self, bytes: u64) {
-        self.stack_floor = USER_END
-            .saturating_sub(bytes as usize)
-            .max(STACK)
+        self.stack_floor = self
+            .stack_top
+            .saturating_sub((bytes as usize).min(STACK_BYTES))
             .next_multiple_of(PAGE);
     }
     // Only the initial arguments need physical frames. Reserve nonresident,
     // nonexecutable pages and leave a guard between the stack and mmap.
     pub fn stack(&mut self, mem: &mut Memory, first: usize, limit: u64) -> Result<()> {
         self.set_stack_limit(limit);
-        if first < self.stack_floor || first >= USER_END {
+        let top = self.stack_top;
+        if first < self.stack_floor || first >= top {
             return Err(E2BIG);
         }
-        let mut page = STACK / PAGE;
-        while page < USER_END / PAGE {
+        let mut page = (top - STACK_BYTES) / PAGE;
+        while page < top / PAGE {
             let pt = self.prepare(mem, page)?;
-            let end = (page | 511).min(USER_END / PAGE - 1);
+            let end = (page | 511).min(top / PAGE - 1);
             while page <= end {
                 set(pt, page & 511, USER | WRITE | NX | ZERO);
                 page += 1;
             }
         }
-        self.check_write(mem, first, USER_END - first)
+        self.check_write(mem, first, top - first)
     }
     pub fn map(&mut self, mem: &mut Memory, va: usize, access: Access) -> Result<()> {
         let i = self.index(va)?;

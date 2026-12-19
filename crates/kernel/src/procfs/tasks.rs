@@ -21,6 +21,7 @@ pub(super) const TASK: &[&str] = &[
     "environ",
     "mounts",
     "mountinfo",
+    "personality",
     "task",
 ];
 pub(super) const FD_DIR: u16 = 9;
@@ -31,7 +32,8 @@ const AUXV: u16 = 13;
 const ENVIRON: u16 = 14;
 const MOUNTS: u16 = 15;
 const MOUNTINFO: u16 = 16;
-pub(super) const TASK_DIR: u16 = 17;
+const PERSONA: u16 = 17;
+pub(super) const TASK_DIR: u16 = 18;
 const FD_LINK: u16 = TASK_DIR + 1;
 const FD_INFO: u16 = FD_LINK + FD_COUNT as u16;
 const THREAD: u16 = FD_INFO + FD_COUNT as u16;
@@ -224,6 +226,11 @@ impl Kernel<'_> {
                 count
             }
             8 => self.proc_maps(t, offset, dst),
+            PERSONA => {
+                let mut text = Window::new(dst, offset);
+                writeln!(text, "{:08x}", t.personality).map_err(|_| EIO)?;
+                text.used
+            }
             kind @ (MOUNTS | MOUNTINFO) => {
                 let mut text = Window::new(dst, offset);
                 self.proc_mounts(kind == MOUNTINFO, &mut text)?;

@@ -95,7 +95,7 @@ impl Drop for Terminal {
         let _ = foreground(self.0);
     }
 }
-fn builtin(cmd: &Command<'_>) -> Result<bool> {
+fn builtin(cmd: &Command<'_>, jobs: bool) -> Result<bool> {
     match cmd.args[0] {
         "cd" => {
             path_call(CHDIR, if cmd.count > 1 { cmd.args[1] } else { "/home" }, 0)?;
@@ -117,6 +117,9 @@ fn builtin(cmd: &Command<'_>) -> Result<bool> {
         "help" => print!("{HELP}"),
         "clear" => print!("\x1b[2J\x1b[H"),
         "fg" | "bg" if cmd.count == 2 => {
+            if !jobs {
+                return Err(ENOTTY);
+            }
             let pid = cmd.args[1].parse::<usize>().map_err(|_| EINVAL)?;
             if pid < 2 || pid > i32::MAX as usize {
                 return Err(EINVAL);
@@ -146,12 +149,18 @@ fn builtin(cmd: &Command<'_>) -> Result<bool> {
     }
     Ok(true)
 }
-fn execute(p: &Pipeline<'_>) -> Result<usize> {
-    if p.count == 1 && builtin(&p.stages[0])? {
+fn execute(p: &Pipeline<'_>, jobs: bool) -> Result<usize> {
+    if p.count == 1 && builtin(&p.stages[0], jobs)? {
         return Ok(0);
     }
     let mut code = 0;
-    let _restore = Terminal(cvt(syscall(GETPGRP, 0, 0, 0))?);
+    // Only an interactive shell owns terminal job control. Commands run
+    // by a parent with pipes or redirected stdin inherit its process group.
+    let _restore = if jobs {
+        Some(Terminal(cvt(syscall(GETPGRP, 0, 0, 0))?))
+    } else {
+        None
+    };
     let mut pids = [0usize; STAGES];
     let mut from = None;
     for (j, cmd) in p.stages[..p.count].iter().enumerate() {
@@ -175,7 +184,9 @@ fn execute(p: &Pipeline<'_>) -> Result<usize> {
                 } else {
                     pids[0]
                 };
-                if syscall(SETPGID, 0, lead, 0) < 0 || (!p.background && foreground(lead).is_err())
+                if jobs
+                    && (syscall(SETPGID, 0, lead, 0) < 0
+                        || (!p.background && foreground(lead).is_err()))
                 {
                     exit(126);
                 }
@@ -197,9 +208,11 @@ fn execute(p: &Pipeline<'_>) -> Result<usize> {
             }
             Ok(pid) => {
                 pids[j] = pid;
-                cvt(syscall(SETPGID, pid, pids[0], 0))?;
-                if j == 0 && !p.background {
-                    foreground(pid)?;
+                if jobs {
+                    cvt(syscall(SETPGID, pid, pids[0], 0))?;
+                    if j == 0 && !p.background {
+                        foreground(pid)?;
+                    }
                 }
             }
         }
@@ -213,12 +226,15 @@ fn execute(p: &Pipeline<'_>) -> Result<usize> {
             None
         };
     }
+    if p.background && !jobs {
+        return Ok(0);
+    }
     if p.background {
         print!("[{}]\n", pids[p.count - 1]);
         cvt(syscall(SLEEP, 1, 0, 0))?;
     } else {
         for &pid in &pids[..p.count] {
-            let (_, status) = wait(pid, 2)?;
+            let (_, status) = wait(pid, if jobs { 2 } else { 0 })?;
             code = if status & 127 == 0 {
                 (status >> 8) as usize & 255
             } else if status & 255 == 127 {
@@ -260,7 +276,10 @@ fn shell(args: &[&str]) -> Result<()> {
     if args.len() > 1 {
         if args[1] == "-c" && args.len() > 2 {
             let mut scratch = [0; LINE];
-            exit(execute(&shell::parse(args[2].as_bytes(), &mut scratch)?)?);
+            exit(execute(
+                &shell::parse(args[2].as_bytes(), &mut scratch)?,
+                false,
+            )?);
         }
         exit(script(open(args[1], RDONLY)?)?);
     }
@@ -276,6 +295,9 @@ fn shell(args: &[&str]) -> Result<()> {
             Err(e) => error!("sh: /etc/rc: {}\n", reason(e)),
         }
     }
+    if !is_terminal(0) {
+        exit(script(0)?);
+    }
     interactive()
 }
 fn script(fd: usize) -> Result<usize> {
@@ -290,7 +312,7 @@ fn script(fd: usize) -> Result<usize> {
                 let raw = line[..used].trim_ascii();
                 if !raw.is_empty() && raw[0] != b'#' {
                     let mut buf = [0; LINE];
-                    code = execute(&shell::parse(raw, &mut buf)?)?;
+                    code = execute(&shell::parse(raw, &mut buf)?, false)?;
                 }
                 used = 0;
                 if n == 0 {
@@ -329,7 +351,7 @@ fn interactive() -> Result<()> {
             continue;
         }
         let mut scratch = [0; LINE];
-        ok = match shell::parse(&line[..size], &mut scratch).and_then(|p| execute(&p)) {
+        ok = match shell::parse(&line[..size], &mut scratch).and_then(|p| execute(&p, true)) {
             Ok(code) => code == 0,
             Err(e) => {
                 error!("sh: {}\n", reason(e));

@@ -257,9 +257,12 @@ fn startup_data(process: usize) -> Result<()> {
         }
     }
     check!(found == 31);
+    check!(syscall(PERSONALITY, usize::MAX, 0, 0) == 0);
+    check!(syscall(PERSONALITY, 8, 0, 0) == EINVAL);
     // Execute this inode again with a replacement argv and environment.
     let pid = fork()?;
     if pid == 0 {
+        check!(syscall(PERSONALITY, 0x40000, 0, 0) == 0);
         let high = FD_COUNT - 1;
         check!(syscall(DUP3, process, high, CLOEXEC) == high as isize);
         check!(syscall(FCNTL, high, 1, 0) == 1);
@@ -280,6 +283,9 @@ fn startup_data(process: usize) -> Result<()> {
     Ok(())
 }
 pub fn proc_startup() -> Result<()> {
+    check!(syscall(PERSONALITY, usize::MAX, 0, 0) == 0x40000);
+    check!(snapshot(AT_FDCWD, c"/proc/self/personality", &mut [0; 16])? == "00040000\n");
+    check!(syscall(PERSONALITY, 0, 0, 0) == 0x40000);
     let kept = FD_COUNT - 2;
     check!(syscall(FCNTL, kept + 1, 1, 0) == EBADF);
     check!(syscall(FCNTL, kept, 1, 0) == 0 && net::readable(kept, 0)?);

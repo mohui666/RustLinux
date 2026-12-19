@@ -195,6 +195,8 @@ impl Space {
             layout: self.layout,
             numa_modes: self.numa_modes,
             stack_floor: self.stack_floor,
+            stack_top: self.stack_top,
+            mmap_base: self.mmap_base,
             heap: self.heap,
             lock_future: self.lock_future,
             lock_onfault: self.lock_onfault,
@@ -215,6 +217,8 @@ impl Space {
         child.layout = self.layout;
         child.numa_modes = self.numa_modes;
         child.stack_floor = self.stack_floor;
+        child.stack_top = self.stack_top;
+        child.mmap_base = self.mmap_base;
         child.heap = self.heap;
         child.brk = self.brk;
         child.library = self.library;

@@ -3,6 +3,7 @@
 pub mod acl;
 mod cache;
 mod entries;
+pub mod file_caps;
 mod handles;
 pub mod sparse;
 mod xattr;
@@ -506,6 +507,9 @@ impl<'a> Fs<'a> {
         if !matches!(kind, FILE | DIR | LINK_MODE) || (kind == LINK_MODE && len != 0) {
             return Err(EINVAL);
         }
+        if kind == FILE {
+            self.remove_file_caps(n)?;
+        }
         if self.inline_link(off) {
             self.bytes(off + 40, 60).fill(0);
         } else if len < self.len(n)? {
@@ -571,6 +575,9 @@ impl<'a> Fs<'a> {
                 self.put32(inode + 4, data.len() as u32);
                 return Ok(data.len());
             }
+        }
+        if self.u16(inode) & 0xf000 == FILE {
+            self.remove_file_caps(n)?;
         }
         let size_slot = inode + 4;
         let mut size = self.len(n)?;

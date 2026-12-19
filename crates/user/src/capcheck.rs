@@ -1,6 +1,9 @@
 //! Native v3 capability records and the decisions they control. Keep all
 //! irreversible drops in children, and verify the result across a real exec.
 use user::*;
+mod file;
+pub use file::after_exec;
+pub(crate) use file::persist;
 
 const VERSION: u32 = 0x2008_0522;
 const FULL: u64 = (1 << 41) - 1;
@@ -215,7 +218,14 @@ fn securebits() -> Result<()> {
     check_exec(0, 0)
 }
 pub fn run() -> Result<()> {
-    for test in [records, filesystem, bounding, ambient, securebits] {
+    for test in [
+        records,
+        filesystem,
+        bounding,
+        ambient,
+        securebits,
+        file::run,
+    ] {
         let child = fork()?;
         if child == 0 {
             exit(usize::from(test().is_err()));

@@ -1,7 +1,7 @@
 //! Linux x86-64 extended attribute entry points. Normalize the four
 //! calling conventions before resolving paths and checking permissions.
 use super::*;
-use shared::fs::acl;
+use shared::fs::{acl, file_caps};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
@@ -117,7 +117,8 @@ impl Kernel<'_> {
                     return Err(ERANGE);
                 }
                 let key = &out[..i];
-                if !key.starts_with(b"user.") && acl::index(key).is_none() {
+                if !key.starts_with(b"user.") && acl::index(key).is_none() && key != file_caps::KEY
+                {
                     return Err(EOPNOTSUPP);
                 }
                 if i == 5 {
@@ -148,7 +149,13 @@ impl Kernel<'_> {
         let meta = self.fs.meta(node)?;
         let id = self.tasks[self.current].id;
         let is_acl = acl::index(name).is_some();
-        if req.action != Action::List && !is_acl {
+        let is_caps = name == file_caps::KEY;
+        if req.action == Action::List || is_caps {
+            // A dirty MAP_SHARED page revokes the capability xattr even
+            // if the writer did not explicitly call msync.
+            let now = self.now() as u32;
+            self.mem.flush_pages(&mut self.fs, Some(node), now)?;
+        } else if !is_acl {
             let kind = meta.mode & 0xf000;
             if !matches!(kind, FILE | DIR) {
                 return Err(if writing { EPERM } else { ENODATA });
@@ -183,6 +190,10 @@ impl Kernel<'_> {
         let data = if req.action == Action::List {
             let len = disk.list_xattrs(index, &mut buf)?;
             &buf[..len]
+        } else if is_caps {
+            let data = disk.file_caps(index)?.ok_or(ENODATA)?.xattr();
+            buf[..data.len()].copy_from_slice(&data);
+            &buf[..data.len()]
         } else if is_acl {
             let len = disk.get_acl_xattr(index, name, &mut buf)?;
             &buf[..len]

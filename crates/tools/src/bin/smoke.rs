@@ -426,6 +426,8 @@ fn quick() -> io::Result<()> {
     guest.verify_output("uname", &format!("RustLinux {ABI_RELEASE} x86_64\n"))?;
     guest.verify_output("echo hello > /tmp/smoke", "")?;
     guest.verify_output("cat /tmp/smoke | wc", "1 1 6\n")?;
+    guest.verify_output("cat /tmp/smoke | sh -c cat | wc", "1 1 6\n")?;
+    guest.verify_output("echo 'echo piped' | sh", "piped\n")?;
     guest.verify_output("rm /tmp/smoke", "")?;
     let reply = guest.command("ping 127.0.0.1")?;
     ensure!(reply.starts_with("16 bytes from 127.0.0.1: "), reply)?;

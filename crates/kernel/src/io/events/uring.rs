@@ -1,5 +1,7 @@
 //! Linux io_uring. SQEs execute on the submitting task, with kernel-owned
 //! cursors and references. Polls and timeouts remain pending between calls.
+mod chain;
+mod control;
 mod enter;
 mod pages;
 mod pipe;
@@ -7,6 +9,7 @@ mod register;
 mod submit;
 
 use super::*;
+use chain::{Await, End, Pending};
 use pages::Pages;
 
 const RINGS: usize = 8;
@@ -26,6 +29,7 @@ struct Ring {
     count: usize,
     notifier: Option<usize>,
     pending: u32,
+    sequence: u32,
 }
 
 impl Ring {
@@ -38,44 +42,12 @@ impl Ring {
         count: 0,
         notifier: None,
         pending: 0,
+        sequence: 0,
     };
 
-    fn full(&self) -> bool {
-        self.pending + self.pages.available() >= self.pages.cq
+    fn credits(&self) -> u32 {
+        self.pages.cq - self.pending - self.pages.available()
     }
-}
-
-#[derive(Clone, Copy)]
-enum Await {
-    Poll {
-        target: usize,
-        mask: u32,
-    },
-    Pipe(pipe::PipeIo),
-    Timer {
-        deadline: u64,
-        start: u32,
-        count: u32,
-        success: bool,
-    },
-}
-
-impl Await {
-    fn target(self) -> Option<usize> {
-        match self {
-            Await::Poll { target, .. } => Some(target),
-            Await::Pipe(io) => Some(io.target),
-            Await::Timer { .. } => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Pending {
-    owner: usize,
-    slot: usize,
-    data: usize,
-    wait: Await,
 }
 
 pub(super) struct Rings {
@@ -83,6 +55,7 @@ pub(super) struct Rings {
     waits: [Option<Pending>; IN_FLIGHT],
     active: usize,
     serial: usize,
+    next: u64,
 }
 
 impl Rings {
@@ -92,6 +65,7 @@ impl Rings {
             waits: [None; IN_FLIGHT],
             active: 0,
             serial: 0,
+            next: 0,
         }
     }
 
@@ -126,7 +100,7 @@ impl Rings {
         }
         self.waits[pos] = Some(pending);
         self.active += 1;
-        self.rings[pending.slot].pending += 1;
+        self.rings[pending.slot].pending += 1 + u32::from(pending.guard.is_some());
         true
     }
 
@@ -227,7 +201,7 @@ impl Kernel<'_> {
         }
         for i in 0..IN_FLIGHT {
             if self.files.events.uring.waits[i].is_some_and(|p| p.owner == owner) {
-                self.finish_uring(i, CANCELLED);
+                self.finish_uring(i, CANCELLED, End::Teardown);
             }
         }
     }
@@ -238,7 +212,7 @@ impl Kernel<'_> {
         };
         for i in 0..IN_FLIGHT {
             if self.files.events.uring.waits[i].is_some_and(|wait| wait.slot == slot) {
-                self.finish_uring(i, CANCELLED);
+                self.finish_uring(i, CANCELLED, End::Teardown);
             }
         }
         let ring = core::mem::replace(&mut self.files.events.uring.rings[slot], Ring::EMPTY);
@@ -248,8 +222,11 @@ impl Kernel<'_> {
         }
     }
 
-    fn complete_uring(&mut self, slot: usize, data: usize, result: isize) {
+    fn complete_uring(&mut self, slot: usize, data: usize, result: isize, timer: bool) {
         let ring = &mut self.files.events.uring.rings[slot];
+        if !timer {
+            ring.sequence = ring.sequence.wrapping_add(1);
+        }
         ring.pages.complete(data, result);
         let event = ring.notifier.filter(|_| ring.pages.notify());
         self.files
@@ -258,66 +235,6 @@ impl Kernel<'_> {
             .notify(ring.index, IN | ready::RDNORM);
         if let Some(idx) = event {
             self.notify_counter(idx);
-        }
-    }
-
-    fn finish_uring(&mut self, pos: usize, result: isize) {
-        let uring = &mut self.files.events.uring;
-        let Some(p) = uring.waits[pos].take() else {
-            return;
-        };
-        uring.active -= 1;
-        uring.rings[p.slot].pending -= 1;
-        self.complete_uring(p.slot, p.data, result);
-        if let Await::Pipe(io) = p.wait {
-            io.release(&mut self.mem);
-        }
-        if let Some(target) = p.wait.target() {
-            let _ = self.put_file(target, None);
-        }
-    }
-
-    pub fn poll_uring(&mut self) {
-        while self.files.events.uring.active != 0 {
-            let before = self.files.events.uring.active;
-            for pos in 0..IN_FLIGHT {
-                let Some(p) = self.files.events.uring.waits[pos] else {
-                    continue;
-                };
-                let result = match p.wait {
-                    Await::Pipe(io) => match io.retry(self, p.owner) {
-                        Ok(n) => n as isize,
-                        Err(EAGAIN) => continue,
-                        Err(e) => e,
-                    },
-                    Await::Poll { target, mask } => {
-                        let bits = self.async_ready(target, self.tasks[p.owner].pid) & mask;
-                        if bits == 0 {
-                            continue;
-                        }
-                        bits as isize
-                    }
-                    Await::Timer {
-                        deadline,
-                        start,
-                        count,
-                        success,
-                    } => {
-                        let tail = self.files.events.uring.rings[p.slot].pages.tail;
-                        if count != 0 && tail.wrapping_sub(start) >= count {
-                            0
-                        } else if self.clock_ns(1).is_ok_and(|t| t >= deadline) {
-                            if success { 0 } else { TIME_EXPIRED }
-                        } else {
-                            continue;
-                        }
-                    }
-                };
-                self.finish_uring(pos, result);
-            }
-            if self.files.events.uring.active == before {
-                break;
-            }
         }
     }
 }

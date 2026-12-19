@@ -1,9 +1,14 @@
-//! Read each SQE once. Completion records contain the original 64-bit
-//! user_data, a signed result and zero flags.
+//! Snapshot a whole link before publishing SQ head. Validate its queue
+//! capacity and prepare all work that can outlive the submitting syscall
+//! before the first operation can change a file or a user buffer.
 mod filesystem;
+mod prepare;
 use super::*;
+use chain::Guard;
 
 const FIXED: usize = 1;
+const LINK: usize = 4;
+const HARDLINK: usize = 8;
 const NOP: usize = 0;
 const READ_VECTOR: usize = 1;
 const WRITE_VECTOR: usize = 2;
@@ -13,6 +18,7 @@ const POLL_REMOVE: usize = 7;
 const TIMEOUT: usize = 11;
 const TIMEOUT_REMOVE: usize = 12;
 const CANCEL: usize = 14;
+const LINK_TIMEOUT: usize = 15;
 const CLOSE_FILE: usize = 19;
 const READ_BYTES: usize = 22;
 const WRITE_BYTES: usize = 23;
@@ -29,6 +35,7 @@ pub(super) fn supported(op: usize) -> bool {
                 | TIMEOUT
                 | TIMEOUT_REMOVE
                 | CANCEL
+                | LINK_TIMEOUT
                 | CLOSE_FILE
                 | READ_BYTES
                 | WRITE_BYTES
@@ -42,161 +49,246 @@ pub(super) fn pipe_mode(op: usize) -> (bool, bool) {
     )
 }
 
+type Sqe = [usize; 8];
+
+#[derive(Clone, Copy)]
+enum Work {
+    Sync(Sqe),
+    Wait(Await),
+    Guard(Guard),
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    work: Work,
+    data: usize,
+    op: usize,
+    hard: bool,
+}
+
+impl Entry {
+    fn raw(mut sqe: Sqe) -> Self {
+        let flags = sqe[0] >> 8;
+        sqe[0] &= !((LINK | HARDLINK) << 8);
+        Self {
+            op: sqe[0] & 255,
+            data: sqe[4],
+            hard: flags & HARDLINK != 0,
+            work: Work::Sync(sqe),
+        }
+    }
+
+    fn discard(self, kernel: &mut Kernel<'_>) {
+        if let Work::Wait(wait) = self.work {
+            wait.release(kernel);
+        }
+    }
+}
+
 impl Kernel<'_> {
+    #[inline(never)]
     pub(super) fn run_uring(&mut self, slot: usize, count: u32) -> Result<usize> {
         let ring = &self.files.events.uring.rings[slot];
-        let limit = ring.pages.submitted().min(count);
+        let limit = ring.pages.submitted().min(count) as usize;
+        if limit == 0 {
+            return Ok(0);
+        }
         let all = ring.pages.flags & SUBMIT_ALL != 0;
         let mut submitted = 0;
-        for _ in 0..limit {
-            let ring = &mut self.files.events.uring.rings[slot];
-            // Every pending poll/timer also owns a credit. A full CQ
-            // stops consumption before any file operation is performed.
-            if ring.full() {
-                if submitted == 0 {
-                    return Err(EBUSY);
+        let mut entries = [Entry::raw([0; 8]); IN_FLIGHT];
+        while submitted < limit {
+            let ring = &self.files.events.uring.rings[slot];
+            let mut n = 0;
+            while submitted + n < limit {
+                if n == entries.len() {
+                    return if submitted > 0 {
+                        Ok(submitted)
+                    } else {
+                        Err(E2BIG)
+                    };
                 }
-                break;
+                let Some(sqe) = ring.pages.peek(n as u32) else {
+                    // Consume one bad SQ index, but never issue the incomplete
+                    // prefix of a link targeting that index.
+                    self.files.events.uring.rings[slot]
+                        .pages
+                        .consume(n as u32 + 1, true);
+                    for entry in &entries[..n] {
+                        self.complete_uring(slot, entry.data, CANCELLED, false);
+                    }
+                    return Ok(submitted + n);
+                };
+                if n >= ring.credits() as usize {
+                    return if submitted > 0 {
+                        Ok(submitted)
+                    } else {
+                        Err(EBUSY)
+                    };
+                }
+                entries[n] = Entry::raw(sqe);
+                n += 1;
+                if sqe[0] & ((LINK | HARDLINK) << 8) == 0 {
+                    break;
+                }
             }
-            let Some(sqe) = ring.pages.take() else { break };
-            submitted += 1;
-            let result = loop {
-                let result = self.issue_uring(slot, sqe);
-                if matches!(result, Err(EFAULT))
-                    && let Some(va) = self.tasks[self.current].space.missing.take()
-                    && self.page_in(va).is_ok()
-                {
-                    continue;
+            let batch = &mut entries[..n];
+            let prepared = self.prepare_chain(slot, batch);
+            if let Ok(needed) = prepared
+                && needed + self.files.events.uring.active > IN_FLIGHT
+            {
+                for e in batch {
+                    e.discard(self);
                 }
-                break result;
-            };
-            match result {
-                Ok(Some(wait)) => {
-                    let accepted = self.files.events.uring.queue(Pending {
-                        owner: self.current,
+                return if submitted > 0 {
+                    Ok(submitted)
+                } else {
+                    Err(EBUSY)
+                };
+            }
+            self.files.events.uring.rings[slot]
+                .pages
+                .consume(n as u32, false);
+            submitted += n;
+            if let Err((bad, error)) = prepared {
+                for (i, entry) in batch.iter().enumerate() {
+                    entry.discard(self);
+                    self.complete_uring(
                         slot,
-                        data: sqe[4],
-                        wait,
-                    });
-                    if !accepted {
-                        if let Await::Pipe(io) = wait {
-                            io.release(&mut self.mem);
-                        }
-                        self.complete_uring(slot, sqe[4], EAGAIN);
-                        if !all {
-                            break;
-                        }
-                        continue;
-                    }
-                    if let Some(target) = wait.target() {
-                        self.files.retain(target);
-                    }
+                        entry.data,
+                        if i == bad { error } else { CANCELLED },
+                        false,
+                    );
                 }
-                Ok(None) => {}
-                Err(e) => {
-                    self.complete_uring(slot, sqe[4], e);
-                    if !all {
-                        break;
-                    }
+                if !all {
+                    break;
                 }
+            } else {
+                self.issue_chain(slot, batch);
             }
         }
         Ok(submitted)
     }
 
-    fn issue_uring(
+    fn issue_chain(&mut self, slot: usize, entries: &[Entry]) {
+        let mut after = 0;
+        let mut cancel = false;
+        for (i, &entry) in entries.iter().enumerate() {
+            if matches!(entry.work, Work::Guard(_)) {
+                continue;
+            }
+            let guard = match entries.get(i + 1).map(|e| e.work) {
+                Some(Work::Guard(guard)) => Some(guard),
+                _ => None,
+            };
+            if cancel {
+                entry.discard(self);
+                self.complete_uring(slot, entry.data, CANCELLED, false);
+                if let Some(g) = guard {
+                    self.complete_uring(slot, g.data, CANCELLED, true);
+                }
+                continue;
+            }
+            match entry.work {
+                Work::Guard(_) => continue,
+                Work::Sync(sqe) => {
+                    let (result, short) = loop {
+                        match self.issue_sync(slot, sqe) {
+                            Ok((n, short)) => break (n as isize, short),
+                            Err(EFAULT) if self.retry_uring_fault() => continue,
+                            Err(e) => break (e, false),
+                        }
+                    };
+                    self.complete_uring(slot, entry.data, result, false);
+                    if let Some(g) = guard {
+                        self.complete_uring(slot, g.data, CANCELLED, true);
+                    }
+                    cancel = (result < 0 || short) && !entry.hard;
+                }
+                Work::Wait(wait) => {
+                    let uring = &mut self.files.events.uring;
+                    uring.next = uring.next.wrapping_add(1).max(1);
+                    let mut p = Pending {
+                        owner: self.current,
+                        slot,
+                        data: entry.data,
+                        op: entry.op,
+                        key: uring.next,
+                        after,
+                        hard: entry.hard,
+                        guard,
+                        wait,
+                    };
+                    if after == 0 {
+                        p.activate(uring.rings[slot].sequence);
+                        if let Some(result) = p.poll(self) {
+                            cancel = p.complete(self, result, End::Normal);
+                            continue;
+                        }
+                    }
+                    if self.files.events.uring.queue(p) {
+                        after = p.key;
+                    } else {
+                        cancel = p.complete(self, EAGAIN, End::Teardown);
+                    }
+                }
+            }
+        }
+    }
+
+    fn retry_uring_fault(&mut self) -> bool {
+        self.tasks[self.current]
+            .space
+            .missing
+            .take()
+            .is_some_and(|va| self.page_in(va).is_ok())
+    }
+
+    fn issue_sync(
         &mut self,
         slot: usize,
-        sqe @ [word, off, addr, length, data, extra, attr, attrmask]: [usize; 8],
-    ) -> Result<Option<Await>> {
+        sqe @ [word, off, addr, length, _, extra, ..]: Sqe,
+    ) -> Result<(usize, bool)> {
         let op = word & 0xff;
-        let flags = (word >> 8) & 0xff;
+        let fixed = word & 0x100 != 0;
         let fd = word >> 32;
         let len = length as u32 as usize;
         let opt = length >> 32;
-        if !supported(op)
-            || flags & !FIXED != 0
-            || (word as u32 >> 16 != 0
-                && !matches!(op, READ_BYTES | WRITE_BYTES | READ_VECTOR | WRITE_VECTOR))
-            || (extra != 0 && op != CLOSE_FILE && !filesystem::direct(op))
-            || attr != 0
-            || attrmask != 0
-        {
-            return Err(EOPNOTSUPP);
-        }
-        if filesystem::supported(op) {
-            let result = self.uring_filesystem(slot, sqe)?;
-            self.complete_uring(slot, data, result as isize);
-            return Ok(None);
-        }
-        if op == CLOSE_FILE {
-            if flags != 0 {
-                return Err(EBADF);
+        let n = match op {
+            op if filesystem::supported(op) => self.uring_filesystem(slot, sqe)?,
+            CLOSE_FILE => {
+                if extra == 0 {
+                    let idx = self.file(fd)?;
+                    if matches!(self.files.events.objects[idx], Some(Event::Uring(_))) {
+                        return Err(EBADF);
+                    }
+                    self.close(self.current, fd)?;
+                } else {
+                    let idx = self.files.events.uring.rings[slot]
+                        .fixed
+                        .get_mut((extra >> 32) - 1)
+                        .and_then(Option::take)
+                        .ok_or(EBADF)?;
+                    self.put_file(idx, None)?;
+                }
+                0
             }
-            if off != 0 || addr != 0 || length != 0 || extra as u32 != 0 || (extra != 0 && fd != 0)
-            {
-                return Err(EINVAL);
-            }
-            if extra == 0 {
-                let idx = self.file(fd)?;
-                if matches!(self.files.events.objects[idx], Some(Event::Uring(_))) {
+            CANCEL | POLL_REMOVE => self.cancel_uring(slot, sqe, op == POLL_REMOVE)?,
+            TIMEOUT_REMOVE => self.control_timeout(slot, sqe)?,
+            _ => {
+                let index = self.uring_target(slot, fd, fixed)?;
+                let f = self.files.table[index];
+                if f.flags & O_PATH != 0 {
                     return Err(EBADF);
                 }
-                self.close(self.current, fd)?;
-            } else {
-                // The direct-close ABI uses a one-based fixed slot.
-                let slot_index = (extra >> 32) - 1;
-                let place = self.files.events.uring.rings[slot]
-                    .fixed
-                    .get_mut(slot_index)
-                    .ok_or(EBADF)?;
-                let idx = place.take().ok_or(EBADF)?;
-                self.put_file(idx, None)?;
-            }
-            self.complete_uring(slot, data, 0);
-            return Ok(None);
-        }
-        let needs_file = matches!(
-            op,
-            READ_VECTOR | WRITE_VECTOR | SYNC | POLL_ADD | READ_BYTES | WRITE_BYTES
-        );
-        let index = if !needs_file {
-            if flags != 0 {
-                return Err(EINVAL);
-            }
-            0
-        } else if flags & FIXED != 0 {
-            self.files.events.uring.rings[slot]
-                .fixed
-                .get(fd)
-                .copied()
-                .flatten()
-                .ok_or(EBADF)?
-        } else {
-            self.file(fd)?
-        };
-        if needs_file && self.files.table[index].flags & O_PATH != 0 {
-            return Err(EBADF);
-        }
-        let result = match op {
-            NOP => {
-                if opt != 0 {
-                    return Err(EOPNOTSUPP);
+                if op == SYNC {
+                    if opt & !1 != 0 || addr != 0 || !matches!(f.kind, Kind::Disk(_)) {
+                        return Err(EINVAL);
+                    }
+                    self.flush_maps()?;
+                    self.fs.sync()?;
+                    return Ok((0, false));
                 }
-                Ok(0)
-            }
-            READ_BYTES | WRITE_BYTES | READ_VECTOR | WRITE_VECTOR => {
-                let priority = self.tasks[self.current].request_priority((word >> 16) as u16)?;
-                if matches!(
-                    self.files.table[index].kind,
-                    Kind::Reader(_) | Kind::Writer(_)
-                ) {
-                    return self.submit_pipe(slot, index, sqe, priority);
-                }
-                if !matches!(
-                    self.files.table[index].kind,
-                    Kind::Disk(_) | Kind::Device(_, _)
-                ) {
+                if !matches!(f.kind, Kind::Disk(_) | Kind::Device(_, _)) {
                     return Err(EOPNOTSUPP);
                 }
                 let operation = match op {
@@ -205,86 +297,24 @@ impl Kernel<'_> {
                     READ_BYTES => PREAD64,
                     WRITE_BYTES => PWRITE64,
                     READ_VECTOR => PREADV2,
-                    _ => PWRITEV2,
+                    WRITE_VECTOR => PWRITEV2,
+                    _ => return Err(EOPNOTSUPP),
                 };
-                self.io_by_index(operation, [index, addr, len, off, fd], opt)
-            }
-            SYNC => {
-                if opt & !1 != 0
-                    || addr != 0
-                    || !matches!(self.files.table[index].kind, Kind::Disk(_))
-                {
-                    return Err(EINVAL);
-                }
-                self.flush_maps()?;
-                self.fs.sync()?;
-                Ok(0)
-            }
-            POLL_ADD => {
-                if len != 0 || off != 0 || addr != 0 || opt & !0x23ff != 0 {
-                    return Err(EOPNOTSUPP);
-                }
-                if matches!(self.files.events.objects[index], Some(Event::Uring(_))) {
-                    return Err(EOPNOTSUPP);
-                }
-                let mask = opt as u32 | ready::ERR | ready::HUP;
-                let bits = self.readiness(index)? & mask;
-                if bits == 0 {
-                    return Ok(Some(Await::Poll {
-                        target: index,
-                        mask,
-                    }));
-                }
-                Ok(bits as usize)
-            }
-            TIMEOUT => {
-                if len != 1 || off > u32::MAX as usize || opt & !0x21 != 0 {
-                    return Err(EINVAL);
-                }
-                let mut raw = [0; 16];
-                self.tasks[self.current].space.read(addr, &mut raw)?;
-                let ns = crate::time::decode(raw)?;
-                let deadline = if opt & 1 == 0 {
-                    self.clock_ns(1)?.saturating_add(ns)
+                let expected = if pipe_mode(op).1 {
+                    self.uring_vector_size(addr, len)?
                 } else {
-                    ns
+                    len
                 };
-                let start = self.files.events.uring.rings[slot].pages.tail;
-                return Ok(Some(Await::Timer {
-                    deadline,
-                    start,
-                    count: off as u32,
-                    success: opt & 32 != 0,
-                }));
+                let n = self.io_by_index(operation, [index, addr, len, off, fd], opt)?;
+                return Ok((n, n != expected));
             }
-            POLL_REMOVE | TIMEOUT_REMOVE | CANCEL => {
-                if len != 0 || off != 0 || opt != 0 {
-                    return Err(EOPNOTSUPP);
-                }
-                let pos = self
-                    .files
-                    .events
-                    .uring
-                    .waits
-                    .iter()
-                    .position(|p| {
-                        p.is_some_and(|p| {
-                            p.slot == slot
-                                && p.data == addr
-                                && match p.wait {
-                                    Await::Poll { .. } => op != TIMEOUT_REMOVE,
-                                    Await::Pipe(_) => op == CANCEL,
-                                    Await::Timer { .. } => op != POLL_REMOVE,
-                                }
-                        })
-                    })
-                    .ok_or(ENOENT)?;
-                self.finish_uring(pos, CANCELLED);
-                Ok(0)
-            }
-            _ => return Err(EOPNOTSUPP),
         };
-        self.complete_uring(slot, data, result? as isize);
-        Ok(None)
+        Ok((n, false))
+    }
+
+    #[inline(never)]
+    fn uring_vector_size(&self, addr: usize, len: usize) -> Result<usize> {
+        let mut storage = [[0; 16]; MAX_IOV];
+        self.import_iov(addr, storage.get_mut(..len).ok_or(EINVAL)?)
     }
 }

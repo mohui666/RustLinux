@@ -73,6 +73,7 @@ impl Kernel<'_> {
         if self.fs.is_dir(node)? {
             return Err(EISDIR);
         }
+        self.check_text_write(node)?;
         self.fs.allow_write(node, false)?;
         let end = offset
             .checked_add(len)

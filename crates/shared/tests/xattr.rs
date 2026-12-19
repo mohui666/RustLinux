@@ -251,3 +251,44 @@ fn acl_inheritance_rollback_and_validation() -> Result<()> {
     assert!(matches!(Fs::mount(&mut disk), Err(EIO)));
     Ok(())
 }
+
+#[test]
+fn file_capability_words_and_mutation_revoke() -> Result<()> {
+    use file_caps::{FileCaps, KEY};
+    let mut disk = vec![0; RAM_SIZE];
+    let mut fs = Fs::format(&mut disk)?;
+    let file = fs.create(ROOT, "binary", FILE | 0o755)?;
+    let caps = FileCaps {
+        permitted: 1 << 34 | 1 << 13,
+        inheritable: 1 << 37 | 1,
+        effective: true,
+    };
+    let value = caps.xattr();
+    fs.set_xattr(file, KEY, Some(&value), 1)?;
+    let block = word(&disk, inode(file) + SLOT) as usize * BLOCK;
+    assert_eq!(&disk[block + 32..block + 34], &[10, 6]);
+    assert_eq!(&disk[block + 48..block + 58], b"capability");
+    for (i, part) in [0x0200_0001, 1 << 13, 1, 4, 32].into_iter().enumerate() {
+        assert_eq!(word(&disk, block + BLOCK - 20 + i * 4), part);
+    }
+    let mut fs = Fs::mount(&mut disk)?;
+    assert_eq!(fs.file_caps(file)?, Some(caps));
+    let mut invalid = value;
+    invalid[0] |= 2;
+    assert_eq!(fs.set_xattr(file, KEY, Some(&invalid), 0), Err(EINVAL));
+    assert_eq!(fs.file_caps(file)?, Some(caps));
+    fs.set_xattr(file, b"user.tag", Some(b"keep"), 1)?;
+    fs.write(file, 0, b"")?;
+    assert_eq!(fs.file_caps(file)?, Some(caps));
+    fs.write(file, 0, b"content")?;
+    assert!(fs.file_caps(file)?.is_none());
+    fs.set_xattr(file, KEY, Some(&value), 1)?;
+    fs.change_range(file, 0..3, sparse::RangeOp::Punch)?;
+    assert!(fs.file_caps(file)?.is_none());
+    fs.set_xattr(file, KEY, Some(&value), 1)?;
+    fs.resize(file, 3)?;
+    assert!(fs.file_caps(file)?.is_none());
+    assert_eq!(fs.get_xattr(file, b"user.tag")?, b"keep");
+    Fs::mount(&mut disk)?;
+    Ok(())
+}

@@ -200,28 +200,31 @@ impl Pages {
         compiler_fence(Ordering::Acquire);
         Ok(())
     }
-    pub fn take(&mut self) -> Option<[usize; 8]> {
-        let i = (self.head & (self.sq - 1)) as usize;
+    pub fn peek(&self, offset: u32) -> Option<[usize; 8]> {
+        let i = (self.head.wrapping_add(offset) & (self.sq - 1)) as usize;
         let index = if self.array == 0 {
             i
         } else {
             self.load(self.array + 4 * i) as usize
         };
-        self.head = self.head.wrapping_add(1);
-        let request = if index < self.sq as usize {
+        if index < self.sq as usize {
             let offset = index * SQE;
             let ptr = self.sqes[offset / PAGE] + offset % PAGE;
             // SAFETY: one aligned 64-byte slot never crosses a page, and
             // the untrusted SQ array index was checked against kernel size.
             Some(unsafe { core::ptr::read_volatile(ptr as *const [usize; 8]) })
         } else {
+            None
+        }
+    }
+    pub fn consume(&mut self, entries: u32, dropped: bool) {
+        self.head = self.head.wrapping_add(entries);
+        if dropped {
             self.dropped = self.dropped.wrapping_add(1);
             self.store(SQ_DROPPED, self.dropped);
-            None
-        };
+        }
         compiler_fence(Ordering::Release);
         self.store(SQ_HEAD, self.head);
-        request
     }
     pub fn complete(&mut self, data: usize, result: isize) {
         let index = (self.tail & (self.cq - 1)) as usize;

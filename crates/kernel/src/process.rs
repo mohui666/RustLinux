@@ -1,4 +1,5 @@
 mod control;
+mod keyring;
 mod reparent;
 pub mod seccomp;
 mod spawn;
@@ -14,6 +15,19 @@ use shared::{abi::*, fs::ROOT};
 
 pub const SLOTS: usize = 64;
 const PRIORITY: u16 = 20;
+const ADDR_NO_RANDOMIZE: u32 = 0x0004_0000;
+
+impl Task {
+    pub fn set_personality(&mut self, value: u32) -> Result<usize> {
+        let old = self.personality;
+        match value {
+            u32::MAX => {}
+            0 | ADDR_NO_RANDOMIZE => self.personality = value,
+            _ => return Err(EINVAL),
+        }
+        Ok(old as usize)
+    }
+}
 #[derive(Default, Clone, Copy, PartialEq)]
 pub enum State {
     #[default]
@@ -70,6 +84,7 @@ pub struct Task {
     pub nondumpable: bool,
     pub subreaper: bool,
     pub mempolicy: u16,
+    pub personality: u32,
     pub seccomp: seccomp::Policy,
     pub landlock: u64,
     pub io_priority: crate::system::IoPriority,
@@ -81,6 +96,7 @@ pub struct Task {
     pub priority: u16,
     pub root: u16,
     pub signals: crate::signal::Signals,
+    keys: keyring::Attached,
     pub start_ticks: usize,
     pub system_ticks: usize,
     pub child_ticks: usize,
@@ -106,6 +122,7 @@ pub struct Kernel<'a> {
     pub domain: [u8; 65],
     pub machine: crate::info::Machine,
     pub filters: seccomp::Programs,
+    keys: keyring::Store,
     pub timezone: [u8; 8],
     pub micros: usize,
     pub epoch: usize,
@@ -145,8 +162,10 @@ pub fn boot() -> Result<()> {
         path: "/bin/sh",
         stack_limit: crate::system::initial_limits()[3][0],
         id: crate::system::Credentials::default(),
+        secure: false,
         random: entropy.seed()?,
         vdso_seed: u32::from_le_bytes(entropy.seed()?.as_chunks::<4>().0[0]),
+        layout_seed: u32::from_le_bytes(entropy.seed()?.as_chunks::<4>().0[0]),
     };
     let fs = crate::vfs::Vfs::new(fs, device, entropy.seed()?)?;
     let init = elf::Program::parse(&fs, executable, 0, false)?;
@@ -157,6 +176,7 @@ pub fn boot() -> Result<()> {
         domain: initial_name(),
         machine: crate::info::Machine::new(),
         filters: seccomp::Programs::new(),
+        keys: keyring::Store::new(),
         timezone: [0; 8],
         micros: 0,
         epoch: crate::system::rtc(),
@@ -236,6 +256,7 @@ impl Kernel<'_> {
                 return Err(ENOEXEC);
             }
             self.fs.permit(n, &self.tasks[i].id, 4)?;
+            self.check_text(n)?;
             if self.tasks[i].landlock != 0 {
                 self.landlock_exec(n, &self.file_name(self.tasks[i].cwd, name, n)?)?;
             }
@@ -449,6 +470,7 @@ impl Kernel<'_> {
         }
         self.fs.permit(n, &id, 1)?;
         self.landlock_exec(n, &exe_name)?;
+        self.check_text(n)?;
         let mut line = [0u8; 1024];
         let len = self.fs.read(n, 0, &mut line)?;
         if line.starts_with(b"#!") {
@@ -469,6 +491,7 @@ impl Kernel<'_> {
             };
             args.script(exe.rsplit('/').next().ok_or(ENOEXEC)?, opt, path)?;
             n = self.resolve(exe)?;
+            self.check_text(n)?;
             exe_name = self.file_name(self.tasks[i].cwd, exe, n)?;
             self.landlock_exec(n, &exe_name)?;
         }
@@ -478,7 +501,36 @@ impl Kernel<'_> {
             return Err(EACCES);
         }
         self.fs.permit(n, &id, 1)?;
-        let random = self.entropy.seed()?;
+        let mut exec_id = id;
+        let limited = self.tasks[i].trace.attached || self.tasks[i].no_new_privs;
+        let file_caps = if options.nosuid() {
+            None
+        } else {
+            if !limited {
+                if m.mode & 0o4000 != 0 {
+                    exec_id.euid = m.uid;
+                }
+                if m.mode & 0o2010 == 0o2010 {
+                    exec_id.egid = m.gid;
+                }
+            }
+            let (disk, index) = self.fs.split(n);
+            disk.file_caps(index)?
+        };
+        let changed = (exec_id.euid, exec_id.egid) != (id.euid, id.egid);
+        let secure_exec = exec_id.exec_caps(limited, changed, file_caps)?;
+        // Privilege transitions clear the layout flag. AT_RANDOM always
+        // gets its own fresh entropy, independently of address placement.
+        let personality = if secure_exec {
+            0
+        } else {
+            self.tasks[i].personality
+        };
+        let random = if personality & ADDR_NO_RANDOMIZE != 0 {
+            [0; 16]
+        } else {
+            self.entropy.seed()?
+        };
         let seed =
             |i: usize| u32::from_le_bytes([random[i], random[i + 1], random[i + 2], random[i + 3]]);
         let program = elf::Program::parse(&self.fs, n, seed(0), false)?;
@@ -492,6 +544,7 @@ impl Kernel<'_> {
                 return Err(EACCES);
             }
             self.fs.permit(loader, &id, 1)?;
+            self.check_text(loader)?;
             let name = self.file_name(self.tasks[i].cwd, path, loader)?;
             self.landlock_exec(loader, &name)?;
             let image = elf::Program::parse(&self.fs, loader, seed(4), true).map_err(|e| {
@@ -505,25 +558,15 @@ impl Kernel<'_> {
         } else {
             None
         };
-        let mut start = elf::Startup {
+        let start = elf::Startup {
             stack_limit: self.tasks[i].limits[3][0],
             path,
-            id,
+            id: exec_id,
+            secure: secure_exec,
             random: self.entropy.seed()?,
             vdso_seed: seed(8),
+            layout_seed: seed(12),
         };
-        if !self.tasks[i].trace.attached && !self.tasks[i].no_new_privs && !options.nosuid() {
-            if m.mode & 0o4000 != 0 {
-                start.id.euid = m.uid;
-            }
-            if m.mode & 0o2010 == 0o2010 {
-                start.id.egid = m.gid;
-            }
-        }
-        start.id.exec_caps(
-            self.tasks[i].no_new_privs || self.tasks[i].trace.attached,
-            (start.id.euid, start.id.egid) != (id.euid, id.egid),
-        );
         let (mut space, frame) =
             elf::image(&self.fs, &program, loader, &mut self.mem, &args, &start)?;
         if let Err(e) = self.unshare_files(i) {
@@ -539,7 +582,9 @@ impl Kernel<'_> {
         self.detach_actions(i);
         self.release_screen(i);
         let t = &mut self.tasks[i];
+        t.personality = personality;
         t.signals.reset_exec();
+        t.keys.reset_exec();
         t.clear_tid = 0;
         t.delay = None;
         t.batch = None;
@@ -556,7 +601,8 @@ impl Kernel<'_> {
         t.exe = n;
         t.exe_name = exe_name;
         t.fpu = arch::Fpu::default();
-        if t.id.euid != start.id.euid
+        if secure_exec
+            || t.id.euid != start.id.euid
             || t.id.egid != start.id.egid
             || t.id.fsuid != start.id.fsuid
             || t.id.fsgid != start.id.fsgid
@@ -578,6 +624,7 @@ impl Kernel<'_> {
         if t.nondumpable {
             self.retire_perf(i);
         }
+        self.collect_keys();
         // Release old image references before close-on-exec and retiring
         // mappings. If another kind of reference remains, its last release
         // owns reclamation. An unlinked inode must only be freed once.
@@ -687,6 +734,7 @@ impl Kernel<'_> {
         t.state = State::Zombie(status);
         let (tid, group, undo_id) = (t.pid, t.tgid, t.undo_id);
         let old = core::mem::take(&mut t.exe);
+        self.collect_keys();
         self.release_vfork(tid);
         if self.tasks.iter().any(|t| t.alive() && t.undo_id == undo_id) {
             self.ipc.collect(&mut self.mem);

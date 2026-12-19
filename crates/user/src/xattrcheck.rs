@@ -147,12 +147,14 @@ pub fn run() -> Result<()> {
     relative(file)?;
     permissions()?;
     acl::run()?;
+    crate::capcheck::persist(false)?;
     cvt(syscall(FSYNC, file, 0, 0))?;
     close(file)
 }
 
 pub fn verify() -> Result<()> {
     acl::verify()?;
+    crate::capcheck::persist(true)?;
     let mut buf = [0; 128];
     let n = cvt(get(GETXATTR, p(FILE_NAME), KEY, &mut buf))?;
     check!(&buf[..n] == VALUE);

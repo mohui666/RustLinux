@@ -20,6 +20,7 @@ mod inotifycheck;
 mod iopriocheck;
 mod kcmpcheck;
 mod kernelcheck;
+mod keycheck;
 mod landlockcheck;
 mod lockcheck;
 mod memfdcheck;
@@ -55,6 +56,7 @@ user::commands!(run);
 
 fn run(command: &str, args: &[&str]) -> Result<()> {
     match command {
+        "kerneltest" if args == ["file-caps"] => capcheck::after_exec()?,
         "kerneltest" if args == ["landlock-exec"] => landlockcheck::after_exec()?,
         "kerneltest" if args == ["proc-startup"] => atcheck::proc_startup()?,
         "kerneltest" if args.first() == Some(&"mapped-exe") => {

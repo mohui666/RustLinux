@@ -32,6 +32,12 @@ impl Space {
             && (err & 16 == 0 || p & NX == 0)
     }
 
+    pub(crate) fn uffd_resolved(&self, va: usize) -> bool {
+        self.index(va).is_ok_and(|page| {
+            self.pte(page) & (USER | MAPPED | SHARED | VALID) == USER | MAPPED | VALID
+        })
+    }
+
     pub(crate) fn uffd_fill(
         &mut self,
         mem: &mut Memory,

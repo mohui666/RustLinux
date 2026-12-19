@@ -93,11 +93,46 @@ pub fn run() -> Result<()> {
     cvt(syscall(PIPE2, ends.as_mut_ptr() as usize, NONBLOCK, 0))?;
     let [r, w] = ends.map(|v| v as usize);
     let ptr = out.as_mut_ptr() as usize;
+    let read_op = (r << 32) | 22;
+    const LINK: usize = 4 << 8;
+    const HARD: usize = 8 << 8;
+    // An invalid tail fails preparation before the write has any effect.
+    push((w << 32) | 23 | LINK, b"x".as_ptr() as usize, 1, 40);
+    push(255, 0, 0, 41);
+    ensure!(enter(fd, 2, 2) == 2 && pop() == (40, -125) && pop() == (41, EOPNOTSUPP as i32));
+    for (link, result) in [(LINK, -125), (HARD, 0)] {
+        push(read_op | link, ptr, (8 << 32) | 1, 42);
+        push(0, 0, 0, 43);
+        ensure!(enter(fd, 2, 2) == 2 && pop() == (42, EAGAIN as i32) && pop() == (43, result));
+    }
+    // A poll holds the following read until input arrives. The short
+    // read then cancels its own successor.
+    let poll_op = (r << 32) | 6;
+    push(poll_op | LINK, 0, 1 << 32, 44);
+    push(read_op | LINK, ptr, 2, 45);
+    push(0, 0, 0, 46);
+    ensure!(enter(fd, 3, 0) == 3);
+    write(w, b"x")?;
+    ensure!(enter(fd, 0, 3) == 0 && out[0] == b'x');
+    ensure!([pop(), pop(), pop()] == [(44, 1), (45, 1), (46, -125)]);
+    push(read_op | LINK, ptr, 1, 47);
+    push(15, delay.as_ptr() as usize, 1, 48);
+    ensure!(enter(fd, 2, 2) == 2 && pop() == (47, -125) && pop() == (48, -62));
+    let long = [5usize, 0];
+    push(poll_op | LINK, 0, 1 << 32, 49);
+    push(15, long.as_ptr() as usize, 1, 50);
+    push(read_op, ptr, 1, 51);
+    push((r << 32) | 14, 0, 3 << 32, 52);
+    ensure!(enter(fd, 4, 4) == 4);
+    ensure!([pop(), pop(), pop(), pop()] == [(49, -125), (50, -125), (51, -125), (52, 2)]);
+    push(11 | LINK, long.as_ptr() as usize, (32 << 32) | 1, 53);
+    push(0, 0, 0, 54);
+    submit([12, delay.as_ptr() as usize, 53, 2 << 32, 55, 0, 0, 0]);
+    ensure!(enter(fd, 3, 3) == 3 && [pop(), pop(), pop()] == [(55, 0), (53, -62), (54, 0)]);
     // Three deferred reads compete for the same bytes. The first takes
     // its idle priority from the submitter. The next two tie at BE 1.
     let saved = cvt(syscall(IOPRIO_GET, 1, 0, 0))?;
     cvt(syscall(IOPRIO_SET, 1, 0, 0x6000))?;
-    let read_op = (r << 32) | 22;
     push(read_op, ptr + 2, 1, 23);
     push(read_op | (0x4001 << 16), ptr, 1, 24);
     push(read_op | (0x4001 << 16), ptr + 1, 1, 25);

@@ -271,6 +271,7 @@ impl Kernel<'_> {
             landlock: parent.landlock,
             io_priority: parent.io_priority.fork(pid, flags & CLONE_IO != 0),
             mempolicy: parent.mempolicy,
+            personality: parent.personality,
             cpu: crate::debug::Cpu {
                 rseq: parent.cpu.rseq.fork(shared),
                 fs_base: if flags & SETTLS != 0 {
@@ -283,6 +284,7 @@ impl Kernel<'_> {
                 ..crate::debug::Cpu::default()
             },
             signals: parent.signals.fork(shared && flags & VFORK_FLAG == 0),
+            keys: parent.keys.fork(thread),
             session: parent.session,
             priority,
             has_tty: parent.has_tty,

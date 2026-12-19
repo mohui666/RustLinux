@@ -447,7 +447,7 @@ impl Kernel<'_> {
 // Defaults expose the resources actually provisioned at process startup.
 pub const fn initial_limits() -> [[u64; 2]; 16] {
     let mut limits = [[u64::MAX; 2]; 16];
-    limits[3] = [(USER_END - crate::memory::STACK) as u64; 2];
+    limits[3] = [crate::memory::STACK_BYTES as u64; 2];
     limits[4][0] = 0;
     limits[6] = [crate::process::SLOTS as u64; 2];
     limits[7] = [FD_COUNT as u64; 2];
