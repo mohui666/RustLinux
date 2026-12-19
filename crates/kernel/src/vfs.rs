@@ -1,4 +1,5 @@
-//! Inode handles reserve the upper three bits for the volume index.
+//! On-disk inode handles use a volume index and a local inode number.
+//! Procfs has its own larger range for task and descriptor entries.
 //! Paths are traversed component by component, including mount crossings.
 mod handles;
 mod management;
@@ -58,6 +59,13 @@ pub struct Vfs<'a> {
     next_mount: u64,
     // Only unlinked O_TMPFILE inodes without O_EXCL can gain a first link.
     linkable: [[u64; LINK_WORDS]; 2],
+}
+pub(crate) fn inode(node: u16) -> u16 {
+    if procfs::virtual_node(node) {
+        node - procfs::ROOT + 1
+    } else {
+        node & MASK
+    }
 }
 fn volume(n: u16) -> usize {
     usize::from(n >> 13)
@@ -386,6 +394,7 @@ impl Kernel<'_> {
         (mode, gid)
     }
     fn insert_node(&mut self, d: u16, name: &str, mode: u16, device: u16) -> Result<u16> {
+        self.landlock_create_entry(d, mode)?;
         let parent = self.fs.meta(d)?;
         let (mode, gid) = self.creation_mode(parent, mode);
         let v = volume(d);
@@ -468,10 +477,11 @@ impl Kernel<'_> {
         Ok(len)
     }
     pub fn hard_link(&mut self, old: &str, new: &str) -> Result<usize> {
-        let n = self.nofollow(old)?;
-        self.link_at(n, self.tasks[self.current].cwd, new)
+        let t = &self.tasks[self.current];
+        let (n, name) = self.resolve_named(AT_FDCWD, old, AT_SYMLINK_NOFOLLOW, t.id)?;
+        self.link_at(n, name.parent, t.cwd, new)
     }
-    pub fn link_at(&mut self, n: u16, dir: u16, new: &str) -> Result<usize> {
+    pub fn link_at(&mut self, n: u16, src: u16, dir: u16, new: &str) -> Result<usize> {
         let (d, name) = self.parent_at(dir, new)?;
         if memfd(n) {
             return Err(EXDEV);
@@ -483,6 +493,7 @@ impl Kernel<'_> {
             return Err(EXDEV);
         }
         self.fs.allow_write(n, false)?;
+        self.landlock_link(src, d, n)?;
         self.fs.disks[volume(n)].link_inode(n & MASK, d & MASK, name)?;
         self.fs.set_publish(n, false);
         let now = self.now() as u32;
@@ -560,6 +571,7 @@ impl Kernel<'_> {
             Err(ENOENT) if !exchange => None,
             Err(e) => return Err(e),
         };
+        self.landlock_rename(src, dst, n, other, exchange)?;
         let id = self.tasks[self.current].id;
         if src != dst && self.fs.is_dir(n)? {
             id.permit(self.fs.meta(n)?, 2)?;
@@ -625,6 +637,7 @@ impl Kernel<'_> {
             return Err(EBUSY);
         }
         self.may_replace(d, n)?;
+        self.landlock_remove_entry(d, self.fs.meta(n)?.mode)?;
         self.fs.disks[volume(d)].unlink(
             d & MASK,
             name,

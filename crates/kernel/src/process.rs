@@ -69,6 +69,8 @@ pub struct Task {
     pub subreaper: bool,
     pub mempolicy: u16,
     pub seccomp: seccomp::Policy,
+    pub landlock: u64,
+    pub io_priority: crate::system::IoPriority,
     pub mq_receiver: Option<usize>,
     pub sem_until: Option<u64>,
     pub sem_wait: Option<(usize, usize, bool)>,
@@ -229,6 +231,9 @@ impl Kernel<'_> {
                 return Err(ENOEXEC);
             }
             self.tasks[i].id.permit(m, 4)?;
+            if self.tasks[i].landlock != 0 {
+                self.landlock_exec(n, &self.file_name(self.tasks[i].cwd, name, n)?)?;
+            }
             if self.fs.options(n).noexec() {
                 return Err(EACCES);
             }
@@ -415,6 +420,7 @@ impl Kernel<'_> {
             return Err(EACCES);
         }
         id.permit(self.fs.meta(n)?, 1)?;
+        self.landlock_exec(n, &exe_name)?;
         let mut line = [0u8; 1024];
         let len = self.fs.read(n, 0, &mut line)?;
         if line.starts_with(b"#!") {
@@ -436,6 +442,7 @@ impl Kernel<'_> {
             args.script(exe.rsplit('/').next().ok_or(ENOEXEC)?, opt, path)?;
             n = self.resolve(exe)?;
             exe_name = self.file_name(self.tasks[i].cwd, exe, n)?;
+            self.landlock_exec(n, &exe_name)?;
         }
         let m = self.fs.meta(n)?;
         let options = self.fs.options(n);
@@ -458,6 +465,7 @@ impl Kernel<'_> {
             }
             id.permit(self.fs.meta(loader)?, 1)?;
             let name = self.file_name(self.tasks[i].cwd, path, loader)?;
+            self.landlock_exec(loader, &name)?;
             let image = elf::Program::parse(&self.fs, loader, seed(4), true).map_err(|e| {
                 if e == ENOEXEC || e == EINVAL {
                     ELIBBAD

@@ -31,7 +31,7 @@ impl Kernel<'_> {
         addr: usize,
     ) -> Result<usize> {
         let Some(Event::Pid(pid, status)) = self.files.events.objects[index] else {
-            return self.inotify_ioctl(index, request, addr);
+            return self.notification_ioctl(index, request, addr);
         };
         let cmd = request as u32;
         let len = ((cmd & SIZE_BITS) >> 16) as usize;

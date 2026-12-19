@@ -106,7 +106,7 @@ impl Vfs<'_> {
         }
         let device = u16::try_from(stat.dev).ok()?;
         let root = if device == PROC_DEVICE {
-            procfs::ROOT & MASK
+            super::inode(procfs::ROOT)
         } else {
             ROOT
         };
@@ -154,6 +154,7 @@ impl Kernel<'_> {
         Ok(())
     }
     pub fn mount(&mut self, path: &str, target: Option<&str>, flags: usize) -> Result<usize> {
+        self.landlock_mount()?;
         self.tasks[self.current].id.require(caps::SYS_ADMIN)?;
         let Some(target) = target else {
             return self.unmount(path, flags);

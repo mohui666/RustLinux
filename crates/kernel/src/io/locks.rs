@@ -472,7 +472,7 @@ impl Kernel<'_> {
             r.pid,
             dev >> 8,
             dev & 255,
-            node & 0x1fff,
+            crate::vfs::inode(node),
             r.start
         )?;
         if r.end == END {

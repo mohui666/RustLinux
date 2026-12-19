@@ -3,6 +3,7 @@
 //! timer expirations, and epoll interests until the last reference is closed.
 mod aio;
 mod epoll;
+mod fanotify;
 mod fdinfo;
 pub(crate) mod inotify;
 mod mqueue;
@@ -21,6 +22,7 @@ const TFD_TIMER_ABSTIME: usize = 1;
 enum Event {
     Counter { value: u64, semaphore: bool },
     Timer(Timer),
+    Fanotify(usize),
     Inotify(usize),
     Uring(usize),
     Queue(usize),
@@ -34,6 +36,7 @@ pub(super) struct Events {
     uring: uring::Rings,
     objects: [Option<Event>; FILES],
     interests: Interests,
+    fans: fanotify::Fans,
     monitors: inotify::Monitors,
     queues: mqueue::Queues,
 }
@@ -45,6 +48,7 @@ impl Events {
             uring: uring::Rings::new(),
             objects: [None; FILES],
             interests: Interests::new(),
+            fans: fanotify::Fans::new(),
             monitors: inotify::Monitors::new(),
             queues: mqueue::Queues::new(),
         }
@@ -53,6 +57,7 @@ impl Events {
         Some(match self.objects.get(index)?.as_ref()? {
             Event::Counter { .. } => "[eventfd]",
             Event::Timer(_) => "[timerfd]",
+            Event::Fanotify(_) => "[fanotify]",
             Event::Inotify(_) => "inotify",
             Event::Uring(_) => "[io_uring]",
             Event::Queue(_) => return None,
@@ -134,6 +139,7 @@ impl Kernel<'_> {
             MQ_OPEN | MQ_UNLINK | MQ_TIMEDSEND | MQ_TIMEDRECEIVE | MQ_NOTIFY | MQ_GETSETATTR => {
                 self.mq_call(op, args)
             }
+            FANOTIFY_INIT | FANOTIFY_MARK => self.fanotify_call(op, args),
             INOTIFY_INIT | INOTIFY_INIT1 | INOTIFY_ADD_WATCH | INOTIFY_RM_WATCH => {
                 self.inotify_call(op, args)
             }
@@ -302,6 +308,9 @@ impl Kernel<'_> {
         if let Some(Event::Queue(slot)) = self.files.events.objects[index] {
             return self.mq_status(slot, index, addr, count, op);
         }
+        if let Some(Event::Fanotify(slot)) = self.files.events.objects[index] {
+            return self.fanotify_io(slot, index, addr, count, op);
+        }
         if let Some(Event::Inotify(slot)) = self.files.events.objects[index] {
             return self.inotify_io(slot, index, addr, count, op);
         }
@@ -400,6 +409,7 @@ impl Kernel<'_> {
             Event::Signal { mask } => {
                 Ok(u32::from(self.tasks[self.current].signalfd_ready(mask)) * (IN | ready::RDNORM))
             }
+            Event::Fanotify(slot) => Ok(self.files.events.fans.ready(slot)),
             Event::Inotify(slot) => Ok(self.files.events.monitors.ready(slot)),
             Event::Uring(slot) => Ok(self.files.events.uring.ready(slot)),
             Event::Queue(slot) => Ok(self.files.events.queues.ready(slot)),

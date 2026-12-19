@@ -17,6 +17,28 @@ pub enum Location {
 }
 
 impl Kernel<'_> {
+    // A Landlock grant can be anchored above a task's chroot, or at
+    // a mountpoint covered after the rule was created. Visit both dentries
+    // at a mount boundary, stopping at a detached tree's own root.
+    pub(crate) fn landlock_parent(&self, node: u16) -> Result<u16> {
+        if node == ROOT {
+            return Ok(0);
+        }
+        if node == procfs::ROOT {
+            return Ok(self.fs.proc_point);
+        }
+        if procfs::virtual_node(node) {
+            let parent = self.proc_step(node, "..")?;
+            return Ok(if parent == node { 0 } else { parent });
+        }
+        if node & MASK == ROOT {
+            let point = self.fs.up(node);
+            return Ok(if point == node { 0 } else { point });
+        }
+        let (fs, index) = self.fs.split(node);
+        Ok(encode(volume(node), fs.lookup(index, "..")?))
+    }
+
     fn step_from(&self, dir: u16, name: &str, root: u16) -> Result<u16> {
         if name == ".." && dir == root {
             return Ok(dir);

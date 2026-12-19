@@ -13,11 +13,14 @@ mod capcheck;
 mod clockcheck;
 mod eventcheck;
 mod execatcheck;
+mod fanotifycheck;
 mod futexcheck;
 mod handlecheck;
 mod inotifycheck;
+mod iopriocheck;
 mod kcmpcheck;
 mod kernelcheck;
+mod landlockcheck;
 mod lockcheck;
 mod memfdcheck;
 mod mountcheck;
@@ -50,6 +53,7 @@ user::commands!(run);
 
 fn run(command: &str, args: &[&str]) -> Result<()> {
     match command {
+        "kerneltest" if args == ["landlock-exec"] => landlockcheck::after_exec()?,
         "kerneltest" if args == ["proc-startup"] => atcheck::proc_startup()?,
         "kerneltest" if args.first() == Some(&"mapped-exe") => {
             execatcheck::mapped(args.get(1).copied().ok_or(EINVAL)?)?

@@ -1,6 +1,8 @@
 //! Process credentials, sessions and clock. Time records use explicit field widths.
 pub mod caps;
 mod clock;
+mod ioprio;
+pub use ioprio::IoPriority;
 pub mod rseq;
 mod sched;
 use crate::process::{Kernel, State};

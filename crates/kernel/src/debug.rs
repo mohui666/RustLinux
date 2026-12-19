@@ -163,9 +163,16 @@ impl Task {
         image[28..32].copy_from_slice(&mask.to_le_bytes());
         Ok(())
     }
+    // Landlock permits tracing only within this domain and descendants.
+    pub(crate) fn can_trace_domain(&self, target: &Self) -> bool {
+        self.landlock & !target.landlock == 0
+    }
     // PTRACE_MODE_ATTACH_REALCREDS is shared by ptrace and pidfd_getfd.
     // Read the caller's real IDs, not effective or filesystem identities.
     pub(crate) fn may_attach(&self, target: &Self) -> bool {
+        if !self.can_trace_domain(target) {
+            return false;
+        }
         let id = target.id;
         self.tgid == target.tgid
             || self.id.has(crate::system::caps::SYS_PTRACE)

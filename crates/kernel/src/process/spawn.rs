@@ -15,7 +15,9 @@ const PARENT_SETTID: usize = 0x100000;
 const CHILD_CLEARTID: usize = 0x200000;
 const DETACHED: usize = 0x400000;
 const CHILD_SETTID: usize = 0x1000000;
+const CLONE_IO: usize = 0x8000_0000;
 const ALLOWED: usize = VM
+    | CLONE_IO
     | FS
     | FILES
     | SIGHAND
@@ -266,6 +268,8 @@ impl Kernel<'_> {
             nondumpable: parent.nondumpable,
             subreaper: thread && parent.subreaper,
             seccomp: parent.seccomp,
+            landlock: parent.landlock,
+            io_priority: parent.io_priority.fork(pid, flags & CLONE_IO != 0),
             mempolicy: parent.mempolicy,
             cpu: crate::debug::Cpu {
                 rseq: parent.cpu.rseq.fork(shared),

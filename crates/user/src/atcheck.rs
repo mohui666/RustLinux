@@ -86,9 +86,19 @@ pub(crate) fn target<'a>(dir: usize, path: &CStr, buf: &'a mut [u8]) -> Result<&
     )?;
     Ok(&buf[..n])
 }
-pub(crate) fn descriptor(fd: usize, name: &mut [u8; 3]) -> Result<&CStr> {
-    *name = [b'0' + (fd / 10) as u8, b'0' + (fd % 10) as u8, 0];
-    CStr::from_bytes_with_nul(&name[usize::from(fd < 10)..]).map_err(|_| EIO)
+pub(crate) fn descriptor(mut fd: usize, name: &mut [u8]) -> Result<&CStr> {
+    let (end, digits) = name.split_last_mut().ok_or(EIO)?;
+    *end = 0;
+    let mut start = digits.len();
+    loop {
+        start = start.checked_sub(1).ok_or(EIO)?;
+        digits[start] = b'0' + (fd % 10) as u8;
+        fd /= 10;
+        if fd == 0 {
+            break;
+        }
+    }
+    CStr::from_bytes_with_nul(&name[start..]).map_err(|_| EIO)
 }
 fn anonymous_files(fds: usize) -> Result<()> {
     let mut pair = [0i32; 2];
@@ -242,6 +252,12 @@ fn startup_data(process: usize) -> Result<()> {
     // Execute this inode again with a replacement argv and environment.
     let pid = fork()?;
     if pid == 0 {
+        let high = FD_COUNT - 1;
+        check!(syscall(DUP3, process, high, CLOEXEC) == high as isize);
+        check!(syscall(FCNTL, high, 1, 0) == 1);
+        check!(syscall(FCNTL, high, 2, 0) == 0);
+        check!(syscall(CLOSE_RANGE, high, high, 4) == 0);
+        check!(syscall(DUP3, process, high - 1, 0) == (high - 1) as isize);
         let args = [p(c"kerneltest"), p(c"proc-startup"), 0];
         let env = [p(c"PROBE=procfs"), p(c"VALUE=second"), 0];
         syscall(
@@ -256,6 +272,14 @@ fn startup_data(process: usize) -> Result<()> {
     Ok(())
 }
 pub fn proc_startup() -> Result<()> {
+    let kept = FD_COUNT - 2;
+    check!(syscall(FCNTL, kept + 1, 1, 0) == EBADF);
+    check!(syscall(FCNTL, kept, 1, 0) == 0 && net::readable(kept, 0)?);
+    let infos = open("/proc/self/fdinfo", DIRECTORY)?;
+    let mut buf = [0; 128];
+    check!(snapshot(infos, descriptor(kept, &mut [0; 4])?, &mut buf)?.contains("mnt_id:"));
+    close(infos)?;
+    close(kept)?;
     for (name, expected) in [
         (
             "/proc/self/cmdline",

@@ -70,14 +70,13 @@ impl Kernel<'_> {
             };
             match result {
                 Ok(Some(wait)) => {
-                    let Some(pos) = self
-                        .files
-                        .events
-                        .uring
-                        .waits
-                        .iter()
-                        .position(Option::is_none)
-                    else {
+                    let accepted = self.files.events.uring.queue(Pending {
+                        owner: self.current,
+                        slot,
+                        data: sqe[4],
+                        wait,
+                    });
+                    if !accepted {
                         if let Await::Pipe(io) = wait {
                             io.release(&mut self.mem);
                         }
@@ -86,19 +85,10 @@ impl Kernel<'_> {
                             break;
                         }
                         continue;
-                    };
+                    }
                     if let Some(target) = wait.target() {
                         self.files.retain(target);
                     }
-                    let uring = &mut self.files.events.uring;
-                    uring.waits[pos] = Some(Pending {
-                        owner: self.current,
-                        slot,
-                        data: sqe[4],
-                        wait,
-                    });
-                    uring.active += 1;
-                    uring.rings[slot].pending += 1;
                 }
                 Ok(None) => {}
                 Err(e) => {
@@ -124,7 +114,8 @@ impl Kernel<'_> {
         let opt = length >> 32;
         if !supported(op)
             || flags & !FIXED != 0
-            || word as u32 >> 16 != 0
+            || (word as u32 >> 16 != 0
+                && !matches!(op, READ_BYTES | WRITE_BYTES | READ_VECTOR | WRITE_VECTOR))
             || (extra != 0 && op != CLOSE_FILE)
             || attr != 0
             || attrmask != 0
@@ -188,11 +179,12 @@ impl Kernel<'_> {
                 Ok(0)
             }
             READ_BYTES | WRITE_BYTES | READ_VECTOR | WRITE_VECTOR => {
+                let priority = self.tasks[self.current].request_priority((word >> 16) as u16)?;
                 if matches!(
                     self.files.table[index].kind,
                     Kind::Reader(_) | Kind::Writer(_)
                 ) {
-                    return self.submit_pipe(slot, index, sqe);
+                    return self.submit_pipe(slot, index, sqe, priority);
                 }
                 if !matches!(
                     self.files.table[index].kind,

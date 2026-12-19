@@ -15,14 +15,15 @@ use shared::{
 use tasks::*;
 
 pub const ENTRY: usize = 16;
-pub const ROOT: u16 = 0xe001;
-const NET: u16 = 0xe002;
+// Reserve the upper half of the inode space for task and fd entries.
+pub const ROOT: u16 = 0x8001;
+const NET: u16 = ROOT + 1;
 pub const SELF: u16 = ROOT + 11;
 pub const THREAD_SELF: u16 = ROOT + 12;
 const LOCKS: u16 = ROOT + 13;
 pub const MOUNT_LINK: u16 = ROOT + 14;
 pub const MOUNT_TARGET: &[u8] = b"self/mounts";
-const PROCESS: u16 = 0xe100;
+const PROCESS: u16 = ROOT + 255;
 const TOP: &[(&str, u16)] = &[
     ("net", NET),
     ("version", ROOT + 2),

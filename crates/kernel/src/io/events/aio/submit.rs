@@ -54,7 +54,12 @@ impl Kernel<'_> {
             None
         };
         if flags & IOPRIO != 0 {
-            return Err(EOPNOTSUPP);
+            if !matches!(op as u16, 0 | 1 | 7 | 8) {
+                return Err(EOPNOTSUPP);
+            }
+            // Disk requests complete synchronously on the serial device.
+            // Validate an explicit priority before publishing aio_key.
+            self.tasks[self.current].request_priority((op >> 16) as u16)?;
         }
         // The kernel owns aio_key. Preserve the adjacent aio_rw_flags.
         self.tasks[self.current].space.write(

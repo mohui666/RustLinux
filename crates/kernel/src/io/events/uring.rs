@@ -95,6 +95,41 @@ impl Rings {
         }
     }
 
+    /// Only deferred pipe operations compete for dispatch. Keep them
+    /// ordered across all rings and preserve FIFO for ties, even after a
+    /// cancellation leaves a hole before an older request.
+    fn queue(&mut self, pending: Pending) -> bool {
+        let Some(gap) = self.waits.iter().position(Option::is_none) else {
+            return false;
+        };
+        let mut pos = gap;
+        if let Await::Pipe(io) = pending.wait {
+            for (index, existing) in self.waits.iter().enumerate() {
+                if let Some(Pending {
+                    wait: Await::Pipe(older),
+                    ..
+                }) = existing
+                {
+                    if older.priority > io.priority {
+                        pos = index;
+                        break;
+                    }
+                    pos = index + 1;
+                }
+            }
+            if pos > gap {
+                self.waits.copy_within(gap + 1..pos, gap);
+                pos -= 1;
+            } else if pos < gap {
+                self.waits.copy_within(pos..gap, pos + 1);
+            }
+        }
+        self.waits[pos] = Some(pending);
+        self.active += 1;
+        self.rings[pending.slot].pending += 1;
+        true
+    }
+
     pub(super) fn ready(&self, slot: usize) -> u32 {
         let pages = &self.rings[slot].pages;
         (u32::from(pages.readable()) * (IN | ready::RDNORM))

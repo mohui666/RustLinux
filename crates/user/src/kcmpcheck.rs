@@ -57,19 +57,27 @@ fn sharing(pid: usize, shared: bool) -> Result<()> {
     let [gate, release] = pipe.map(|n| n as usize);
     let stack = cvt(syscall6(MMAP, [0, PAGE, 3, 0x22, usize::MAX, 0]))?;
     let resources = 0x200 | 0x400 | 0x40000;
-    let flags = if shared { 0x100 | 0x800 | resources } else { 0 };
+    let flags = if shared {
+        0x100 | 0x800 | 0x8000_0000 | resources
+    } else {
+        0
+    };
+    cvt(syscall(IOPRIO_SET, 1, 0, 0x4005))?;
     let child = cvt(spawn(flags | 17, stack + PAGE, gate))?;
     let result = (|| {
         // The ordinary fork duplicates the descriptor table, but both
         // descriptors continue to reference the same open pipe endpoint.
         check(compare(pid, child, 0, gate, gate)? == 0)?;
-        for kind in [1, 2, 3, 4, 6] {
+        for kind in [1, 2, 3, 4, 5, 6] {
             if shared {
                 check(compare(pid, child, kind, 0, 0)? == 0)?;
             } else {
                 distinct(pid, child, kind, 0, 0)?;
             }
         }
+        check(syscall(IOPRIO_GET, 1, child, 0) == 0x4005)?;
+        cvt(syscall(IOPRIO_SET, 1, child, 0x4001))?;
+        check(syscall(IOPRIO_GET, 1, 0, 0) == if shared { 0x4001 } else { 0x4005 })?;
         if shared {
             cvt(syscall(UNSHARE, resources, 0, 0))?;
             for kind in [2, 3, 6] {
@@ -90,9 +98,7 @@ fn sharing(pid: usize, shared: bool) -> Result<()> {
 fn exercise() -> Result<()> {
     let pid = cvt(syscall(GETPID, 0, 0, 0))?;
     check(compare(pid, usize::MAX, 1, 0, 0) == Err(ESRCH))?;
-    check(
-        compare(pid, pid, 5, 0, 0) == Err(EOPNOTSUPP) && compare(pid, pid, 8, 0, 0) == Err(EINVAL),
-    )?;
+    check(compare(pid, pid, 5, 0, 0)? == 0 && compare(pid, pid, 8, 0, 0) == Err(EINVAL))?;
     descriptors(pid)?;
     sharing(pid, false)?;
     sharing(pid, true)?;

@@ -3,6 +3,7 @@ mod cache;
 mod descriptors;
 mod events;
 pub(crate) use events::inotify;
+mod landlock;
 mod locks;
 mod process_vm;
 use descriptors::View;
@@ -35,7 +36,7 @@ fn clear_setid(meta: &mut Meta) {
     }
 }
 
-const FILES: usize = 128;
+const FILES: usize = 256;
 const PIPES: usize = 8;
 const CHUNK: usize = 4096;
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -49,6 +50,7 @@ enum Kind {
     Writer(usize),
     Socket(crate::net::Socket),
     FsContext(at::Context),
+    Ruleset(u8),
     Event,
 }
 #[derive(Clone, Copy, Default)]
@@ -84,6 +86,8 @@ pub struct Files {
     advice: [cache::Advice; FILES],
     pipes: [Pipe; PIPES],
     locks: locks::Locks,
+    rules: landlock::Rules,
+    may_truncate: [bool; FILES],
     events: events::Events,
 }
 impl Files {
@@ -97,6 +101,8 @@ impl Files {
             pipes: [Pipe::EMPTY; PIPES],
             events: events::Events::new(),
             locks: locks::Locks::new(),
+            rules: landlock::Rules::new(),
+            may_truncate: [true; FILES],
         };
         files.views[0].users = 1;
         files.views[0].fds[..3].copy_from_slice(&[Some(0), Some(1), Some(1)]);
@@ -119,11 +125,17 @@ impl Files {
         })
     }
     pub fn volume_busy(&self, v: usize) -> bool {
+        if self.events.fan_holds(|n| (n >> 13) as usize == v) {
+            return true;
+        }
         self.table.iter().any(|f| {
             f.refs > 0 && matches!(f.kind,Kind::Disk(n)|Kind::Terminal(n,_)|Kind::Device(n,_) if (n>>13) as usize==v)
         })
     }
     pub fn open(&self, n: u16) -> bool {
+        if self.events.fan_holds(|node| node == n) {
+            return true;
+        }
         self.table.iter().any(|f| {
             f.refs > 0
                 && matches!(f.kind,Kind::Disk(x)|Kind::Terminal(x,_)|Kind::Device(x,_) if x==n)
@@ -152,11 +164,18 @@ impl Kernel<'_> {
     pub fn open(&mut self, path: &str, flags: usize, mode: usize) -> Result<usize> {
         self.open_at(AT_FDCWD, path, flags, mode, 0)
     }
-    fn open_node(&mut self, n: u16, new: bool, flags: usize) -> Result<usize> {
+    fn open_node(
+        &mut self,
+        n: u16,
+        new: bool,
+        flags: usize,
+        name: &crate::vfs::Name,
+    ) -> Result<usize> {
         let fd = self.free_fd()?;
         let idx = self.files.available()?;
         let i = self.current;
         let path_only = flags & O_PATH != 0;
+        let may_truncate = self.landlock_open(n, name, flags, new)?;
         if !path_only && flags & 3 == 3 {
             return Err(EINVAL);
         }
@@ -222,6 +241,7 @@ impl Kernel<'_> {
             Kind::Disk(n)
         };
         self.files.advice[idx] = cache::Advice::default();
+        self.files.may_truncate[idx] = may_truncate;
         self.files.table[idx] = File {
             kind,
             flags: if path_only {
@@ -272,6 +292,7 @@ impl Kernel<'_> {
             };
             self.notify_file(idx, mask);
             self.release_uring(idx);
+            self.release_fanotify(idx);
             self.files.events.close(idx);
             self.files.names[idx] = crate::vfs::Name::EMPTY;
             match kind {
@@ -290,7 +311,7 @@ impl Kernel<'_> {
                     self.discard_ancillary(s)?;
                     self.net.close(s)?;
                 }
-                Kind::Console | Kind::Event | Kind::FsContext(_) => {}
+                Kind::Console | Kind::Event | Kind::FsContext(_) | Kind::Ruleset(_) => {}
             }
         }
         Ok(())
@@ -477,6 +498,7 @@ impl Kernel<'_> {
         task.space.check_write(&mut self.mem, addr, len)?;
         let n = match f.kind {
             Kind::FsContext(_) => return Err(ENODATA),
+            Kind::Ruleset(_) => return Err(EINVAL),
             Kind::Console | Kind::Terminal(_, _) => {
                 let channel = f.kind.channel();
                 let tty = &mut self.terminals[channel];
@@ -579,7 +601,7 @@ impl Kernel<'_> {
         let buf = &mut data[..count.min(CHUNK)];
         task.space.read(addr, buf)?;
         let written = match f.kind {
-            Kind::FsContext(_) => return Err(EINVAL),
+            Kind::FsContext(_) | Kind::Ruleset(_) => return Err(EINVAL),
             Kind::Device(n, d) => {
                 let size = match self.fs.meta(n)?.mode & 0xf000 {
                     BLK if d == MEDIA => return Err(EROFS),
@@ -690,7 +712,7 @@ impl Kernel<'_> {
             2 => {
                 self.files.views[t.files_id].cloexec = (self.files.views[t.files_id].cloexec
                     & !(1 << fd))
-                    | (((arg & 1) as u32) << fd);
+                    | (((arg & 1) as u128) << fd);
                 Ok(0)
             }
             3 => Ok(self.files.table[idx].flags),
@@ -753,7 +775,7 @@ impl Kernel<'_> {
         };
         let stat = Stat {
             dev: self.fs.dev(n).into(),
-            ino: (n & 0x1fff).into(),
+            ino: crate::vfs::inode(n).into(),
             mode: m.mode.into(),
             nlink: m.links.into(),
             uid: m.uid,
@@ -872,7 +894,11 @@ impl Kernel<'_> {
                 if flags & 3 == RDONLY {
                     return Err(EINVAL);
                 }
-                return self.change_size(n, b, Some(self.files.names[self.file(fd)?]));
+                let idx = self.file(fd)?;
+                if !self.files.may_truncate[idx] {
+                    return Err(EACCES);
+                }
+                return self.change_size(n, b, Some(self.files.names[idx]));
             }
             FCHMOD | FCHOWN => {
                 return self.attributes(op, n, b, c, Some(self.files.names[self.file(fd)?]));
@@ -968,10 +994,10 @@ impl Kernel<'_> {
             RMDIR | UNLINK => self.remove(path, op)?,
             STATFS => return self.statfs(self.resolve(path)?, b),
             TRUNCATE => {
-                let n = self.resolve(path)?;
+                let (n, entry) = self.resolve_named(AT_FDCWD, path, 0, id)?;
                 id.permit(self.fs.meta(n)?, 2)?;
-                let entry = self.file_name(self.tasks[i].cwd, path, n).ok();
-                return self.change_size(n, b, entry);
+                self.landlock_resize(n, &entry)?;
+                return self.change_size(n, b, Some(entry));
             }
             CHMOD | CHOWN | UTIME => {
                 let n = self.resolve(path)?;
@@ -1064,7 +1090,7 @@ impl Kernel<'_> {
         let task = &mut self.tasks[self.current];
         self.files.views[task.files_id].cloexec = (self.files.views[task.files_id].cloexec
             & !(1 << fd))
-            | (u32::from(flags & CLOEXEC != 0) << fd);
+            | (u128::from(flags & CLOEXEC != 0) << fd);
         Ok(())
     }
     pub fn install_socket(&mut self, s: crate::net::Socket) -> Result<usize> {

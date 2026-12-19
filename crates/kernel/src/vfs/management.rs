@@ -77,6 +77,7 @@ impl Kernel<'_> {
         flags: MountFlags,
         sb_readonly: bool,
     ) -> Result<u16> {
+        self.landlock_mount()?;
         self.reap_detached();
         if self.fs.mounts[1].id != 0 {
             return Err(EBUSY);
@@ -106,6 +107,7 @@ impl Kernel<'_> {
     }
 
     pub fn attach_mount(&mut self, source: u16, target: u16) -> Result<usize> {
+        self.landlock_mount()?;
         if source != RAM_ROOT || self.fs.mounts[1].id == 0 {
             return Err(EINVAL);
         }
@@ -116,6 +118,7 @@ impl Kernel<'_> {
     }
 
     pub fn set_mount_mode(&mut self, node: u16, change: MountChange) -> Result<()> {
+        self.landlock_mount()?;
         self.fs.mount_root_id(node)?;
         let v = volume(node);
         let (old, sb) = self.fs.mount_flags(node);

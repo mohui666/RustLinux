@@ -71,6 +71,8 @@ fn positioned(ctx: usize, notify: usize) -> Result<()> {
     for r in &mut req {
         r[7] = (notify << 32) | 1;
     }
+    req[0][2] |= 0x4003 << 16; // IOCB_FLAG_IOPRIO, best effort 3.
+    req[0][7] |= 2;
     ensure!(submit(ctx, &mut req) == 6);
     ensure!(counter(notify)? == 6);
     ensure!(syscall5(IO_GETEVENTS, ctx, 0, 6, 0, 0) == EFAULT);
@@ -92,7 +94,9 @@ fn positioned(ctx: usize, notify: usize) -> Result<()> {
     bad[0][7] = (fd << 32) | 1;
     ensure!(submit(ctx, &mut bad) == EINVAL);
     bad[0][7] = 2;
-    ensure!(submit(ctx, &mut bad) == EOPNOTSUPP);
+    bad[0][2] |= 0xe000 << 16;
+    ensure!(submit(ctx, &mut bad) == EINVAL);
+    bad[0][2] &= !(0xffff << 16);
     bad[0][7] = 0;
     bad[0][5] = usize::MAX;
     ensure!(submit(ctx, &mut bad) == EINVAL);

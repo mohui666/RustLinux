@@ -284,14 +284,21 @@ impl Kernel<'_> {
         Ok(n)
     }
 
-    pub(crate) fn inotify_ioctl(&mut self, index: usize, req: usize, ptr: usize) -> Result<usize> {
-        let Some(Event::Inotify(slot)) = self.files.events.objects[index] else {
-            return Err(ENOTTY);
-        };
+    pub(super) fn notification_ioctl(
+        &mut self,
+        index: usize,
+        req: usize,
+        ptr: usize,
+    ) -> Result<usize> {
         if req != 0x541b {
             return Err(ENOTTY);
         }
-        let bytes = self.files.events.monitors.slots[slot].queue.len() as i32;
+        let events = &self.files.events;
+        let bytes = match events.objects[index] {
+            Some(Event::Inotify(slot)) => events.monitors.slots[slot].queue.len(),
+            Some(Event::Fanotify(slot)) => events.fans.bytes(slot),
+            _ => return Err(ENOTTY),
+        } as i32;
         self.tasks[self.current]
             .space
             .write(&mut self.mem, ptr, &bytes.to_le_bytes())?;
@@ -326,6 +333,9 @@ impl Kernel<'_> {
 
     pub(crate) fn notify_entry(&mut self, parent: u16, node: u16, name: &str, mask: u32) {
         if self.files.events.monitors.active == 0 {
+            if mask == IN_DELETE && self.files.events.fans.active != 0 {
+                self.notify_unlinked(node);
+            }
             return;
         }
         let dir = self.dir_flag(node);
@@ -356,6 +366,11 @@ impl Kernel<'_> {
         replaced: Option<u16>,
     ) {
         if self.files.events.monitors.active == 0 {
+            if let Some(old) = replaced
+                && self.files.events.fans.active != 0
+            {
+                self.notify_unlinked(old);
+            }
             return;
         }
         let dir = self.dir_flag(node);
@@ -379,16 +394,18 @@ impl Kernel<'_> {
     }
 
     pub(crate) fn notify_unlinked(&mut self, node: u16) {
-        if self.files.events.monitors.active != 0
+        if (self.files.events.monitors.active != 0 || self.files.events.fans.active != 0)
             && self.fs.meta(node).is_ok_and(|m| m.links == 0)
             && self.unused(node)
         {
+            self.files.events.fans.forget(|n| n == node);
             self.notify_node(node, IN_DELETE_SELF);
         }
     }
 
     pub(crate) fn notify_file(&mut self, index: usize, mask: u32) {
-        if self.files.events.monitors.active == 0 {
+        let events = &self.files.events;
+        if events.fans.silent[index] || (events.monitors.active == 0 && events.fans.active == 0) {
             return;
         }
         let file = self.files.table[index];
@@ -402,6 +419,11 @@ impl Kernel<'_> {
     }
 
     pub(crate) fn notify_named(&mut self, node: u16, entry: Option<crate::vfs::Name>, mask: u32) {
+        if self.files.events.fans.active != 0
+            && let Some(name) = entry
+        {
+            self.fan_notify(node, name, mask);
+        }
         if self.files.events.monitors.active == 0 {
             return;
         }
@@ -426,6 +448,7 @@ impl Kernel<'_> {
 impl Kernel<'_> {
     pub(crate) fn notify_unmount(&mut self, volume: usize) {
         let events = &mut self.files.events;
+        events.fans.forget(|n| usize::from(n >> 13) == volume);
         for monitor in &mut events.monitors.slots {
             let Some(index) = monitor.index else {
                 continue;

@@ -93,6 +93,21 @@ pub fn run() -> Result<()> {
     cvt(syscall(PIPE2, ends.as_mut_ptr() as usize, NONBLOCK, 0))?;
     let [r, w] = ends.map(|v| v as usize);
     let ptr = out.as_mut_ptr() as usize;
+    // Three deferred reads compete for the same bytes. The first takes
+    // its idle priority from the submitter. The next two tie at BE 1.
+    let saved = cvt(syscall(IOPRIO_GET, 1, 0, 0))?;
+    cvt(syscall(IOPRIO_SET, 1, 0, 0x6000))?;
+    let read_op = (r << 32) | 22;
+    push(read_op, ptr + 2, 1, 23);
+    push(read_op | (0x4001 << 16), ptr, 1, 24);
+    push(read_op | (0x4001 << 16), ptr + 1, 1, 25);
+    push(read_op | (0xe000 << 16), ptr, 1, 26);
+    ensure!(enter(fd, 4, 1) == 4 && pop() == (26, EINVAL as i32));
+    cvt(syscall(IOPRIO_SET, 1, 0, 0x4000))?;
+    write(w, b"qrs")?;
+    ensure!(enter(fd, 0, 3) == 0 && out == *b"qrs");
+    ensure!([pop(), pop(), pop()] == [(24, 1), (25, 1), (23, 1)]);
+    cvt(syscall(IOPRIO_SET, 1, 0, saved))?;
     let mut vec = [ptr, 1, ptr + 1, 2];
     push((r << 32) | 22, ptr, (8 << 32) | 3, 19); // Explicit RWF_NOWAIT.
     push((r << 32) | 1, vec.as_mut_ptr() as usize, 2, 20);
@@ -103,11 +118,12 @@ pub fn run() -> Result<()> {
     ensure!(enter(fd, 1, 2) == 1 && pop() == (22, 3) && pop() == (20, 3) && out == *b"uvw");
     close(w)?;
     store(array, 9);
-    store(tail, 13);
+    let submitted = load(tail);
+    store(tail, submitted + 1);
     ensure!(enter(fd, 1, 0) == 0 && load(sq + p[15] as usize) == 1);
     close(counter)?;
     close(fd)?;
-    ensure!(load(head) == 12 && load(sq + p[10] as usize) == 13);
+    ensure!(load(head) == submitted && load(sq + p[10] as usize) == submitted + 1);
     for addr in [sq, cq, sqes] {
         cvt(syscall(MUNMAP, addr, PAGE, 0))?;
     }

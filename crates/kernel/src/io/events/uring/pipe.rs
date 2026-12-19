@@ -19,6 +19,7 @@ enum Vectors {
 #[derive(Clone, Copy)]
 pub(super) struct PipeIo {
     pub target: usize,
+    pub priority: u16,
     bytes: usize,
     vectors: Vectors,
     nosignal: bool,
@@ -116,6 +117,7 @@ impl Kernel<'_> {
         slot: usize,
         target: usize,
         [word, _, addr, length, data, ..]: [usize; 8],
+        priority: u16,
     ) -> Result<Option<Await>> {
         let op = word & 255;
         let (writing, vectored) = submit::pipe_mode(op);
@@ -148,6 +150,7 @@ impl Kernel<'_> {
             let vectors = Vectors::snapshot(&mut self.mem, vectors)?;
             return Ok(Some(Await::Pipe(PipeIo {
                 target,
+                priority,
                 bytes,
                 vectors,
                 nosignal,

@@ -4,11 +4,23 @@
 use super::{Files, Kernel};
 use shared::abi::*;
 
-#[derive(Default, Clone, Copy)]
+const _: () = assert!(FD_COUNT <= u128::BITS as usize);
+
+#[derive(Clone, Copy)]
 pub struct View {
     pub(super) users: usize,
     pub fds: [Option<usize>; FD_COUNT],
-    pub cloexec: u32,
+    pub cloexec: u128,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            users: 0,
+            fds: [None; FD_COUNT],
+            cloexec: 0,
+        }
+    }
 }
 
 impl Files {

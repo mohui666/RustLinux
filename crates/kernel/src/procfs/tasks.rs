@@ -95,6 +95,9 @@ impl Kernel<'_> {
         if target.tgid == caller.tgid {
             return true;
         }
+        if !caller.can_trace_domain(target) {
+            return false;
+        }
         let same_uid = [target.id.uid, target.id.euid, target.id.saved_uid] == [caller.id.fsuid; 3];
         let same_gid = [target.id.gid, target.id.egid, target.id.saved_gid] == [caller.id.fsgid; 3];
         caller.id.has(caps::SYS_PTRACE)
@@ -235,7 +238,7 @@ impl Kernel<'_> {
                     if let Some(id) = self.fs.mount_id(self.fs.dev(n)) {
                         writeln!(text, "mnt_id:\t{id}").map_err(|_| EIO)?;
                     }
-                    writeln!(text, "ino:\t{}", n & 0x1fff).map_err(|_| EIO)?;
+                    writeln!(text, "ino:\t{}", crate::vfs::inode(n)).map_err(|_| EIO)?;
                 }
                 self.proc_locks(Some((i, fd)), &mut text).map_err(|_| EIO)?;
                 self.proc_event_info(i, fd, &mut text).map_err(|_| EIO)?;

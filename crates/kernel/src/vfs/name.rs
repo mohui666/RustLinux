@@ -88,7 +88,7 @@ impl Kernel<'_> {
         Ok(out)
     }
     fn tracked_names(&mut self) -> impl Iterator<Item = &mut Name> {
-        let fds = self.files.names.iter_mut();
+        let fds = self.files.tracked_names();
         let programs = self
             .tasks
             .iter_mut()

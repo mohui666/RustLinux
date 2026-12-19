@@ -54,7 +54,7 @@ impl Kernel<'_> {
             FILES => (one.files_id, two.files_id),
             FS => (one.fs_id, two.fs_id),
             SIGHAND => (one.sighand_id, two.sighand_id),
-            IO => return Err(EOPNOTSUPP),
+            IO => (one.io_priority.context, two.io_priority.context),
             SYSVSEM => (one.undo_id, two.undo_id),
             EPOLL_TFD => {
                 let mut slot = [0u8; 12];

@@ -1,6 +1,7 @@
 //! File references accompanying bytes in RustNet's Unix receive queues.
 //! Positions count bytes on streams and packets (including empty ones) on
-//! datagram sockets. A stream read stops after the first marked write.
+//! datagrams. Adjacent stream writes from the same sender can share a
+//! credential record. Passed descriptors always delimit a marked write.
 use super::*;
 
 const MAX_NAMES: usize = 253;
@@ -60,6 +61,12 @@ impl Queue {
         let start = inbox.written;
         inbox.written = start.wrapping_add(units);
         if let Some((slot, rights)) = transfer {
+            // Preflight may choose the existing tail only for contiguous
+            // credential-only writes from one identity on a byte stream.
+            if let Some(tail) = &mut self.0[slot] {
+                tail.end = inbox.written;
+                return;
+            }
             // The single CPU cannot switch tasks between preflight and send.
             self.0[slot] = Some(Record {
                 start,
@@ -69,6 +76,12 @@ impl Queue {
             inbox.slots[inbox.used] = slot as u8;
             inbox.used += 1;
         }
+    }
+    fn matching_tail(&self, inbox: &Inbox, sender: Option<[u32; 3]>) -> Option<usize> {
+        let slot = usize::from(*inbox.slots[..inbox.used].last()?);
+        let tail = self.0[slot].as_ref()?;
+        (tail.end == inbox.written && tail.rights.count == 0 && tail.rights.sender == sender)
+            .then_some(slot)
     }
     fn front(&self, inbox: &Inbox) -> Option<&Record> {
         if inbox.empty() {
@@ -92,9 +105,17 @@ impl Network {
         let Some(inbox) = self.tracker.inbox(socket) else {
             return limit;
         };
-        self.control
-            .front(inbox)
-            .map_or(limit, |item| limit.min(item.end.wrapping_sub(inbox.read)))
+        let Some(item) = self.control.front(inbox) else {
+            return limit;
+        };
+        // Enabling credentials partway through a stream must not attach
+        // a later sender's identity to older, uncredentialed bytes.
+        let end = if inbox.passcred && item.start != inbox.read && item.rights.sender.is_some() {
+            item.start
+        } else {
+            item.end
+        };
+        limit.min(end.wrapping_sub(inbox.read))
     }
     pub(super) fn preview_rights(&mut self, socket: Socket, units: usize) -> Option<Rights> {
         let inbox = self.tracker.inbox(socket)?;
@@ -199,6 +220,13 @@ impl Kernel<'_> {
         }
         if rights.count == 0 && rights.sender.is_none() {
             return Ok(None);
+        }
+        if !datagram
+            && rights.count == 0
+            && let Some(inbox) = self.net.tracker.receiving_end(h, target)
+            && let Some(slot) = self.net.control.matching_tail(inbox, rights.sender)
+        {
+            return Ok(Some((slot, rights)));
         }
         let slot = self
             .net

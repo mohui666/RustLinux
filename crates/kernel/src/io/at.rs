@@ -94,7 +94,7 @@ impl Kernel<'_> {
         Ok(n)
     }
 
-    fn resolve_named(
+    pub(crate) fn resolve_named(
         &self,
         fd: usize,
         path: &str,
@@ -226,23 +226,25 @@ impl Kernel<'_> {
                     return Err(EISDIR);
                 }
                 if temporary {
+                    self.landlock_new_file(n, flags)?;
                     let child = self.create_tmpfile(n, mode, flags & EXCL == 0)?;
                     (child, true, Name::anonymous(n, child))
                 } else {
                     (n, false, name)
                 }
             }
-            Location::Missing(name) if flags & CREAT != 0 => (
-                self.create_child(name.parent, name.as_str()?, FILE | (mode as u16 & 0o7777))?,
-                true,
-                name,
-            ),
+            Location::Missing(name) if flags & CREAT != 0 => {
+                self.landlock_new_file(name.parent, flags)?;
+                let node =
+                    self.create_child(name.parent, name.as_str()?, FILE | (mode as u16 & 0o7777))?;
+                (node, true, name)
+            }
             Location::Missing(..) => return Err(ENOENT),
         };
         self.finish_open(n, new, name, flags)
     }
     fn finish_open(&mut self, n: u16, new: bool, name: Name, flags: usize) -> Result<usize> {
-        let fd = match self.open_node(n, new, flags) {
+        let fd = match self.open_node(n, new, flags, &name) {
             Ok(fd) => fd,
             Err(error) => {
                 if flags & TMPFILE_BIT != 0 {
@@ -279,6 +281,7 @@ impl Kernel<'_> {
             Kind::Reader(p) | Kind::Writer(p) => write!(out, "pipe:[{}]", p + 1),
             Kind::Socket(_) => write!(out, "socket:[{}]", index + 1),
             Kind::FsContext(_) => out.write_str("anon_inode:[fscontext]"),
+            Kind::Ruleset(_) => out.write_str("anon_inode:[landlock-ruleset]"),
             Kind::Event => self.files.events.proc_event_link(index, out),
             Kind::Console => {
                 let tty = self.resolve("/dev/tty0")?;
@@ -489,7 +492,7 @@ impl Kernel<'_> {
         let dest = self.base_at(new_fd, new, 0)?;
         if op == LINKAT {
             validate_flags(flags, AT_EMPTY_PATH | AT_SYMLINK_FOLLOW)?;
-            let node = if old.is_empty() {
+            let (node, name) = if old.is_empty() {
                 if flags & AT_EMPTY_PATH == 0 {
                     return Err(ENOENT);
                 }
@@ -507,17 +510,16 @@ impl Kernel<'_> {
                     }
                     self.in_root(name.parent)?;
                 }
-                node
+                (node, name)
             } else {
-                let source = self.base_at(fd, old, 0)?;
                 let follow = if flags & AT_SYMLINK_FOLLOW != 0 {
                     0
                 } else {
                     AT_SYMLINK_NOFOLLOW
                 };
-                self.resolve_at(source, old, follow)?
+                self.resolve_named(fd, old, follow, self.tasks[self.current].id)?
             };
-            return self.link_at(node, dest, new);
+            return self.link_at(node, name.parent, dest, new);
         }
         validate_flags(flags, 7)?;
         if flags & 2 != 0 && flags & 5 != 0 {
@@ -722,7 +724,7 @@ impl Kernel<'_> {
                 let node = u16::from_le_bytes([record[0], record[1]]);
                 (
                     pos + procfs::ENTRY,
-                    node & 0x1fff,
+                    crate::vfs::inode(node),
                     name,
                     self.fs.meta(node)?.mode,
                 )

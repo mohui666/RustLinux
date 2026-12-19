@@ -102,7 +102,7 @@ impl<'a> Listing<'a, '_> {
             },
         ];
         let (dev, ino) = if let Source::File(node, _) = r.source {
-            (self.kernel.fs.dev(node), node & 0x1fff)
+            (self.kernel.fs.dev(node), crate::vfs::inode(node))
         } else {
             (0, 0)
         };

@@ -43,6 +43,7 @@ impl Kernel<'_> {
             }
             Some(Event::Epoll { .. }) => self.proc_epoll(index, out),
             Some(Event::Uring(slot)) => self.files.events.uring.info(slot, out),
+            Some(Event::Fanotify(slot)) => self.proc_fanotify(slot, out),
             Some(Event::Inotify(slot)) => self.proc_inotify(slot, out),
             Some(Event::Pid(pid, _)) => {
                 let nr = if self.pidfd_task(pid).is_some() {
@@ -63,6 +64,6 @@ impl Kernel<'_> {
     // fdinfo prints the kernel dev_t, with 20 bits for the minor number.
     pub(super) fn fdinfo_node(&self, node: u16) -> (u16, u32) {
         let dev = u32::from(self.fs.dev(node));
-        (node & 0x1fff, (dev >> 8) << 20 | (dev & 0xff))
+        (crate::vfs::inode(node), (dev >> 8) << 20 | (dev & 0xff))
     }
 }

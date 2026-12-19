@@ -110,6 +110,10 @@ impl Kernel<'_> {
             | OPEN_TREE_ATTR => self.mount_call(op, args),
             PROCESS_VM_READV | PROCESS_VM_WRITEV => self.process_vm(op, args),
             PROCESS_MADVISE => self.process_madvise(a, b, c, d, e),
+            IOPRIO_SET | IOPRIO_GET => self.ioprio(op, a, b, c),
+            LANDLOCK_CREATE_RULESET | LANDLOCK_ADD_RULE | LANDLOCK_RESTRICT_SELF => {
+                self.landlock_call(op, args)
+            }
             SECCOMP => self.seccomp(a, b, c),
             MEMFD_CREATE => self.memfd_create(a, b),
             IO_URING_SETUP | IO_URING_ENTER | IO_URING_REGISTER => self.uring_call(op, args),
@@ -174,7 +178,7 @@ impl Kernel<'_> {
             | EPOLL_CTL | PSELECT6 | PPOLL | EPOLL_PWAIT | EVENTFD | EVENTFD2 | EPOLL_CREATE1
             | EPOLL_PWAIT2 | TIMERFD_CREATE | INOTIFY_INIT | INOTIFY_ADD_WATCH
             | INOTIFY_RM_WATCH | INOTIFY_INIT1 | TIMERFD_SETTIME | SIGNALFD | SIGNALFD4
-            | TIMERFD_GETTIME => self.event_call(op, args),
+            | FANOTIFY_INIT | FANOTIFY_MARK | TIMERFD_GETTIME => self.event_call(op, args),
             FLOCK => self.flock(a, b),
             FUTEX | FUTEX_WAITV | FUTEX_WAIT | FUTEX_WAKE | FUTEX_REQUEUE => self.futex(op, args),
             SET_ROBUST_LIST | GET_ROBUST_LIST => self.robust(op, a, b, c),

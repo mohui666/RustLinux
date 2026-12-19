@@ -68,11 +68,12 @@ pub fn readable(fd: usize, seconds: u32) -> Result<bool> {
     if fd >= FD_COUNT {
         return Err(EBADF);
     }
-    let mut mask = 1usize << fd;
+    let mut mask = [0u64; FD_COUNT.div_ceil(64)];
+    mask[fd / 64] = 1 << (fd % 64);
     let mut tv = [seconds as usize, 0];
     let set = [
         fd + 1,
-        (&raw mut mask) as usize,
+        mask.as_mut_ptr() as usize,
         0,
         0,
         tv.as_mut_ptr() as usize,
