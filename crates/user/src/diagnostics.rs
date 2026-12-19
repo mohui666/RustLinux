@@ -43,6 +43,7 @@ mod sparsecheck;
 mod threadsignal;
 mod timercheck;
 mod transfercheck;
+mod uffdcheck;
 mod uringcheck;
 mod vectorcheck;
 mod verify;

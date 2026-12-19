@@ -7,6 +7,7 @@ mod mounts;
 mod name;
 mod options;
 mod path;
+mod permission;
 mod seals;
 use crate::{
     disk,
@@ -159,18 +160,6 @@ impl<'a> Vfs<'a> {
         self.writable(n)?;
         self.seal_mode(n, m.mode)?;
         self.disks[volume(n)].update(n & MASK, m)
-    }
-    pub fn set_xattr(
-        &mut self,
-        n: u16,
-        name: &[u8],
-        value: Option<&[u8]>,
-        flags: usize,
-        now: u32,
-    ) -> Result<()> {
-        self.allow_write(n, false)?;
-        self.disks[volume(n)].set_xattr(n & MASK, name, value, flags)?;
-        self.touch(n, now, false)
     }
     pub fn len(&self, n: u16) -> Result<usize> {
         if n == procfs::MOUNT_LINK {
@@ -364,7 +353,7 @@ impl Kernel<'_> {
             return Err(ENAMETOOLONG);
         }
         self.in_root(d)?;
-        self.tasks[self.current].id.permit(self.fs.meta(d)?, 3)?;
+        self.fs.permit(d, &self.tasks[self.current].id, 3)?;
         self.fs.allow_write(d, true)
     }
     pub fn create_at(&mut self, start: u16, path: &str, mode: u16, device: u16) -> Result<u16> {
@@ -388,9 +377,6 @@ impl Kernel<'_> {
                 mode &= !0o2000;
             }
         }
-        if kind != LINK_MODE {
-            mode &= !id.mask;
-        }
         (mode, gid)
     }
     fn insert_node(&mut self, d: u16, name: &str, mode: u16, device: u16) -> Result<u16> {
@@ -398,7 +384,11 @@ impl Kernel<'_> {
         let parent = self.fs.meta(d)?;
         let (mode, gid) = self.creation_mode(parent, mode);
         let v = volume(d);
-        let n = encode(v, self.fs.disks[v].create(d & MASK, name, mode)?);
+        let umask = self.tasks[self.current].id.mask;
+        let n = encode(
+            v,
+            self.fs.disks[v].create_masked(d & MASK, name, mode, umask)?,
+        );
         self.init_metadata(n, device, gid, parent.flags)?;
         self.fs.touch(d, self.now() as u32, true)?;
         // A symlink also needs its target stored before it becomes visible.
@@ -411,12 +401,15 @@ impl Kernel<'_> {
         let id = self.tasks[self.current].id;
         self.in_root(dir)?;
         let parent = self.fs.meta(dir)?;
-        id.permit(parent, 3)?;
+        self.fs.permit(dir, &id, 3)?;
         self.fs.allow_write(dir, true)?;
         let v = volume(dir);
         let (mode, gid) = self.creation_mode(parent, FILE | (mode as u16 & 0o7777));
         let n = encode(v, self.fs.disks[v].tmpfile(mode)?);
-        if let Err(error) = self.init_metadata(n, 0, gid, parent.flags) {
+        if let Err(error) = self.fs.disks[v]
+            .inherit_acl(dir & MASK, n & MASK, id.mask)
+            .and_then(|()| self.init_metadata(n, 0, gid, parent.flags))
+        {
             self.fs.reclaim(n)?;
             return Err(error);
         }
@@ -574,7 +567,7 @@ impl Kernel<'_> {
         self.landlock_rename(src, dst, n, other, exchange)?;
         let id = self.tasks[self.current].id;
         if src != dst && self.fs.is_dir(n)? {
-            id.permit(self.fs.meta(n)?, 2)?;
+            self.fs.permit(n, &id, 2)?;
         }
         let v = volume(src);
         let now = self.now() as u32;
@@ -582,7 +575,7 @@ impl Kernel<'_> {
         if exchange {
             let m = other.ok_or(ENOENT)?;
             if src != dst && self.fs.is_dir(m)? {
-                id.permit(self.fs.meta(m)?, 2)?;
+                self.fs.permit(m, &id, 2)?;
             }
             let source = Name::new(src, from)?;
             self.fs.disks[v].exchange(src & MASK, from, dst & MASK, to)?;

@@ -10,11 +10,13 @@ mod mqueue;
 mod perf;
 mod pidfd;
 mod ready;
+mod uffd;
 mod uring;
 use super::*;
 use epoll::Interests;
 pub(crate) use perf::Stats as PerfStats;
 use ready::{IN, OUT};
+pub(crate) use uffd::PendingFault;
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 const EFD_SEMAPHORE: usize = 1;
@@ -26,6 +28,7 @@ enum Event {
     Timer(Timer),
     Fanotify(usize),
     Inotify(usize),
+    Userfault(uffd::Context),
     Uring(usize),
     Queue(usize),
     Perf(usize),
@@ -43,6 +46,8 @@ pub(super) struct Events {
     monitors: inotify::Monitors,
     queues: mqueue::Queues,
     perf: perf::Counters,
+    uffd: uffd::Registry,
+    fault_order: u64,
 }
 
 impl Events {
@@ -56,6 +61,8 @@ impl Events {
             monitors: inotify::Monitors::new(),
             queues: mqueue::Queues::new(),
             perf: perf::Counters::new(),
+            uffd: uffd::Registry::new(),
+            fault_order: 0,
         }
     }
     fn proc_name(&self, index: usize) -> Option<&'static str> {
@@ -64,6 +71,7 @@ impl Events {
             Event::Timer(_) => "[timerfd]",
             Event::Fanotify(_) => "[fanotify]",
             Event::Inotify(_) => "inotify",
+            Event::Userfault(_) => "[userfaultfd]",
             Event::Uring(_) => "[io_uring]",
             Event::Queue(_) => return None,
             Event::Perf(_) => "[perf_event]",
@@ -141,6 +149,7 @@ impl Kernel<'_> {
     pub fn event_call(&mut self, op: usize, args: [usize; 6]) -> Result<usize> {
         let [a, b, c, d, ..] = args;
         match op {
+            USERFAULTFD => self.uffd_open(a),
             PERF_EVENT_OPEN => self.perf_open(args),
             PIDFD_OPEN | PIDFD_GETFD | PIDFD_SEND_SIGNAL => self.pidfd_call(op, args),
             MQ_OPEN | MQ_UNLINK | MQ_TIMEDSEND | MQ_TIMEDRECEIVE | MQ_NOTIFY | MQ_GETSETATTR => {
@@ -312,6 +321,9 @@ impl Kernel<'_> {
         count: usize,
         op: usize,
     ) -> Result<usize> {
+        if let Some(Event::Userfault(ctx)) = self.files.events.objects[index] {
+            return self.uffd_read(index, ctx, addr, count, op);
+        }
         if let Some(Event::Perf(slot)) = self.files.events.objects[index] {
             return self.perf_read(slot, addr, count, op);
         }
@@ -423,6 +435,7 @@ impl Kernel<'_> {
             Event::Inotify(slot) => Ok(self.files.events.monitors.ready(slot)),
             Event::Uring(slot) => Ok(self.files.events.uring.ready(slot)),
             Event::Queue(slot) => Ok(self.files.events.queues.ready(slot)),
+            Event::Userfault(ctx) => Ok(self.uffd_ready(index, ctx)),
             Event::Perf(slot) => Ok(self.files.events.perf.ready(slot)),
             Event::Pid(pid, _) => Ok(self.pidfd_ready(pid)),
         }

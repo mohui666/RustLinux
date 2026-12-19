@@ -280,7 +280,7 @@ impl Kernel<'_> {
         if !matches!(meta.mode & 0xf000, FILE | DIR) || procfs::virtual_node(node) {
             return Err(EOPNOTSUPP);
         }
-        task.id.permit(meta, 4)?;
+        self.fs.permit(node, &task.id, 4)?;
         self.files.events.fans.groups[slot].change(node, flags, c as u32)
     }
 

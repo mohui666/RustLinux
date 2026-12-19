@@ -1,5 +1,6 @@
 //! Read each SQE once. Completion records contain the original 64-bit
 //! user_data, a signed result and zero flags.
+mod filesystem;
 use super::*;
 
 const FIXED: usize = 1;
@@ -17,20 +18,21 @@ const READ_BYTES: usize = 22;
 const WRITE_BYTES: usize = 23;
 
 pub(super) fn supported(op: usize) -> bool {
-    matches!(
-        op,
-        NOP | READ_VECTOR
-            | WRITE_VECTOR
-            | SYNC
-            | POLL_ADD
-            | POLL_REMOVE
-            | TIMEOUT
-            | TIMEOUT_REMOVE
-            | CANCEL
-            | CLOSE_FILE
-            | READ_BYTES
-            | WRITE_BYTES
-    )
+    filesystem::supported(op)
+        || matches!(
+            op,
+            NOP | READ_VECTOR
+                | WRITE_VECTOR
+                | SYNC
+                | POLL_ADD
+                | POLL_REMOVE
+                | TIMEOUT
+                | TIMEOUT_REMOVE
+                | CANCEL
+                | CLOSE_FILE
+                | READ_BYTES
+                | WRITE_BYTES
+        )
 }
 
 pub(super) fn pipe_mode(op: usize) -> (bool, bool) {
@@ -116,11 +118,16 @@ impl Kernel<'_> {
             || flags & !FIXED != 0
             || (word as u32 >> 16 != 0
                 && !matches!(op, READ_BYTES | WRITE_BYTES | READ_VECTOR | WRITE_VECTOR))
-            || (extra != 0 && op != CLOSE_FILE)
+            || (extra != 0 && op != CLOSE_FILE && !filesystem::direct(op))
             || attr != 0
             || attrmask != 0
         {
             return Err(EOPNOTSUPP);
+        }
+        if filesystem::supported(op) {
+            let result = self.uring_filesystem(slot, sqe)?;
+            self.complete_uring(slot, data, result as isize);
+            return Ok(None);
         }
         if op == CLOSE_FILE {
             if flags != 0 {

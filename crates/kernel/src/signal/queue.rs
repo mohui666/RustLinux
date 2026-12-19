@@ -241,6 +241,7 @@ impl Task {
         if sig == 18 || sig == 9 {
             self.signals.pending.bits &= !STOP_MASK;
             if matches!(self.state, State::Stopped(_)) && (sig == 9 || !self.trace.attached) {
+                self.resume_wait();
                 self.signals.continued = sig == 18;
                 self.state = State::Ready;
             }
@@ -282,7 +283,10 @@ impl Task {
         if !self.pending_signal() {
             return;
         }
-        if matches!(self.state, State::Wait(_) | State::Io) && !(19..=22).contains(&sig) {
+        let stopping = (19..=22).contains(&sig) && self.signals.actions[sig - 1].handler == 0;
+        let retrying = self.state == State::Ready
+            && (self.delay.is_some() || self.select_until.is_some() || self.futex.is_some());
+        if !stopping && (matches!(self.state, State::Wait(_) | State::Io) || retrying) {
             let restart = self.signals.actions[sig - 1].flags & RESTART != 0
                 && (matches!(
                     self.frame.rax,
@@ -303,20 +307,17 @@ impl Task {
                         | RECVMSG
                         | WAIT4
                         | WAITID
-                ) || self.frame.rax == FCNTL && matches!(self.frame.rsi, 7 | 38));
-            if !restart {
-                self.tty_wait = None;
-                self.select_until = None;
-                self.signals.wait = None;
-                self.frame.rip = self.frame.rip.wrapping_add(2);
-                self.frame.rax = self
-                    .batch
-                    .take()
-                    .map(|batch| batch.completed)
-                    .or_else(|| self.uring_wait.take().map(|(_, submitted)| submitted))
-                    .filter(|&completed| completed != 0)
-                    .unwrap_or(EINTR as usize);
-                self.interrupt_wait();
+                ) || self.frame.rax == FCNTL && matches!(self.frame.rsi, 7 | 38)
+                    || self
+                        .futex
+                        .as_ref()
+                        .is_some_and(|wait| self.frame.rax != FUTEX || wait.deadline.is_none()));
+            if restart {
+                // A signal handler may wait on another futex. Never
+                // leave the old registration active across the handler.
+                self.futex = None;
+            } else {
+                self.interrupt_blocked();
             }
         }
         self.state = State::Ready;
@@ -537,6 +538,9 @@ impl Kernel<'_> {
                 || matches!(t.state, State::Free | State::Zombie(_) | State::Vfork(_))
             {
                 continue;
+            }
+            if !traced && matches!(t.state, State::Io | State::Ready) {
+                t.stop_wait();
             }
             t.signals.continued = false;
             t.state = State::Stopped(if j == subject { sig } else { 0 });

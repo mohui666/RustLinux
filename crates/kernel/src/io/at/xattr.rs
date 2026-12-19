@@ -1,6 +1,7 @@
 //! Linux x86-64 extended attribute entry points. Normalize the four
 //! calling conventions before resolving paths and checking permissions.
 use super::*;
+use shared::fs::acl;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
@@ -116,7 +117,7 @@ impl Kernel<'_> {
                     return Err(ERANGE);
                 }
                 let key = &out[..i];
-                if !key.starts_with(b"user.") {
+                if !key.starts_with(b"user.") && acl::index(key).is_none() {
                     return Err(EOPNOTSUPP);
                 }
                 if i == 5 {
@@ -146,7 +147,8 @@ impl Kernel<'_> {
         }
         let meta = self.fs.meta(node)?;
         let id = self.tasks[self.current].id;
-        if req.action != Action::List {
+        let is_acl = acl::index(name).is_some();
+        if req.action != Action::List && !is_acl {
             let kind = meta.mode & 0xf000;
             if !matches!(kind, FILE | DIR) {
                 return Err(if writing { EPERM } else { ENODATA });
@@ -154,7 +156,7 @@ impl Kernel<'_> {
             if writing && kind == DIR && meta.mode & 0o1000 != 0 {
                 id.owner(meta)?;
             }
-            id.permit(meta, if writing { 2 } else { 4 })?;
+            self.fs.permit(node, &id, if writing { 2 } else { 4 })?;
         }
         let mut buf = [0; BLOCK];
         if writing {
@@ -173,13 +175,16 @@ impl Kernel<'_> {
                 None
             };
             self.fs
-                .set_xattr(node, name, value, req.flags, self.now() as u32)?;
+                .set_xattr(node, name, value, req.flags, &id, self.now() as u32)?;
             self.notify_named(node, Some(entry), IN_ATTRIB);
             return Ok(0);
         }
         let (disk, index) = self.fs.split(node);
         let data = if req.action == Action::List {
             let len = disk.list_xattrs(index, &mut buf)?;
+            &buf[..len]
+        } else if is_acl {
+            let len = disk.get_acl_xattr(index, name, &mut buf)?;
             &buf[..len]
         } else {
             disk.get_xattr(index, name)?

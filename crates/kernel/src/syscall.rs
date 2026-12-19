@@ -103,9 +103,12 @@ impl Kernel<'_> {
             ADJTIMEX => self.adjtimex(a),
             SWAPON | SWAPOFF => self.swap_control(op, a),
             REBOOT => self.reboot(a, b, c),
-            MBIND | SET_MEMPOLICY | GET_MEMPOLICY | MOVE_PAGES | SET_MEMPOLICY_HOME_NODE => {
-                self.numa(op, args)
-            }
+            MIGRATE_PAGES
+            | MBIND
+            | SET_MEMPOLICY
+            | GET_MEMPOLICY
+            | MOVE_PAGES
+            | SET_MEMPOLICY_HOME_NODE => self.numa(op, args),
             OPEN_TREE | MOVE_MOUNT | FSOPEN | FSCONFIG | FSMOUNT | FSPICK | MOUNT_SETATTR
             | OPEN_TREE_ATTR => self.mount_call(op, args),
             PROCESS_VM_READV | PROCESS_VM_WRITEV => self.process_vm(op, args),
@@ -114,6 +117,7 @@ impl Kernel<'_> {
             LANDLOCK_CREATE_RULESET | LANDLOCK_ADD_RULE | LANDLOCK_RESTRICT_SELF => {
                 self.landlock_call(op, args)
             }
+            RESTART_SYSCALL => self.restart_syscall(),
             SECCOMP => self.seccomp(a, b, c),
             MEMFD_SECRET => self.memfd_secret(a),
             MEMFD_CREATE => self.memfd_create(a, b),
@@ -174,10 +178,10 @@ impl Kernel<'_> {
             | SYMLINKAT | READLINKAT | FCHMODAT | FACCESSAT | UTIMES | FUTIMESAT | UTIMENSAT
             | RENAMEAT2 | STATX | OPENAT2 | FACCESSAT2 | FCHMODAT2 | FILE_GETATTR
             | FILE_SETATTR => self.at_call(op, args),
-            PERF_EVENT_OPEN | PIDFD_OPEN | PIDFD_GETFD | PIDFD_SEND_SIGNAL | MQ_OPEN
-            | MQ_UNLINK | MQ_TIMEDSEND | MQ_TIMEDRECEIVE | MQ_NOTIFY | MQ_GETSETATTR | POLL
-            | EPOLL_CREATE | EPOLL_WAIT | EPOLL_CTL | PSELECT6 | PPOLL | EPOLL_PWAIT | EVENTFD
-            | EVENTFD2 | EPOLL_CREATE1 | EPOLL_PWAIT2 | TIMERFD_CREATE | INOTIFY_INIT
+            USERFAULTFD | PERF_EVENT_OPEN | PIDFD_OPEN | PIDFD_GETFD | PIDFD_SEND_SIGNAL
+            | MQ_OPEN | MQ_UNLINK | MQ_TIMEDSEND | MQ_TIMEDRECEIVE | MQ_NOTIFY | MQ_GETSETATTR
+            | POLL | EPOLL_CREATE | EPOLL_WAIT | EPOLL_CTL | PSELECT6 | PPOLL | EPOLL_PWAIT
+            | EVENTFD | EVENTFD2 | EPOLL_CREATE1 | EPOLL_PWAIT2 | TIMERFD_CREATE | INOTIFY_INIT
             | INOTIFY_ADD_WATCH | INOTIFY_RM_WATCH | INOTIFY_INIT1 | TIMERFD_SETTIME | SIGNALFD
             | SIGNALFD4 | FANOTIFY_INIT | FANOTIFY_MARK | TIMERFD_GETTIME => {
                 self.event_call(op, args)

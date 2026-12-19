@@ -40,6 +40,12 @@ pub fn run() -> Result<()> {
         status.as_mut_ptr() as usize,
         0,
     ];
+    let migrate = |pid, from, to| syscall5(MIGRATE_PAGES, pid, 65, from, to, 0);
+    check(migrate(0, mask, mask) == 0 && migrate(0, 1, mask) == EFAULT)?;
+    check(
+        migrate(0, mask, (&raw const bad) as usize) == EINVAL
+            && migrate(usize::MAX, mask, mask) == ESRCH,
+    )?;
     cvt(syscall6(MOVE_PAGES, args))?;
     check(status == [0, ENOENT as i32, EFAULT as i32])?;
     args[5] = 1;
@@ -57,6 +63,7 @@ pub fn run() -> Result<()> {
         // Writing into the bound page triggers COW in this child.
         let ok = syscall(GET_MEMPOLICY, a, 0, 0) == 0
             && syscall(GET_MEMPOLICY, shared, 0, 0) == 0
+            && migrate(0, mask, mask) == 0
             && policy(shared, 2) == Ok((1, 1))
             && policy(0, 0) == Ok((3, 1))
             && policy(a, 2) == Ok((0x8002, 1))

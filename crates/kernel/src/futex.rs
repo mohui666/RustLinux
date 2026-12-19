@@ -20,7 +20,7 @@ pub struct Wait {
     count: usize,
     ticket: u64,
     mask: u32,
-    deadline: Deadline,
+    pub(crate) deadline: Deadline,
 }
 impl Wait {
     fn new(count: usize, mask: u32, deadline: Deadline) -> Self {
@@ -121,7 +121,7 @@ impl Kernel<'_> {
     fn finish_waiter(&mut self, i: usize, result: isize) {
         let t = &mut self.tasks[i];
         t.futex = None;
-        if t.state == State::Io {
+        if matches!(t.state, State::Io | State::Ready) {
             let op = t.frame.rax;
             if cfg!(feature = "coverage") && result >= 0 && op < COVERAGE_WORDS * 64 {
                 self.calls[op / 64] |= 1 << (op % 64);
@@ -218,7 +218,15 @@ impl Kernel<'_> {
             .write(&mut self.mem, addr, &next.to_le_bytes())?;
         Ok(trigger)
     }
-    pub fn futex(&mut self, op: usize, [a, b, c, d, e, f]: [usize; 6]) -> Result<usize> {
+    pub fn futex(&mut self, op: usize, args: [usize; 6]) -> Result<usize> {
+        self.futex_at(op, args, None)
+    }
+    pub(crate) fn futex_at(
+        &mut self,
+        op: usize,
+        [a, b, c, d, e, f]: [usize; 6],
+        restart: Deadline,
+    ) -> Result<usize> {
         let i = self.current;
         if self.tasks[i].futex.is_some() {
             self.tasks[i].state = State::Io;
@@ -293,7 +301,10 @@ impl Kernel<'_> {
         }
         match command {
             0 | 9 => {
-                let deadline = self.futex_deadline(d, usize::from(!real), command == 0)?;
+                let deadline = match restart {
+                    Some(end) => Some(end),
+                    None => self.futex_deadline(d, usize::from(!real), command == 0)?,
+                };
                 self.wait_value(
                     Word {
                         addr: a,

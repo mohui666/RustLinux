@@ -45,7 +45,7 @@ impl Kernel<'_> {
             if name.parent == 0 {
                 return Err(EACCES);
             }
-            id.permit(self.fs.meta(name.parent)?, 1)?;
+            self.fs.permit(name.parent, &id, 1)?;
             (name.parent, self.dir_path(name.parent, &mut path)?)
         } else {
             (node, self.display_name(node, &name, &mut path)?)

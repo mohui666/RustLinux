@@ -33,6 +33,12 @@ impl<'a> Key<'a> {
             name,
         })
     }
+    fn acl(name: &[u8]) -> Result<Self> {
+        Ok(Self {
+            index: acl::index(name).ok_or(EOPNOTSUPP)?,
+            name: &[],
+        })
+    }
     fn cmp(self, rhs: Self) -> Ordering {
         (self.index, self.name.len(), self.name).cmp(&(rhs.index, rhs.name.len(), rhs.name))
     }
@@ -98,6 +104,7 @@ fn walk<'a>(data: &'a [u8], mut visit: impl FnMut(Key<'a>, &'a [u8]) -> Result<(
         if key.index == 0
             || key.name.contains(&0)
             || (key.index == USER_INDEX && len == 0)
+            || (acl::name(key.index).is_some() && len != 0)
             || prev.is_some_and(|k| k.cmp(key) != Ordering::Less)
         {
             return Err(EIO);
@@ -207,7 +214,19 @@ impl Fs<'_> {
                 continue;
             }
             let data = self.attributes(inode)?;
-            walk(data, |_, _| Ok(()))?;
+            walk(data, |key, data| {
+                if let Some(name) = acl::name(key.index) {
+                    let mode = self.u16(inode);
+                    let value = acl::Acl::disk(data)?;
+                    if mode & 0xf000 == LINK_MODE
+                        || (name == acl::DEFAULT && mode & 0xf000 != DIR)
+                        || (name == acl::ACCESS && value.mode() != mode & 0o777)
+                    {
+                        return Err(EIO);
+                    }
+                }
+                Ok(())
+            })?;
             blocks[count] = self.word(inode + FILE_ACL) as u16;
             count += 1;
         }
@@ -250,7 +269,12 @@ impl Fs<'_> {
         Ok(())
     }
     pub fn get_xattr(&self, n: u16, name: &[u8]) -> Result<&[u8]> {
-        let key = Key::user(name)?;
+        self.get_key(n, Key::user(name)?)
+    }
+    pub(super) fn get_acl_ea(&self, n: u16, name: &[u8]) -> Result<&[u8]> {
+        self.get_key(n, Key::acl(name)?)
+    }
+    fn get_key(&self, n: u16, key: Key<'_>) -> Result<&[u8]> {
         let mut found = None;
         walk(self.attributes(self.inode(n)?)?, |k, value| {
             if k.cmp(key) == Ordering::Equal {
@@ -263,8 +287,13 @@ impl Fs<'_> {
     pub fn list_xattrs(&self, n: u16, output: &mut [u8]) -> Result<usize> {
         let mut used = 0;
         walk(self.attributes(self.inode(n)?)?, |key, _| {
-            if key.index == USER_INDEX {
-                for part in [PREFIX, key.name, b"\0"] {
+            let prefix = if key.index == USER_INDEX {
+                Some(PREFIX)
+            } else {
+                acl::name(key.index)
+            };
+            if let Some(prefix) = prefix {
+                for part in [prefix, key.name, b"\0"] {
                     let end = used + part.len();
                     if !output.is_empty() {
                         output
@@ -293,7 +322,12 @@ impl Fs<'_> {
         if !matches!(self.mode(n)? & 0xf000, FILE | DIR) {
             return Err(EPERM);
         }
-        let key = Key::user(name)?;
+        self.set_key(n, Key::user(name)?, value, flags)
+    }
+    pub(super) fn set_acl_ea(&mut self, n: u16, name: &[u8], value: Option<&[u8]>) -> Result<()> {
+        self.set_key(n, Key::acl(name)?, value, 0)
+    }
+    fn set_key(&mut self, n: u16, key: Key<'_>, value: Option<&[u8]>, flags: usize) -> Result<()> {
         if value.is_some_and(|v| v.len() > BLOCK) {
             return Err(ERANGE);
         }

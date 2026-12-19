@@ -40,7 +40,16 @@ impl Kernel<'_> {
         offset: usize,
         len: usize,
     ) -> Result<usize> {
-        let index = self.file(fd as u32 as usize)?;
+        self.allocate_by_index(self.file(fd as u32 as usize)?, flags, offset, len)
+    }
+
+    pub(in crate::io) fn allocate_by_index(
+        &mut self,
+        index: usize,
+        flags: usize,
+        offset: usize,
+        len: usize,
+    ) -> Result<usize> {
         let file = self.files.table[index];
         let mode = flags as u32;
         if (offset as isize) < 0 || (len as isize) <= 0 {

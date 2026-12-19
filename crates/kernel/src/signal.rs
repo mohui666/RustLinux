@@ -8,6 +8,7 @@ mod frame;
 mod posix;
 mod queue;
 mod resource;
+mod restart;
 mod signalfd;
 use frame::AltStack;
 use queue::{Info, Pending};
@@ -196,6 +197,8 @@ pub struct Signals {
     process: Pending,
     shared_bits: u64,
     suspended: Option<u64>,
+    restart: Option<restart::Restart>,
+    paused: Option<usize>,
     wait: Option<(u64, usize)>,
     alt: AltStack,
     timers: [Interval; 3],
@@ -212,6 +215,8 @@ impl Default for Signals {
             process: Pending::default(),
             shared_bits: 0,
             suspended: None,
+            restart: None,
+            paused: None,
             wait: None,
             alt: AltStack::default(),
             timers: [Interval::default(); 3],
@@ -252,6 +257,8 @@ impl Signals {
         self.shared_bits = self.process.bits;
         self.wait = None;
         self.suspended = None;
+        self.restart = None;
+        self.paused = None;
         self.alt = AltStack::default();
     }
     pub fn fork(&self, shared: bool) -> Self {
@@ -500,6 +507,9 @@ impl Kernel<'_> {
             return self.terminate_group(i, sig as i32);
         }
         let handlers = t.sighand_id;
+        if t.cancel_for_handler() {
+            self.finish_delay(i);
+        }
         // Save the abort IP in ucontext before entering a handler.
         if !switched {
             self.resume_sequence(i)?;

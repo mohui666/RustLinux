@@ -330,7 +330,7 @@ impl Kernel<'_> {
         ))
     }
 
-    fn open_how(&self, ptr: usize, size: usize) -> Result<[usize; 3]> {
+    pub(super) fn open_how(&self, ptr: usize, size: usize) -> Result<[usize; 3]> {
         if size < 24 {
             return Err(EINVAL);
         }
@@ -401,7 +401,9 @@ impl Kernel<'_> {
         self.fs.allow_write(n, false)?;
         let mut meta = self.fs.meta(n)?;
         if times.iter().all(|&(_, nsec)| nsec == UTIME_NOW) {
-            task.id.owner(meta).or_else(|_| task.id.permit(meta, 2))?;
+            task.id
+                .owner(meta)
+                .or_else(|_| self.fs.permit(n, &task.id, 2))?;
         } else {
             task.id.owner(meta)?;
         }
@@ -460,7 +462,7 @@ impl Kernel<'_> {
             }
             FACCESSAT | FACCESSAT2 => {
                 let m = self.fs.meta(n)?;
-                id.permit(m, c as u16)?;
+                self.fs.permit(n, &id, c as u16)?;
                 if c & 1 != 0 && m.mode & 0xf000 == FILE && self.fs.options(n).noexec() {
                     return Err(EACCES);
                 }

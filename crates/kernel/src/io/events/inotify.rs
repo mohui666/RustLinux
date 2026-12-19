@@ -256,7 +256,7 @@ impl Kernel<'_> {
         if mask & IN_ONLYDIR != 0 && meta.mode & 0xf000 != DIR {
             return Err(ENOTDIR);
         }
-        task.id.permit(meta, 4)?;
+        self.fs.permit(node, &task.id, 4)?;
         self.files.events.monitors.slots[slot].add(node, mask)
     }
 

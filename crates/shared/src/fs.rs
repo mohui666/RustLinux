@@ -1,5 +1,6 @@
 //! Single-group ext2 for the kernel and the host image builder. The two
 //! use the same 4 KiB block layout and variable-length directory records.
+pub mod acl;
 mod cache;
 mod entries;
 mod handles;
@@ -329,6 +330,9 @@ impl<'a> Fs<'a> {
         let o = self.inode(n)?;
         if m.mode & 0xf000 != self.u16(o) & 0xf000 {
             return Err(EINVAL);
+        }
+        if (m.mode ^ self.u16(o)) & 0o777 != 0 {
+            self.chmod_acl(n, m.mode)?;
         }
         self.put16(o, m.mode);
         self.put16(o + 2, m.uid as u16);
@@ -770,6 +774,9 @@ impl<'a> Fs<'a> {
         Ok(())
     }
     pub fn create(&mut self, cwd: u16, path: &str, mode: u16) -> Result<u16> {
+        self.create_masked(cwd, path, mode, 0)
+    }
+    pub fn create_masked(&mut self, cwd: u16, path: &str, mode: u16, umask: u16) -> Result<u16> {
         let (dir, name) = self.vacant(cwd, path)?;
         if mode & 0xf000 == DIR && self.meta(dir)?.links == u16::MAX {
             return Err(EMLINK);
@@ -782,7 +789,10 @@ impl<'a> Fs<'a> {
         } else {
             Ok(())
         };
-        if let Err(e) = result.and_then(|()| self.insert(dir, name, n)) {
+        if let Err(e) = result
+            .and_then(|()| self.inherit_acl(dir, n, umask))
+            .and_then(|()| self.insert(dir, name, n))
+        {
             self.discard(n)?;
             return Err(e);
         }

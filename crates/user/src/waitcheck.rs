@@ -84,6 +84,56 @@ fn job_control() -> Result<()> {
     check(wait(group, 0)? == (child, 23 << 8) && observe(1, child, EXITED) == Err(ECHILD))
 }
 
+fn timed_stops() -> Result<()> {
+    check(syscall(RESTART_SYSCALL, 0, 0, 0) == EINTR)?;
+    let page = cvt(syscall6(MMAP, [0, PAGE, 3, 0x21, usize::MAX, 0]))?;
+    let ns = (page + 8) as *mut u64;
+    // SAFETY: this shared, initially zeroed page holds a timespec and
+    // an independent aligned futex word. It outlives every child below.
+    unsafe { ns.write_volatile(120_000_000) };
+    let mut pipe = [0i32; 2];
+    cvt(syscall(PIPE, pipe.as_mut_ptr() as usize, 0, 0))?;
+    let [reader, writer] = pipe.map(|v| v as usize);
+    let mut children = [0; 3];
+    for (pid, op) in children.iter_mut().zip([NANOSLEEP, POLL, FUTEX]) {
+        *pid = fork()?;
+        if *pid == 0 {
+            if write(writer, b"x").is_err() {
+                exit(1);
+            }
+            let ok = match op {
+                NANOSLEEP => syscall(op, page, 0, 0) == 0,
+                POLL => syscall(op, 0, 0, 120) == 0,
+                _ => syscall6(op, [page + 16, 0, 0, page, 0, 0]) == ETIMEDOUT,
+            };
+            exit(usize::from(
+                !ok || syscall(RESTART_SYSCALL, 0, 0, 0) != EINTR,
+            ));
+        }
+        check(read(reader, &mut [0])? == 1)?;
+        cvt(syscall(SCHED_YIELD, 0, 0, 0))?;
+        cvt(syscall(KILL, *pid, 19, 0))?;
+        check(wait(*pid, STOPPED)? == (*pid, 0x137f))?;
+    }
+    close(reader)?;
+    close(writer)?;
+    // Re-reading the relative timeout after SIGCONT would now fail.
+    // SAFETY: the parent retains the shared writable mapping.
+    unsafe { ns.write_volatile(1_000_000_000) };
+    cvt(syscall(
+        NANOSLEEP,
+        [0u64, 140_000_000].as_ptr() as usize,
+        0,
+        0,
+    ))?;
+    for pid in children {
+        cvt(syscall(KILL, pid, 18, 0))?;
+        check(wait(pid, 0)? == (pid, 0))?;
+    }
+    cvt(syscall(MUNMAP, page, PAGE, 0))?;
+    Ok(())
+}
+
 fn dead_children() -> Result<()> {
     let pid = fork()?;
     if pid == 0 {
@@ -155,6 +205,7 @@ pub fn run() -> Result<()> {
     check(observe(2, usize::MAX, EXITED) == Err(EINVAL) && observe(4, 0, EXITED) == Err(EINVAL))?;
     check(wait(usize::MAX, NOWAIT) == Err(EINVAL) && wait(i32::MIN as usize, 0) == Err(ESRCH))?;
     job_control()?;
+    timed_stops()?;
     dead_children()?;
     automatic_reaping()
 }

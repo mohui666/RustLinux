@@ -57,6 +57,7 @@ impl Kernel<'_> {
                 let stat = self.files.events.queue_stat(index).ok_or(fmt::Error)?;
                 writeln!(out, "ino:\t{}", stat.ino)
             }
+            Some(Event::Userfault(ctx)) => self.uffd_info(index, ctx, out),
             Some(Event::Perf(_)) | None => Ok(()),
         }
     }

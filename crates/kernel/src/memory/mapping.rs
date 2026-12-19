@@ -20,6 +20,7 @@ const MAX_SPAN: usize = 1 << 32;
 mod control;
 mod numa;
 mod remap;
+mod uffd;
 const ANON: usize = 32;
 const STACK_HINT: usize = 0x20000;
 const NORESERVE: usize = 0x4000;
@@ -529,6 +530,7 @@ impl Kernel<'_> {
             self.mem.unmap(old);
         }
         if fixed {
+            self.uffd_unmap(addr, len);
             self.reap_mappings()?;
         }
         Ok(addr)
@@ -566,6 +568,7 @@ impl Kernel<'_> {
             }
             self.flush_maps()?;
             self.tasks[i].space.remove_pages(&mut self.mem, range);
+            self.uffd_unmap(a, b);
             self.reap_mappings()?;
             return Ok(0);
         }
@@ -696,6 +699,7 @@ impl Kernel<'_> {
             self.mem.unmap(previous);
         }
         if fixed {
+            self.uffd_unmap(addr, len);
             self.reap_mappings()?;
         }
         if node != 0 {

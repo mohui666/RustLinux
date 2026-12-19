@@ -174,6 +174,12 @@ impl Kernel<'_> {
         if !alias && !leave && addr != dest {
             space.prune_range(&mut self.mem, src);
         }
+        if dest != addr {
+            self.uffd_unmap(dest, new);
+            if !alias && !leave {
+                self.uffd_unmap(addr, old);
+            }
+        }
         self.reap_mappings()?;
         Ok(dest)
     }

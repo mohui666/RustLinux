@@ -39,6 +39,27 @@ fn mask_bytes(maxnode: usize) -> Result<usize> {
 }
 
 impl Space {
+    // One native mask word represents possible node IDs. Users may pass
+    // a larger zero-extended mask. Only node zero has physical memory.
+    fn read_nodes(&self, ptr: usize, maxnode: usize) -> Result<u64> {
+        let bytes = if ptr == 0 { 0 } else { mask_bytes(maxnode)? };
+        let mut nodes = 0;
+        for i in (0..bytes).step_by(8) {
+            let mut raw = [0; 8];
+            self.read(ptr.checked_add(i).ok_or(EFAULT)?, &mut raw)?;
+            let mut word = u64::from_le_bytes(raw);
+            let bits = maxnode - 1 - i * 8;
+            if bits < 64 {
+                word &= (1 << bits) - 1;
+            }
+            if i != 0 && word != 0 {
+                return Err(EINVAL);
+            }
+            nodes |= word;
+        }
+        Ok(nodes)
+    }
+
     fn read_policy(&self, value: usize, ptr: usize, maxnode: usize) -> Result<u16> {
         let raw = u16::try_from(value).map_err(|_| EINVAL)?;
         let mode = raw & MODE;
@@ -50,21 +71,11 @@ impl Space {
         {
             return Err(EINVAL);
         }
-        let bytes = if ptr == 0 { 0 } else { mask_bytes(maxnode)? };
-        let mut present = false;
-        for i in (0..bytes).step_by(8) {
-            let mut raw = [0; 8];
-            self.read(ptr.checked_add(i).ok_or(EFAULT)?, &mut raw)?;
-            let mut word = u64::from_le_bytes(raw);
-            let bits = maxnode - 1 - i * 8;
-            if bits < 64 {
-                word &= (1 << bits) - 1;
-            }
-            if word > 1 || (i > 0 && word != 0) {
-                return Err(EINVAL);
-            }
-            present |= word == 1;
-        }
+        let present = match self.read_nodes(ptr, maxnode)? {
+            0 => false,
+            1 => true,
+            _ => return Err(EINVAL),
+        };
         match mode {
             DEFAULT if !present => Ok(DEFAULT),
             PREFERRED | LOCAL if !present && flags == 0 => Ok(LOCAL),
@@ -273,6 +284,49 @@ impl Kernel<'_> {
         Ok(0)
     }
 
+    fn migrate_pages(&self, pid: usize, maxnode: usize, src: usize, dst: usize) -> Result<usize> {
+        let caller = &self.tasks[self.current];
+        let from = caller.space.read_nodes(src, maxnode)?;
+        let to = caller.space.read_nodes(dst, maxnode)?;
+        let pid = pid as u32 as usize;
+        let target = if pid == 0 {
+            caller
+        } else {
+            self.tasks
+                .iter()
+                .find(|t| t.pid == pid && t.state != crate::process::State::Free)
+                .ok_or(ESRCH)?
+        };
+        // PTRACE_MODE_READ_REALCREDS, then check the destination against
+        // the target's cpuset and intersect it with the caller's cpuset.
+        if !caller.may_attach(target) || to & !1 != 0 && !caller.id.has(SYS_NICE) {
+            return Err(EPERM);
+        }
+        let allowed = to & 1;
+        let space = &target.space;
+        if allowed == 0 || space.root() == 0 {
+            return Err(EINVAL);
+        }
+        // Neither an empty source nor an offline node selects a page.
+        // Check only resident frames: swapping in a page or allocating a
+        // lazy reservation would change the very residency being queried.
+        let mut unmoved = 0;
+        if from & 1 != 0 {
+            for (base, pt) in space.leaves() {
+                for j in 0..512 {
+                    if entry(pt, j) & VALID == 0 {
+                        continue;
+                    }
+                    let node = space.resident_node(&self.mem, (base + j) * PAGE)?;
+                    if from & (1 << node) != 0 && allowed & (1 << node) == 0 {
+                        unmoved += 1;
+                    }
+                }
+            }
+        }
+        Ok(unmoved)
+    }
+
     fn query_nodes(
         &mut self,
         [pid, count, pages, nodes, status, flags]: [usize; 6],
@@ -351,6 +405,7 @@ impl Kernel<'_> {
                 self.bind_range(a, b, Some(mode), f)
             }
             SET_MEMPOLICY_HOME_NODE if c == 0 && d == 0 => self.bind_range(a, b, None, 0),
+            MIGRATE_PAGES => self.migrate_pages(a, b, c, d),
             MOVE_PAGES => self.query_nodes(args),
             _ => Err(EINVAL),
         }

@@ -16,6 +16,7 @@ macro_rules! check {
         }
     };
 }
+mod acl;
 fn p(name: &CStr) -> usize {
     name.as_ptr() as usize
 }
@@ -145,11 +146,13 @@ pub fn run() -> Result<()> {
     by_path(file)?;
     relative(file)?;
     permissions()?;
+    acl::run()?;
     cvt(syscall(FSYNC, file, 0, 0))?;
     close(file)
 }
 
 pub fn verify() -> Result<()> {
+    acl::verify()?;
     let mut buf = [0; 128];
     let n = cvt(get(GETXATTR, p(FILE_NAME), KEY, &mut buf))?;
     check!(&buf[..n] == VALUE);

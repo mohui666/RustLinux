@@ -166,3 +166,88 @@ fn full_volume_keeps_revision_and_allocation_counts() -> Result<()> {
     Fs::mount(&mut disk)?;
     Ok(())
 }
+
+fn acl_bytes(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+    let mut value = 2u32.to_le_bytes().to_vec();
+    for &(tag, perm, id) in entries {
+        value.extend(tag.to_le_bytes());
+        value.extend(perm.to_le_bytes());
+        value.extend(id.to_le_bytes());
+    }
+    value
+}
+
+#[test]
+fn acl_disk_layout_mode_and_group_precedence() -> Result<()> {
+    let mut disk = vec![0; RAM_SIZE];
+    let mut fs = Fs::format(&mut disk)?;
+    let f = fs.create(ROOT, "acl", FILE | 0o2600)?;
+    let x = u32::MAX;
+    let entries = [
+        (1, 6, x),
+        (2, 0, 70001),
+        (4, 4, x),
+        (8, 2, 80001),
+        (16, 6, x),
+        (32, 7, x),
+    ];
+    let value = acl_bytes(&entries);
+    fs.set_acl(f, acl::ACCESS, acl::Acl::from_xattr(&value)?, false)?;
+    assert_eq!(fs.mode(f)?, FILE | 0o667);
+    let block = word(&disk, inode(f) + SLOT) as usize * BLOCK;
+    assert_eq!(&disk[block + 32..block + 34], &[0, 2]);
+    assert_eq!(word(&disk, block + 40), 36);
+    let at = block + BLOCK - 36;
+    let words = [
+        1, 0x60001, 2, 70001, 0x40004, 0x20008, 80001, 0x60010, 0x70020,
+    ];
+    for (i, expected) in words.into_iter().enumerate() {
+        assert_eq!(word(&disk, at + 4 * i), expected);
+    }
+    let mut fs = Fs::mount(&mut disk)?;
+    let acl = fs.access_acl(f)?.unwrap();
+    let meta = fs.meta(f)?;
+    // Neither matched groups nor a named user may fall through to OTHER.
+    assert!(!acl.allows(meta, 70001, 4, |_| true)?);
+    assert!(!acl.allows(meta, 12, 6, |_| true)?);
+    assert!(acl.allows(meta, 12, 2, |gid| gid == 80001)?);
+    assert!(acl.allows(meta, 12, 6, |_| false)?);
+    fs.set_xattr(f, b"user.example", Some(b"other"), 0)?;
+    let small = acl_bytes(&[entries[0], entries[2], entries[5]]);
+    fs.set_acl(f, acl::ACCESS, acl::Acl::from_xattr(&small)?, true)?;
+    assert_eq!(fs.mode(f)?, FILE | 0o647);
+    assert!(fs.access_acl(f)?.is_none());
+    assert_eq!(fs.get_xattr(f, b"user.example")?, b"other");
+    Ok(())
+}
+
+#[test]
+fn acl_inheritance_rollback_and_validation() -> Result<()> {
+    let x = u32::MAX;
+    let mut entries = vec![(1, 7, x)];
+    entries.extend((0..300).map(|id| (2, 4, id)));
+    entries.extend([(4, 5, x), (16, 5, x), (32, 0, x)]);
+    let value = acl_bytes(&entries);
+    let mut disk = vec![0; RAM_SIZE];
+    let mut fs = Fs::format(&mut disk)?;
+    fs.set_acl(ROOT, acl::DEFAULT, acl::Acl::from_xattr(&value)?, true)?;
+    let counts = fs.counts();
+    // One ACL fits but a subdirectory must store two copies.
+    assert_eq!(fs.create(ROOT, "child", DIR | 0o777), Err(ENOSPC));
+    assert_eq!(fs.counts(), counts);
+    assert_eq!(fs.lookup(ROOT, "child"), Err(ENOENT));
+    let f = fs.create_masked(ROOT, "file", FILE | 0o666, 0o077)?;
+    assert_eq!(fs.mode(f)?, FILE | 0o640);
+    let mut out = [0; BLOCK];
+    let len = fs.get_acl_xattr(f, acl::ACCESS, &mut out)?;
+    assert_eq!(len, value.len());
+    assert!(matches!(
+        acl::Acl::from_xattr(&value[..len - 1]),
+        Err(EINVAL)
+    ));
+    let block = word(&disk, inode(ROOT) + SLOT) as usize * BLOCK;
+    let at = block + BLOCK - word(&disk, block + 40) as usize;
+    put(&mut disk, at, 2);
+    assert!(matches!(Fs::mount(&mut disk), Err(EIO)));
+    Ok(())
+}

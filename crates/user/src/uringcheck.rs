@@ -53,15 +53,15 @@ pub fn run() -> Result<()> {
     let tail = sq + p[11] as usize;
     let head = cq + p[20] as usize;
     let array = sq + p[16] as usize;
-    let push = |op, addr, len, data| {
+    let submit = |request: [usize; 8]| {
         let next = load(tail);
         let i = (next & 3) as usize;
-        let request = [op, 0, addr, len, data, 0, 0, 0];
         // SAFETY: i is one of four 64-byte SQEs inside the mapped page.
         unsafe { core::ptr::write_volatile((sqes + i * 64) as *mut [usize; 8], request) };
         store(array + 4 * i, i as u32);
         store(tail, next.wrapping_add(1));
     };
+    let push = |op, addr, len, data| submit([op, 0, addr, len, data, 0, 0, 0]);
     let pop = || {
         let next = load(head);
         let addr = cq + p[25] as usize + (next & 7) as usize * 16;
@@ -117,8 +117,45 @@ pub fn run() -> Result<()> {
     push((w << 32) | 23, b"uvw".as_ptr() as usize, 3, 22);
     ensure!(enter(fd, 1, 2) == 1 && pop() == (22, 3) && pop() == (20, 3) && out == *b"uvw");
     close(w)?;
-    store(array, 9);
+
+    // A descriptor opened directly into the ring survives an unlink.
+    // Installing it produces a separate, close-on-exec descriptor.
+    let empty = -1i32;
+    ensure!(register(fd, 2, (&raw const empty) as usize, 1) == 0);
+    let path = c"/tmp/uringcheck".as_ptr() as usize;
+    let dest = c"/tmp/uring-moved".as_ptr() as usize;
+    let cwd = AT_FDCWD << 32;
+    let how = [CREAT | EXCL | RDWR, 0o600, 0];
+    let mut stat = [0usize; 32];
+    submit([28 | cwd, how.as_ptr() as usize, path, 24, 30, 1 << 32, 0, 0]);
+    push(17 | 0x100, 128, 0, 31);
+    submit([55 | 0x100, 17, 0, 0, 32, 0, 0, 0]);
+    submit([35 | cwd, dest, path, AT_FDCWD as u32 as usize, 33, 0, 0, 0]);
+    ensure!(enter(fd, 4, 4) == 4);
+    ensure!([pop(), pop(), pop(), pop()] == [(30, 0), (31, 0), (32, 0), (33, 0)]);
+    submit([
+        21 | cwd,
+        stat.as_mut_ptr() as usize,
+        dest,
+        0x7ff,
+        34,
+        0,
+        0,
+        0,
+    ]);
+    push(36 | cwd, dest, 0, 35);
+    push(54 | 0x100, 0, 0, 36);
+    submit([19, 0, 0, 0, 37, 1 << 32, 0, 0]);
+    ensure!(enter(fd, 4, 4) == 4 && stat[5] == 17);
+    ensure!(pop() == (34, 0) && pop() == (35, 0));
+    let (tag, installed) = pop();
+    ensure!(tag == 36 && installed > 2 && pop() == (37, 0));
+    let file = installed as usize;
+    ensure!(syscall(FCNTL, file, 1, 0) == 1 && syscall(LSEEK, file, 0, 2) == 17);
+    close(file)?;
+    ensure!(register(fd, 3, 0, 0) == 0);
     let submitted = load(tail);
+    store(array + (submitted as usize & 3) * 4, 9);
     store(tail, submitted + 1);
     ensure!(enter(fd, 1, 0) == 0 && load(sq + p[15] as usize) == 1);
     close(counter)?;

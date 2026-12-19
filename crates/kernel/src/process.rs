@@ -45,6 +45,7 @@ pub struct Task {
     pub id: crate::system::Credentials,
     pub cpu: crate::debug::Cpu,
     pub perf: crate::io::PerfStats,
+    pub uffd: Option<crate::io::PendingFault>,
     pub trace: crate::debug::Trace,
     pub session: usize,
     pub leader: bool,
@@ -234,7 +235,7 @@ impl Kernel<'_> {
             if crate::procfs::virtual_node(n) || m.mode & 0xf000 != shared::fs::FILE {
                 return Err(ENOEXEC);
             }
-            self.tasks[i].id.permit(m, 4)?;
+            self.fs.permit(n, &self.tasks[i].id, 4)?;
             if self.tasks[i].landlock != 0 {
                 self.landlock_exec(n, &self.file_name(self.tasks[i].cwd, name, n)?)?;
             }
@@ -319,6 +320,7 @@ impl Kernel<'_> {
             }
             let i = self.current;
             self.tasks[i].perf.scheduled();
+            self.tasks[i].uffd = None;
             if self.mem.free_pages() < 120 {
                 for j in 1..=SLOTS {
                     if self.tasks[(i + j) % SLOTS]
@@ -361,6 +363,8 @@ impl Kernel<'_> {
                     task.trace.original = task.frame.rax;
                     if self.permit_syscall()? {
                         self.dispatch();
+                    } else {
+                        self.tasks[i].discard_restart();
                     }
                     let t = &mut self.tasks[i];
                     if t.trace.syscall && t.state == State::Ready {
@@ -372,13 +376,14 @@ impl Kernel<'_> {
                     task.post(5);
                 }
                 14 => {
-                    if self.handle_secret_fault(i, arch::fault_address()) {
+                    let address = arch::fault_address();
+                    if self.handle_secret_fault(i, address) || self.handle_uffd_fault(i, address) {
                         continue;
                     }
                     let task = &mut self.tasks[i];
                     if task
                         .space
-                        .fault(&mut self.mem, arch::fault_address(), task.frame.error)
+                        .fault(&mut self.mem, address, task.frame.error)
                         .is_err()
                     {
                         let missing = task.space.missing.take();
@@ -442,7 +447,7 @@ impl Kernel<'_> {
         if self.fs.options(n).noexec() {
             return Err(EACCES);
         }
-        id.permit(self.fs.meta(n)?, 1)?;
+        self.fs.permit(n, &id, 1)?;
         self.landlock_exec(n, &exe_name)?;
         let mut line = [0u8; 1024];
         let len = self.fs.read(n, 0, &mut line)?;
@@ -472,7 +477,7 @@ impl Kernel<'_> {
         if options.noexec() {
             return Err(EACCES);
         }
-        id.permit(m, 1)?;
+        self.fs.permit(n, &id, 1)?;
         let random = self.entropy.seed()?;
         let seed =
             |i: usize| u32::from_le_bytes([random[i], random[i + 1], random[i + 2], random[i + 3]]);
@@ -486,7 +491,7 @@ impl Kernel<'_> {
             if self.fs.options(loader).noexec() {
                 return Err(EACCES);
             }
-            id.permit(self.fs.meta(loader)?, 1)?;
+            self.fs.permit(loader, &id, 1)?;
             let name = self.file_name(self.tasks[i].cwd, path, loader)?;
             self.landlock_exec(loader, &name)?;
             let image = elf::Program::parse(&self.fs, loader, seed(4), true).map_err(|e| {
@@ -530,6 +535,7 @@ impl Kernel<'_> {
         self.finish_exec_group(i)?;
         self.cancel_uring_task(i);
         self.release_aio(i);
+        self.detach_uffd(i);
         self.detach_actions(i);
         self.release_screen(i);
         let t = &mut self.tasks[i];
@@ -559,7 +565,7 @@ impl Kernel<'_> {
         }
         t.nondumpable = start.id.uid != start.id.euid
             || start.id.gid != start.id.egid
-            || id.permit(m, 4).is_err()
+            || self.fs.permit(n, &id, 4).is_err()
             || start.id.caps.permitted & !id.caps.permitted != 0;
         t.id = start.id;
         space.library = t.space.library;
@@ -672,6 +678,7 @@ impl Kernel<'_> {
         self.retire_perf(i);
         self.cancel_uring_task(i);
         self.release_aio(i);
+        self.detach_uffd(i);
         self.release_files(i)?;
         let t = &mut self.tasks[i];
         let interp = t.space.interp;

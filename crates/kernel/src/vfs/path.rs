@@ -153,7 +153,7 @@ impl Kernel<'_> {
             if !self.fs.is_dir(dir)? {
                 return Err(ENOTDIR);
             }
-            id.permit(self.fs.meta(dir)?, 1)?;
+            self.fs.permit(dir, &id, 1)?;
             let begin = pos;
             while pos < len && buf[pos] != b'/' {
                 pos += 1;

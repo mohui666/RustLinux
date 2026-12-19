@@ -2,7 +2,7 @@ mod at;
 mod cache;
 mod descriptors;
 mod events;
-pub(crate) use events::{PerfStats, inotify};
+pub(crate) use events::{PendingFault, PerfStats, inotify};
 mod landlock;
 mod locks;
 mod process_vm;
@@ -190,7 +190,7 @@ impl Kernel<'_> {
         }
         if !new && !path_only {
             let need = [4, 2, 6, 0][flags & 3] | if flags & TRUNC != 0 { 2 } else { 0 };
-            self.tasks[i].id.permit(m, need)?;
+            self.fs.permit(n, &self.tasks[i].id, need)?;
         }
         if !path_only && (flags & 3 != RDONLY || flags & TRUNC != 0) {
             if kind == DIR {
@@ -264,14 +264,20 @@ impl Kernel<'_> {
         Ok(fd)
     }
     pub fn close(&mut self, i: usize, fd: usize) -> Result<usize> {
+        let idx = self.take_descriptor(i, fd)?;
+        self.put_file(idx, Some(i))?;
+        Ok(0)
+    }
+    // Move the reference without closing the underlying file or dropping
+    // process locks. The caller must install or release it exactly once.
+    fn take_descriptor(&mut self, i: usize, fd: usize) -> Result<usize> {
         let idx = self.files.views[self.tasks[i].files_id]
             .fds
             .get_mut(fd)
             .and_then(Option::take)
             .ok_or(EBADF)?;
         self.files.views[self.tasks[i].files_id].cloexec &= !(1 << fd);
-        self.put_file(idx, Some(i))?;
-        Ok(0)
+        Ok(idx)
     }
     // Kernel-owned references have no descriptor table. Drop process
     // locks and queue notification registrations only for a user close.
@@ -298,6 +304,7 @@ impl Kernel<'_> {
             self.release_uring(idx);
             self.release_fanotify(idx);
             self.release_perf(idx);
+            self.release_uffd(idx);
             self.files.events.close(idx);
             self.files.names[idx] = crate::vfs::Name::EMPTY;
             match kind {
@@ -914,17 +921,23 @@ impl Kernel<'_> {
         Ok(0)
     }
     pub fn disk_fd(&self, fd: usize) -> Result<(u16, usize)> {
-        let f = self.files.table[self.file(fd)?];
+        self.disk_by_index(self.file(fd)?)
+    }
+    fn disk_by_index(&self, idx: usize) -> Result<(u16, usize)> {
+        let f = self.files.table[idx];
         match f.kind {
             Kind::Disk(n) | Kind::Device(n, _) | Kind::Terminal(n, _) => Ok((n, f.flags)),
             _ => Err(EINVAL),
         }
     }
     pub fn file_op(&mut self, op: usize, fd: usize, b: usize, c: usize) -> Result<usize> {
-        if let Some(slot) = self.secret_file(fd)? {
+        self.file_op_by_index(op, self.file(fd)?, b, c)
+    }
+    fn file_op_by_index(&mut self, op: usize, idx: usize, b: usize, c: usize) -> Result<usize> {
+        if let Kind::Secret(slot) = self.files.table[idx].kind {
             return self.secret_op(slot, op, b);
         }
-        let (n, flags) = self.disk_fd(fd)?;
+        let (n, flags) = self.disk_by_index(idx)?;
         if flags & O_PATH != 0 && !matches!(op, FCHDIR | FSTATFS) {
             return Err(EBADF);
         }
@@ -937,19 +950,18 @@ impl Kernel<'_> {
                 if !self.fs.is_dir(n)? {
                     return Err(ENOTDIR);
                 }
-                id.permit(self.fs.meta(n)?, 1)?;
+                self.fs.permit(n, &id, 1)?;
                 self.tasks[i].cwd = n;
             }
             FTRUNCATE => {
                 if flags & 3 == RDONLY {
                     return Err(EINVAL);
                 }
-                let idx = self.file(fd)?;
                 self.files.open_rights[idx].truncate()?;
                 return self.change_size(n, b, Some(self.files.names[idx]));
             }
             FCHMOD | FCHOWN => {
-                return self.attributes(op, n, b, c, Some(self.files.names[self.file(fd)?]));
+                return self.attributes(op, n, b, c, Some(self.files.names[idx]));
             }
             FSYNC => {
                 self.flush_maps()?;
@@ -1000,7 +1012,7 @@ impl Kernel<'_> {
             }
             _ => {
                 if b == 0 {
-                    id.owner(m).or_else(|_| id.permit(m, 2))?;
+                    id.owner(m).or_else(|_| self.fs.permit(n, &id, 2))?;
                     m.time = self.now() as u32;
                     atime = Some(m.time);
                 } else {
@@ -1032,7 +1044,7 @@ impl Kernel<'_> {
                 if !self.fs.is_dir(n)? {
                     return Err(ENOTDIR);
                 }
-                id.permit(self.fs.meta(n)?, 1)?;
+                self.fs.permit(n, &id, 1)?;
                 if op == CHROOT {
                     id.require(caps::SYS_CHROOT)?;
                     self.tasks[i].root = n;
@@ -1043,7 +1055,7 @@ impl Kernel<'_> {
             STATFS => return self.statfs(self.resolve(path)?, b),
             TRUNCATE => {
                 let (n, entry) = self.resolve_named(AT_FDCWD, path, 0, id)?;
-                id.permit(self.fs.meta(n)?, 2)?;
+                self.fs.permit(n, &id, 2)?;
                 self.landlock_resize(n, &entry)?;
                 return self.change_size(n, b, Some(entry));
             }

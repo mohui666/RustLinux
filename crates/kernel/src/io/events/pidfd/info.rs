@@ -30,6 +30,9 @@ impl Kernel<'_> {
         request: usize,
         addr: usize,
     ) -> Result<usize> {
+        if let Some(Event::Userfault(ctx)) = self.files.events.objects[index] {
+            return self.uffd_ioctl(index, ctx, request, addr);
+        }
         if let Some(Event::Perf(slot)) = self.files.events.objects[index] {
             return self.perf_ioctl(slot, request, addr);
         }

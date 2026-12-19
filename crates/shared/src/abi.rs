@@ -202,6 +202,7 @@ native_calls! {
     EPOLL_CREATE = 213,
     GETDENTS64 = 217,
     SET_TID_ADDRESS = 218,
+    RESTART_SYSCALL = 219,
     SEMTIMEDOP = 220,
     FADVISE64 = 221,
     TIMER_CREATE = 222,
@@ -233,6 +234,7 @@ native_calls! {
     INOTIFY_INIT = 253,
     INOTIFY_ADD_WATCH = 254,
     INOTIFY_RM_WATCH = 255,
+    MIGRATE_PAGES = 256,
     OPENAT = 257,
     MKDIRAT = 258,
     MKNODAT = 259,
@@ -295,6 +297,7 @@ native_calls! {
     GETRANDOM = 318,
     MEMFD_CREATE = 319,
     EXECVEAT = 322,
+    USERFAULTFD = 323,
     MEMBARRIER = 324,
     MLOCK2 = 325,
     COPY_FILE_RANGE = 326,
@@ -420,6 +423,7 @@ pub const EEXIST: isize = -17;
 pub const ENOTDIR: isize = -20;
 pub const EISDIR: isize = -21;
 pub const EINVAL: isize = -22;
+pub const ENFILE: isize = -23;
 pub const EMFILE: isize = -24;
 pub const EFBIG: isize = -27;
 pub const ENOSPC: isize = -28;

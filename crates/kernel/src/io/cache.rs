@@ -69,7 +69,16 @@ impl Kernel<'_> {
         c: usize,
         d: usize,
     ) -> Result<usize> {
-        let index = self.file(fd as u32 as usize)?;
+        self.cache_by_index(op, self.file(fd as u32 as usize)?, b, c, d)
+    }
+    pub(super) fn cache_by_index(
+        &mut self,
+        op: usize,
+        index: usize,
+        b: usize,
+        c: usize,
+        d: usize,
+    ) -> Result<usize> {
         let file = self.files.table[index];
         let i = self.current;
         if file.flags & O_PATH != 0 {
@@ -104,7 +113,7 @@ impl Kernel<'_> {
             let task = &mut self.tasks[i];
             if file.flags & 3 == RDONLY
                 && task.id.owner(meta).is_err()
-                && task.id.permit(meta, 2).is_err()
+                && self.fs.permit(node, &task.id, 2).is_err()
             {
                 return Err(EPERM);
             }

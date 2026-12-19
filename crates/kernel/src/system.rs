@@ -32,9 +32,14 @@ impl Credentials {
         } else {
             0
         };
+        if (m.mode >> shift) & need == need {
+            return Ok(());
+        }
+        self.override_access(m, need)
+    }
+    pub fn override_access(&self, m: Meta, need: u16) -> Result<()> {
         let dir = m.mode & 0xf000 == shared::fs::DIR;
-        if (m.mode >> shift) & need == need
-            || self.has(caps::DAC_OVERRIDE) && (need & 1 == 0 || dir || m.mode & 0o111 != 0)
+        if self.has(caps::DAC_OVERRIDE) && (need & 1 == 0 || dir || m.mode & 0o111 != 0)
             || self.has(caps::DAC_READ_SEARCH) && (need == 4 || dir && need & 2 == 0)
         {
             Ok(())
