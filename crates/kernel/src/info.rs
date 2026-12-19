@@ -1,4 +1,5 @@
 //! Machine-wide timekeeping and accounting. Public records use fixed-width fields.
+use crate::system::caps;
 use crate::{
     arch,
     process::{Kernel, State},
@@ -116,7 +117,7 @@ impl Kernel<'_> {
             task.space.write(&mut self.mem, ptr, &1u64.to_le_bytes())?;
             return Ok(8);
         }
-        if task.id.euid != 0 && task.id.euid != owner.uid && task.id.euid != owner.euid {
+        if !task.id.has(caps::SYS_NICE) && task.id.euid != owner.uid && task.id.euid != owner.euid {
             return Err(EPERM);
         }
         let mut data = [0u8; 8];
@@ -148,10 +149,10 @@ impl Kernel<'_> {
             }
             best = best.max(t.priority);
             if op == SETPRIORITY {
-                if id.euid != 0 && t.id.uid != id.euid && t.id.euid != id.euid {
+                if !id.has(caps::SYS_NICE) && t.id.uid != id.euid && t.id.euid != id.euid {
                     return Err(EPERM);
                 }
-                if new > t.priority && id.euid != 0 && u64::from(new) > t.limits[13][0] {
+                if new > t.priority && !id.has(caps::SYS_NICE) && u64::from(new) > t.limits[13][0] {
                     return Err(EACCES);
                 }
                 t.priority = new;
@@ -205,7 +206,7 @@ impl Kernel<'_> {
         let tick = usize::from_le_bytes(input[11]);
         let old = self.machine.adjust;
         if !matches!(mode, 0 | 0xa001) {
-            t.id.root()?;
+            t.id.require(caps::SYS_TIME)?;
         }
         match mode {
             0 | 0xa001 => {}
@@ -247,8 +248,8 @@ impl Kernel<'_> {
     }
     pub fn syslog(&mut self, kind: usize, p: usize, n: usize) -> Result<usize> {
         let t = &mut self.tasks[self.current];
-        if kind != 3 {
-            t.id.root()?;
+        if kind != 3 && !t.id.has(caps::SYSLOG) {
+            t.id.require(caps::SYS_ADMIN)?;
         }
         let m = &mut self.machine;
         match kind {
@@ -301,7 +302,7 @@ impl Kernel<'_> {
         }
     }
     pub fn reboot(&mut self, a: usize, b: usize, c: usize) -> Result<usize> {
-        self.tasks[self.current].id.root()?;
+        self.tasks[self.current].id.require(caps::SYS_BOOT)?;
         if (a as u32, b as u32) != (0xfee1dead, 672274793) {
             return Err(EINVAL);
         }
@@ -316,7 +317,7 @@ impl Kernel<'_> {
     }
     pub fn swap_control(&mut self, op: usize, addr: usize) -> Result<usize> {
         let t = &self.tasks[self.current];
-        t.id.root()?;
+        t.id.require(caps::SYS_ADMIN)?;
         let mut path = [0; MAX_PATH];
         let info = self
             .fs

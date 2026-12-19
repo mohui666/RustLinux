@@ -52,8 +52,9 @@ fn main() -> io::Result<()> {
     b.read_exact(&mut block)?;
     assert_eq!(&block, b"ping");
     threads()?;
+    network()?;
     println!(
-        "linux-std ok: argv, environment, clocks, heap, files, directories, Unix sockets, threads"
+        "linux-std ok: argv, environment, clocks, heap, files, directories, Unix sockets, threads, TCP, UDP"
     );
     Ok(())
 }
@@ -114,5 +115,51 @@ fn threads() -> io::Result<()> {
         })
         .collect::<io::Result<Vec<_>>>()?;
     assert_eq!(slots, [1, 2, 3]);
+    Ok(())
+}
+
+// Use the same Rust standard library and loopback interfaces on both
+// kernels. Bind port zero so the test does not assume a free port.
+fn network() -> io::Result<()> {
+    use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream, UdpSocket};
+    let local = (Ipv4Addr::LOCALHOST, 0);
+    let listener = TcpListener::bind(local)?;
+    let address = listener.local_addr()?;
+    assert_ne!(address.port(), 0);
+    let server = std::thread::Builder::new().spawn(move || -> io::Result<_> {
+        let (mut stream, peer) = listener.accept()?;
+        assert_eq!(stream.peer_addr()?, peer);
+        assert_eq!(stream.local_addr()?, address);
+        let mut data = [0; 4101];
+        stream.read_exact(&mut data)?;
+        data.reverse();
+        stream.write_all(&data)?;
+        stream.shutdown(Shutdown::Write)?;
+        Ok(peer)
+    })?;
+    let mut stream = TcpStream::connect(address)?;
+    assert_eq!(stream.peer_addr()?, address);
+    let mut payload: Vec<_> = (0..4101).map(|v| (v % 233) as u8).collect();
+    stream.write_all(&payload)?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response)?;
+    payload.reverse();
+    assert_eq!(response, payload);
+    let peer = server
+        .join()
+        .map_err(|_| io::Error::other("server panicked"))??;
+    assert_eq!(peer, stream.local_addr()?);
+
+    let a = UdpSocket::bind(local)?;
+    let b = UdpSocket::bind(local)?;
+    a.connect(b.local_addr()?)?;
+    assert_eq!(a.send(b"query")?, 5);
+    let mut packet = [0; 16];
+    let (count, client) = b.recv_from(&mut packet)?;
+    assert_eq!(client, a.local_addr()?);
+    assert_eq!(&packet[..count], b"query");
+    assert_eq!(b.send_to(b"response", client)?, 8);
+    let count = a.recv(&mut packet)?;
+    assert_eq!(&packet[..count], b"response");
     Ok(())
 }

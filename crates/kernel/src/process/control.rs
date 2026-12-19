@@ -16,6 +16,7 @@ impl Kernel<'_> {
     pub fn prctl(&mut self, op: usize, arg: usize, a: usize, b: usize, c: usize) -> Result<usize> {
         let t = &mut self.tasks[self.current];
         match op {
+            7 | 8 | 23 | 24 | 27 | 28 | 47 => return t.id.caps.control(op, arg, a, b, c),
             SET_PDEATHSIG if arg <= 64 => t.parent_death = arg,
             GET_PDEATHSIG => {
                 t.space

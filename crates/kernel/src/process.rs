@@ -62,6 +62,7 @@ pub struct Task {
     pub clear_tid: usize,
     pub delay: Option<crate::time::Delay>,
     pub batch: Option<crate::net::Batch>,
+    pub sem_until: Option<u64>,
     pub sem_wait: Option<(usize, usize, bool)>,
     pub tty_wait: Option<(usize, usize)>,
     pub schedule: shared::sched::Schedule,
@@ -447,12 +448,14 @@ impl Kernel<'_> {
             if m.mode & 0o4000 != 0 {
                 start.id.euid = m.uid;
             }
-            if m.mode & 0o2000 != 0 {
+            if m.mode & 0o2010 == 0o2010 {
                 start.id.egid = m.gid;
             }
         }
-        start.id.saved_uid = start.id.euid;
-        start.id.saved_gid = start.id.egid;
+        start.id.exec_caps(
+            self.tasks[i].no_new_privs || self.tasks[i].trace.attached,
+            (start.id.euid, start.id.egid) != (id.euid, id.egid),
+        );
         let (mut space, frame) =
             elf::image(&self.fs, &program, loader, &mut self.mem, &args, &start)?;
         if let Err(e) = self.unshare_files(i) {
@@ -481,7 +484,11 @@ impl Kernel<'_> {
         t.exe = n;
         t.exe_name = exe_name;
         t.fpu = arch::Fpu::default();
-        if t.id.euid != start.id.euid || t.id.egid != start.id.egid {
+        if t.id.euid != start.id.euid
+            || t.id.egid != start.id.egid
+            || t.id.fsuid != start.id.fsuid
+            || t.id.fsgid != start.id.fsgid
+        {
             t.parent_death = 0;
         }
         t.id = start.id;

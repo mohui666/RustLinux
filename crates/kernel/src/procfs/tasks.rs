@@ -1,6 +1,7 @@
 //! Per-task procfs offsets. Descriptor nodes are resolved against the
 //! target's current descriptor table, with a separate PID lifetime check.
 use super::*;
+use crate::system::caps;
 use crate::vfs::Name;
 
 pub(super) const TASK: &[&str] = &[
@@ -94,9 +95,10 @@ impl Kernel<'_> {
         if target.tgid == caller.tgid {
             return true;
         }
-        let same_uid = [target.id.uid, target.id.euid, target.id.saved_uid] == [caller.id.euid; 3];
-        let same_gid = [target.id.gid, target.id.egid, target.id.saved_gid] == [caller.id.egid; 3];
-        caller.id.euid == 0 || same_uid && same_gid
+        let same_uid = [target.id.uid, target.id.euid, target.id.saved_uid] == [caller.id.fsuid; 3];
+        let same_gid = [target.id.gid, target.id.egid, target.id.saved_gid] == [caller.id.fsgid; 3];
+        caller.id.has(caps::SYS_PTRACE)
+            || (same_uid && same_gid && target.id.caps.permitted & !caller.id.caps.effective == 0)
     }
     pub(super) fn proc_descriptor(&self, n: u16, part: &str) -> Result<u16> {
         self.proc_id(n)?;

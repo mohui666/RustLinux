@@ -8,6 +8,7 @@ use crate::{
     io::inotify::{IN_ATTRIB, IN_CREATE, IN_DELETE},
     process::{Kernel, State},
     procfs,
+    system::caps,
 };
 pub use name::Name;
 pub use path::{IN_ROOT, Location};
@@ -294,16 +295,29 @@ impl Kernel<'_> {
         self.check_parent(dir, name)?;
         self.insert_node(dir, name, mode, 0)
     }
-    fn insert_node(&mut self, d: u16, name: &str, mode: u16, device: u16) -> Result<u16> {
+    fn creation_mode(&self, parent: Meta, mut mode: u16) -> (u16, u8) {
         let id = self.tasks[self.current].id;
-        let mode = if mode & 0xf000 == LINK_MODE {
-            mode
-        } else {
-            mode & !id.mask
-        };
+        let kind = mode & 0xf000;
+        let mut gid = id.fsgid;
+        if parent.mode & 0o2000 != 0 {
+            gid = parent.gid;
+            if kind == DIR {
+                mode |= 0o2000;
+            } else if mode & 0o2010 == 0o2010 && !id.in_group(gid) && !id.has(caps::FSETID) {
+                // Check the requested group execute bit before applying umask.
+                mode &= !0o2000;
+            }
+        }
+        if kind != LINK_MODE {
+            mode &= !id.mask;
+        }
+        (mode, gid)
+    }
+    fn insert_node(&mut self, d: u16, name: &str, mode: u16, device: u16) -> Result<u16> {
+        let (mode, gid) = self.creation_mode(self.fs.meta(d)?, mode);
         let v = volume(d);
         let n = encode(v, self.fs.disks[v].create(d & MASK, name, mode)?);
-        self.init_metadata(n, device)?;
+        self.init_metadata(n, device, gid)?;
         self.fs.touch(d, self.now() as u32, true)?;
         // A symlink also needs its target stored before it becomes visible.
         if mode & 0xf000 != LINK_MODE {
@@ -314,23 +328,24 @@ impl Kernel<'_> {
     pub fn create_tmpfile(&mut self, dir: u16, mode: usize, linkable: bool) -> Result<u16> {
         let id = self.tasks[self.current].id;
         self.in_root(dir)?;
-        id.permit(self.fs.meta(dir)?, 3)?;
+        let parent = self.fs.meta(dir)?;
+        id.permit(parent, 3)?;
         self.fs.writable(dir)?;
         let v = volume(dir);
-        let mode = FILE | (mode as u16 & 0o7777 & !id.mask);
+        let (mode, gid) = self.creation_mode(parent, FILE | (mode as u16 & 0o7777));
         let n = encode(v, self.fs.disks[v].tmpfile(mode)?);
-        if let Err(error) = self.init_metadata(n, 0) {
+        if let Err(error) = self.init_metadata(n, 0, gid) {
             self.fs.reclaim(n)?;
             return Err(error);
         }
         self.fs.set_publish(n, linkable);
         Ok(n)
     }
-    fn init_metadata(&mut self, n: u16, device: u16) -> Result<()> {
+    fn init_metadata(&mut self, n: u16, device: u16, gid: u8) -> Result<()> {
         let id = self.tasks[self.current].id;
         let mut m = self.fs.meta(n)?;
-        m.uid = id.euid;
-        m.gid = id.egid;
+        m.uid = id.fsuid;
+        m.gid = gid;
         m.time = self.now() as u32;
         m.device = device;
         m.accessed = m.time;
@@ -400,11 +415,15 @@ impl Kernel<'_> {
     }
     fn may_replace(&self, d: u16, n: u16) -> Result<()> {
         let m = self.fs.meta(d)?;
-        let uid = self.tasks[self.current].id.euid;
+        let id = self.tasks[self.current].id;
         if volume(d) != volume(n) || n & MASK == ROOT {
             return Err(EBUSY);
         }
-        if m.mode & 0o1000 != 0 && uid != 0 && uid != m.uid && uid != self.fs.meta(n)?.uid {
+        if m.mode & 0o1000 != 0
+            && id.fsuid != m.uid
+            && id.fsuid != self.fs.meta(n)?.uid
+            && !id.has(caps::FOWNER)
+        {
             return Err(EPERM);
         }
         Ok(())

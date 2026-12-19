@@ -2,7 +2,7 @@
 mod xattr;
 use super::*;
 use crate::io::inotify::{IN_ATTRIB, IN_MODIFY, IN_OPEN};
-use crate::system::Credentials;
+use crate::system::{Credentials, caps};
 use crate::vfs::{IN_ROOT, Location, Name};
 use shared::fs::LINK_MODE;
 
@@ -40,11 +40,13 @@ fn validate_flags(flags: usize, allowed: usize) -> Result<()> {
     }
 }
 
-// Empty-path hard links require the opener's credentials or root. umask
+// Empty-path hard links need the opener's credentials or CAP_DAC_READ_SEARCH. umask
 // affects creation modes, and unused supplementary slots do not identify a user.
 fn same_opener(a: &Credentials, b: &Credentials) -> bool {
     (a.uid, a.euid, a.saved_uid) == (b.uid, b.euid, b.saved_uid)
         && (a.gid, a.egid, a.saved_gid) == (b.gid, b.egid, b.saved_gid)
+        && (a.fsuid, a.fsgid) == (b.fsuid, b.fsgid)
+        && a.caps == b.caps
         && a.groups[..a.count] == b.groups[..b.count]
 }
 
@@ -432,8 +434,7 @@ impl Kernel<'_> {
         if access {
             validate_flags(c, 7)?;
             if flags & AT_EACCESS == 0 {
-                id.euid = id.uid;
-                id.egid = id.gid;
+                id = id.for_access();
             }
         }
         let (n, name) = self.resolve_named(fd, path, flags, id)?;
@@ -480,7 +481,7 @@ impl Kernel<'_> {
                 }
                 let t = &self.tasks[self.current];
                 let (node, name) = self.resolve_named(fd, old, flags, t.id)?;
-                if t.id.euid != 0
+                if !t.id.has(caps::DAC_READ_SEARCH)
                     && (fd == AT_FDCWD
                         || !same_opener(&self.files.opened_by[self.file(fd)?], &t.id))
                 {
@@ -535,7 +536,7 @@ impl Kernel<'_> {
                 0 | FILE => FILE,
                 DIR => return Err(EPERM),
                 k @ (CHAR | BLK) => {
-                    self.tasks[self.current].id.root()?;
+                    self.tasks[self.current].id.require(caps::MKNOD)?;
                     k
                 }
                 _ => return Err(EINVAL),

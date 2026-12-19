@@ -164,6 +164,11 @@ fn task_records(process: usize) -> Result<()> {
             "SigBlk:\t",
             "SigIgn:\t",
             "SigCgt:\t",
+            "CapInh:\t",
+            "CapPrm:\t",
+            "CapEff:\t",
+            "CapBnd:\t",
+            "CapAmb:\t",
         ] {
             check!(
                 status

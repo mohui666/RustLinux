@@ -100,10 +100,11 @@ impl Kernel<'_> {
         if !(min..=max).contains(&next.realtime) {
             return Err(EINVAL);
         }
-        let uid = self.tasks[self.current].id.euid;
+        let caller = self.tasks[self.current].id;
+        let uid = caller.euid;
         let t = &mut self.tasks[index];
         let old = t.schedule;
-        if uid != 0 {
+        if !caller.has(caps::SYS_NICE) {
             let rt_limit = t.limits[14][0];
             let nice_limit = t.limits[13][0];
             if uid != t.id.uid && uid != t.id.euid

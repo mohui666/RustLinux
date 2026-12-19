@@ -330,7 +330,7 @@ impl Kernel<'_> {
                             (DGRAM, 0 | 17) => Protocol::Udp,
                             (STREAM, 0 | 6) => Protocol::Tcp,
                             (RAW, 1) => {
-                                self.tasks[i].id.root()?;
+                                self.tasks[i].id.require(crate::system::caps::NET_RAW)?;
                                 Protocol::Icmp
                             }
                             _ => return Err(EPROTONOSUPPORT),
@@ -374,7 +374,9 @@ impl Kernel<'_> {
                 match (s, addr) {
                     (Socket::Inet(h), Address::Inet(addr)) if op == BIND => {
                         if (1..1024).contains(&addr.port) {
-                            self.tasks[i].id.root()?;
+                            self.tasks[i]
+                                .id
+                                .require(crate::system::caps::NET_BIND_SERVICE)?;
                         }
                         self.net.stack.bind(h, addr).map(|_| ())
                     }

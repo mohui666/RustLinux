@@ -1,4 +1,5 @@
 //! Process credentials, sessions and clock. Time records use explicit field widths.
+pub mod caps;
 mod clock;
 mod sched;
 use crate::process::{Kernel, State};
@@ -9,39 +10,40 @@ pub struct Credentials {
     pub uid: u16,
     pub euid: u16,
     pub saved_uid: u16,
+    pub fsuid: u16,
     pub gid: u8,
     pub egid: u8,
     pub saved_gid: u8,
+    pub fsgid: u8,
+    pub caps: caps::Caps,
     pub groups: [u32; 32],
     pub count: usize,
     pub mask: u16,
 }
 impl Credentials {
     pub fn permit(&self, m: Meta, need: u16) -> Result<()> {
-        let shift = if self.euid == m.uid {
+        let shift = if self.fsuid == m.uid {
             6
-        } else if self.egid == m.gid || self.groups[..self.count].contains(&u32::from(m.gid)) {
+        } else if self.in_group(m.gid) {
             3
         } else {
             0
         };
+        let dir = m.mode & 0xf000 == shared::fs::DIR;
         if (m.mode >> shift) & need == need
-            || self.euid == 0
-                && (need & 1 == 0 || m.mode & 0o111 != 0 || m.mode & 0xf000 == shared::fs::DIR)
+            || self.has(caps::DAC_OVERRIDE) && (need & 1 == 0 || dir || m.mode & 0o111 != 0)
+            || self.has(caps::DAC_READ_SEARCH) && (need == 4 || dir && need & 2 == 0)
         {
             Ok(())
         } else {
             Err(EACCES)
         }
     }
-    pub fn root(&self) -> Result<()> {
-        if self.euid == 0 { Ok(()) } else { Err(EPERM) }
-    }
     pub fn owner(&self, m: Meta) -> Result<()> {
-        if self.euid == m.uid {
+        if self.fsuid == m.uid {
             Ok(())
         } else {
-            self.root()
+            self.require(caps::FOWNER)
         }
     }
     fn triple(&self, user: bool) -> [u32; 3] {
@@ -56,7 +58,7 @@ impl Credentials {
         let current = self.triple(user);
         let [real, effective, saved] = current;
         let mut next = current;
-        let root = self.euid == 0;
+        let privileged = self.has(if user { caps::SETUID } else { caps::SETGID });
         let requested = args.map(|id| id as u32);
         let [a, b, _] = requested;
         let max = if user {
@@ -74,7 +76,7 @@ impl Credentials {
                 if a == u32::MAX {
                     return Err(EINVAL);
                 }
-                if root {
+                if privileged {
                     next = [a; 3];
                 } else if a == real || a == saved {
                     next[1] = a;
@@ -84,13 +86,13 @@ impl Credentials {
             }
             SETREUID | SETREGID => {
                 if a != u32::MAX {
-                    if !root && a != real && a != effective {
+                    if !privileged && a != real && a != effective {
                         return Err(EPERM);
                     }
                     next[0] = a;
                 }
                 if b != u32::MAX {
-                    if !root && !current.contains(&b) {
+                    if !privileged && !current.contains(&b) {
                         return Err(EPERM);
                     }
                     next[1] = b;
@@ -104,7 +106,7 @@ impl Credentials {
                     if id == u32::MAX {
                         continue;
                     }
-                    if !root && !current.contains(&id) {
+                    if !privileged && !current.contains(&id) {
                         return Err(EPERM);
                     }
                     *slot = id;
@@ -113,18 +115,21 @@ impl Credentials {
             _ => return Err(EINVAL),
         }
         if user {
+            self.caps.uid_change(current, next);
             [self.uid, self.euid, self.saved_uid] = next.map(|id| id as u16);
+            self.fsuid = self.euid;
         } else {
             [self.gid, self.egid, self.saved_gid] = next.map(|id| id as u8);
+            self.fsgid = self.egid;
         }
         Ok(0)
     }
 }
 impl crate::process::Task {
     fn change_ids(&mut self, op: usize, args: [usize; 3]) -> Result<usize> {
-        let effective = (self.id.euid, self.id.egid);
+        let effective = (self.id.euid, self.id.egid, self.id.fsuid, self.id.fsgid);
         self.id.ids(op, args)?;
-        if effective != (self.id.euid, self.id.egid) {
+        if effective != (self.id.euid, self.id.egid, self.id.fsuid, self.id.fsgid) {
             self.parent_death = 0;
         }
         Ok(0)
@@ -195,6 +200,9 @@ impl Kernel<'_> {
     }
     pub fn system(&mut self, op: usize, a: usize, b: usize) -> Result<usize> {
         let i = self.current;
+        if matches!(op, CAPGET | CAPSET) {
+            return self.capability(op, a, b);
+        }
         if op == TIMES {
             if a != 0 {
                 let mut data = [0u8; 32];
@@ -215,6 +223,7 @@ impl Kernel<'_> {
         let id = &mut t.id;
         let mut result = 0;
         match op {
+            SETFSUID | SETFSGID => result = t.fsid(op == SETFSUID, a),
             GETUID => result = id.uid.into(),
             GETEUID => result = id.euid.into(),
             GETGID => result = id.gid.into(),
@@ -330,7 +339,7 @@ impl Kernel<'_> {
         let id = &mut t.id;
         match op {
             SETHOSTNAME | SETDOMAINNAME => {
-                id.root()?;
+                id.require(caps::SYS_ADMIN)?;
                 if b > 64 {
                     return Err(EINVAL);
                 }
@@ -343,7 +352,7 @@ impl Kernel<'_> {
                 }
             }
             SETGROUPS => {
-                id.root()?;
+                id.require(caps::SETGID)?;
                 if a > id.groups.len() {
                     return Err(EINVAL);
                 }
@@ -399,7 +408,7 @@ impl Kernel<'_> {
                 }
             }
             SETTIMEOFDAY => {
-                id.root()?;
+                id.require(caps::SYS_TIME)?;
                 let mut zone = self.timezone;
                 if b != 0 {
                     t.space.read(b, &mut zone)?;
@@ -457,7 +466,7 @@ impl Kernel<'_> {
         let caller = self.tasks[i].id;
         let owner = self.tasks[target].id;
         if self.tasks[target].tgid != self.tasks[i].tgid
-            && caller.euid != 0
+            && !caller.has(caps::SYS_RESOURCE)
             && (caller.uid != owner.uid
                 || caller.uid != owner.euid
                 || caller.uid != owner.saved_uid
@@ -482,7 +491,7 @@ impl Kernel<'_> {
                 return Err(EPERM);
             }
             if next[1] > current[1] {
-                caller.root()?;
+                caller.require(caps::SYS_RESOURCE)?;
             }
         }
         if old != 0 {

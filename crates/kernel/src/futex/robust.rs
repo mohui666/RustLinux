@@ -29,7 +29,7 @@ impl Kernel<'_> {
         let from = &self.tasks[i];
         let other = &self.tasks[target];
         if from.tgid != other.tgid
-            && from.id.euid != 0
+            && !from.id.has(crate::system::caps::SYS_PTRACE)
             && (from.id.uid != other.id.uid || from.id.euid != other.id.euid)
         {
             return Err(EPERM);

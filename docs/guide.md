@@ -73,7 +73,7 @@ netstat
 
 ### 对照 Linux 用户态
 
-`make smoke` 独立编译[标准库测试程序](../crates/user/linux/probe.rs)，同时测试固定地址和静态 PIE 两种 ELF64。它只使用 Rust 标准库，覆盖启动参数、环境、时钟、分配、跨页读写、目录项、删除后仍打开的文件以及 Unix 套接字。程序还创建三个工作线程，通过屏障、互斥锁和条件变量协调工作，检查 TLS 隔离并等待全部线程退出。程序只写入测试盘。Linux 宿主可运行 `target/images/linux-probe alpha beta` 和 `target/images/linux-pie alpha beta` 进行对照。持续集成运行相同文件。
+`make smoke` 独立编译[标准库测试程序](../crates/user/linux/probe.rs)，同时测试固定地址和静态 PIE 两种 ELF64。它只使用 Rust 标准库，覆盖启动参数、环境、时钟、分配、跨页读写、目录项、删除后仍打开的文件以及 Unix 套接字。程序还创建三个工作线程，通过屏障、互斥锁和条件变量协调工作，检查 TLS 隔离并等待全部线程退出。另一组线程通过 IPv4 回环地址收发跨页的 TCP 数据，再验证 UDP 往返。程序只写入测试盘。Linux 宿主可运行 `target/images/linux-probe alpha beta` 和 `target/images/linux-pie alpha beta` 进行对照。持续集成运行相同文件。
 
 如已准备好来自同一 x86-64 Alpine 发行版的 `busybox.static`、`busybox` 和 `ld-musl-x86_64.so.1`，把这三个已验证的文件放在同一临时目录，然后运行 `RUSTLINUX_ALPINE=/path/to/fixtures make -j1 smoke`。额外测试会让动态版 BusyBox 通过 musl 运行 Shell 管道。默认构建不下载或分发这些文件。
 

@@ -4,7 +4,7 @@
 use crate::{
     memory::Memory,
     process::{Kernel, State, Task},
-    system::Credentials,
+    system::{Credentials, caps},
 };
 use shared::abi::*;
 const SETS: usize = 8;
@@ -44,7 +44,7 @@ impl Perm {
         } else {
             0
         };
-        if id.euid == 0 || (self.mode >> shift) & rights == rights {
+        if id.has(caps::IPC_OWNER) || (self.mode >> shift) & rights == rights {
             Ok(())
         } else {
             Err(EACCES)
@@ -54,7 +54,7 @@ impl Perm {
         if id.euid == self.creator || id.euid == self.uid {
             Ok(())
         } else {
-            id.root()
+            id.require(caps::SYS_ADMIN)
         }
     }
     // ipc64_perm occupies 48 bytes in each of the three x86-64 descriptors.
@@ -80,7 +80,7 @@ impl Perm {
         let w = buf.as_chunks::<4>().0;
         let uid = u16::try_from(u32::from_le_bytes(w[1])).map_err(|_| EINVAL)?;
         let gid = u16::try_from(u32::from_le_bytes(w[2])).map_err(|_| EINVAL)?;
-        if t.id.euid != 0 && (uid != t.id.euid || gid != t.id.egid as u16) {
+        if !t.id.has(caps::SYS_ADMIN) && (uid != t.id.euid || gid != t.id.egid as u16) {
             return Err(EPERM);
         }
         self.uid = uid;
@@ -295,14 +295,29 @@ impl Kernel<'_> {
                 }
                 Ok(id)
             }
-            SEMOP => self.semop(id, c, b),
+            SEMOP | SEMTIMEDOP => {
+                let deadline = if op == SEMTIMEDOP && d != 0 {
+                    if let Some(end) = t.sem_until.take() {
+                        Some(end)
+                    } else {
+                        let mut data = [0; 16];
+                        t.space.read(d, &mut data)?;
+                        Some(
+                            crate::timer::monotonic_ns().saturating_add(crate::time::decode(data)?),
+                        )
+                    }
+                } else {
+                    None
+                };
+                self.semop(id, c, b, deadline)
+            }
             SEMCTL => self.semctl(id, b, c, d),
             MSGSND | MSGRCV | MSGCTL => self.message(op, args),
             SHMAT | SHMDT | SHMCTL => self.segment(op, id, b, c),
             _ => Err(EINVAL),
         }
     }
-    fn semop(&mut self, id: usize, count: usize, p: usize) -> Result<usize> {
+    fn semop(&mut self, id: usize, count: usize, p: usize, deadline: Option<u64>) -> Result<usize> {
         let now = self.now() as u32;
         if count == 0 {
             return Err(EINVAL);
@@ -330,6 +345,10 @@ impl Kernel<'_> {
             }
             if value < 0 || delta == 0 && value != 0 {
                 if flags & NOWAIT == 0 {
+                    if deadline.is_some_and(|end| crate::timer::monotonic_ns() >= end) {
+                        return Err(EAGAIN);
+                    }
+                    t.sem_until = deadline;
                     t.sem_wait = Some((id, index, delta == 0));
                 }
                 return blocking(t, flags, EAGAIN);

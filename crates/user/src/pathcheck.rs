@@ -156,6 +156,64 @@ fn unprivileged(dir: usize) -> Result<()> {
     Ok(())
 }
 
+fn limited_filesystem(dir: usize, inherited: usize) -> Result<()> {
+    let mut header = [0x2008_0522u32, 0];
+    let mut data = [0u32; 6];
+    let hdr = header.as_mut_ptr() as usize;
+    let ptr = data.as_mut_ptr() as usize;
+    cvt(syscall(CAPGET, hdr, ptr, 0))?;
+    // Drop DAC_READ_SEARCH, FOWNER, FSETID, SYS_ADMIN and MKNOD from the
+    // effective set while keeping uid 0 and CAP_SETUID.
+    data[0] &= !((1 << 2) | (1 << 3) | (1 << 4) | (1 << 21) | (1 << 27));
+    cvt(syscall(CAPSET, hdr, data.as_ptr() as usize, 0))?;
+    check!(at(UNLINKAT, dir, c"foreign", 0, 0, 0) == Err(EPERM));
+    check!(at(RENAMEAT2, dir, c"foreign", dir, p(c"moved"), 0) == Err(EPERM));
+    check!(at(MKNODAT, dir, c"device", 0o20600, 0x103, 0) == Err(EPERM));
+    check!(syscall(UMOUNT, p(c"/mnt"), 0, 0) == EPERM);
+    check!(at(LINKAT, inherited, c"", dir, p(c"forbidden"), AT_EMPTY_PATH) == Err(ENOENT));
+    let mine = open_at(dir, c".", TMPFILE | RDWR)?;
+    at(LINKAT, mine, c"", dir, p(c"mine"), AT_EMPTY_PATH)?;
+    close(mine)?;
+    let s = metadata(dir, c"mine", 0)?;
+    check!(s.uid == 0 && s.gid == 78);
+    let file = at(OPENAT, dir, c"program", CREAT | EXCL | WRONLY, 0o2755, 0)?;
+    close(file)?;
+    let s = metadata(dir, c"program", 0)?;
+    check!(s.gid == 78 && s.mode & 0o2000 == 0);
+    at(MKDIRAT, dir, c"nested", 0o700, 0, 0)?;
+    let s = metadata(dir, c"nested", 0)?;
+    check!(s.gid == 78 && s.mode & 0o2000 != 0);
+    // The directory owner may remove a foreign file even without FOWNER.
+    check!(syscall(SETFSUID, 45, 0, 0) == 0);
+    at(UNLINKAT, dir, c"foreign", 0, 0, 0)?;
+    Ok(())
+}
+
+fn sticky(dir: usize) -> Result<()> {
+    at(MKDIRAT, dir, c"sticky", 0o700, 0, 0)?;
+    let scratch = open_at(dir, c"sticky", DIRECTORY)?;
+    let inherited = open_at(scratch, c".", TMPFILE | RDWR)?;
+    let file = open_at(scratch, c"foreign", CREAT | EXCL | RDWR)?;
+    close(file)?;
+    at(FCHOWNAT, scratch, c"foreign", 46, 46, 0)?;
+    at(FCHOWNAT, dir, c"sticky", 45, 78, 0)?;
+    at(FCHMODAT, dir, c"sticky", 0o3777, 0, 0)?;
+    let pid = fork()?;
+    if pid == 0 {
+        exit(usize::from(limited_filesystem(scratch, inherited).is_err()));
+    }
+    check!(wait(pid, 0)?.1 == 0);
+    close(inherited)?;
+    check!(matches!(metadata(scratch, c"foreign", 0), Err(ENOENT)));
+    for file in [c"mine", c"program"] {
+        at(UNLINKAT, scratch, file, 0, 0, 0)?;
+    }
+    at(UNLINKAT, scratch, c"nested", AT_REMOVEDIR, 0, 0)?;
+    close(scratch)?;
+    at(UNLINKAT, dir, c"sticky", AT_REMOVEDIR, 0, 0)?;
+    Ok(())
+}
+
 pub fn run() -> Result<()> {
     let tmp = open("/tmp", DIRECTORY)?;
     at(MKDIRAT, tmp, c"path-probe", 0o755, 0, 0)?;
@@ -164,6 +222,7 @@ pub fn run() -> Result<()> {
     publication(dir, fds)?;
     exchange(dir, fds)?;
     unprivileged(dir)?;
+    sticky(dir)?;
     close(fds)?;
     close(dir)?;
     at(UNLINKAT, tmp, c"path-probe", AT_REMOVEDIR, 0, 0)?;

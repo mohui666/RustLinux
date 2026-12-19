@@ -87,7 +87,7 @@ impl Kernel<'_> {
             }
             return Ok(symbols.len());
         }
-        t.id.root()?;
+        t.id.require(crate::system::caps::SYS_MODULE)?;
         if op == DELETE_MODULE && a == 0 {
             return Ok(0);
         }

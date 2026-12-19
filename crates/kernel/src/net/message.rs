@@ -52,6 +52,7 @@ impl Message {
             }
             READV | WRITEV => (
                 Self {
+                    flags,
                     send,
                     ..Self::default()
                 },
@@ -147,6 +148,19 @@ impl Network {
 }
 
 impl Kernel<'_> {
+    pub fn socket_vector(
+        &mut self,
+        op: usize,
+        fd: usize,
+        addr: usize,
+        count: usize,
+        nowait: bool,
+        nosignal: bool,
+    ) -> Result<usize> {
+        let flags = (usize::from(nowait) * MSG_DONTWAIT) | (usize::from(nosignal) * MSG_NOSIGNAL);
+        self.socket_io(op, [fd, addr, count, flags, 0, 0])
+    }
+
     pub fn socket_io(&mut self, op: usize, args: [usize; 6]) -> Result<usize> {
         self.socket_message(op, args).map(|(n, _)| n)
     }

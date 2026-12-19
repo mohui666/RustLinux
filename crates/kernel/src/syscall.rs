@@ -106,7 +106,9 @@ impl Kernel<'_> {
                 Ok(0)
             }
             VHANGUP => {
-                self.tasks[i].id.root()?;
+                self.tasks[i]
+                    .id
+                    .require(crate::system::caps::SYS_TTY_CONFIG)?;
                 if self.tasks[i].has_tty {
                     let ch = self.tasks[i].channel;
                     let session = self.tasks[i].session;
@@ -120,8 +122,8 @@ impl Kernel<'_> {
             }
             MREMAP | MSYNC | MINCORE | MADVISE | MLOCK | MUNLOCK | MLOCKALL | MUNLOCKALL
             | MLOCK2 | MSEAL | MMAP | MUNMAP | MPROTECT => self.mapping(op, args),
-            SHMGET | SHMAT | SHMCTL | SEMGET | SEMOP | SEMCTL | SHMDT | MSGGET | MSGSND
-            | MSGRCV | MSGCTL => self.ipc(op, args),
+            SHMGET | SHMAT | SHMCTL | SEMGET | SEMOP | SEMTIMEDOP | SEMCTL | SHMDT | MSGGET
+            | MSGSND | MSGRCV | MSGCTL => self.ipc(op, args),
             CREATE_MODULE | INIT_MODULE | DELETE_MODULE | GET_KERNEL_SYMS => {
                 self.module(op, a, b, c, d)
             }
@@ -163,7 +165,9 @@ impl Kernel<'_> {
             CLOCK_SETTIME | CLOCK_ADJTIME => self.wall_clock(op, a, b),
             CLOCK_GETTIME | CLOCK_GETRES | NANOSLEEP | CLOCK_NANOSLEEP => self.time_call(op, args),
             SENDFILE | SPLICE | TEE | VMSPLICE | COPY_FILE_RANGE => self.transfer(op, args),
-            READV | WRITEV | PREAD64 | PWRITE64 => self.vector_io(op, args),
+            READV | WRITEV | PREAD64 | PWRITE64 | PREADV | PWRITEV | PREADV2 | PWRITEV2 => {
+                self.vector_io(op, args)
+            }
             PIPE2 => self.pipe(a, b),
             DUP3 => self.dup3(a, b, c),
             FDATASYNC => self.file_op(FSYNC, a, 0, 0),
@@ -178,6 +182,8 @@ impl Kernel<'_> {
                 }
                 Ok(0)
             }
+            UNSHARE => self.unshare(a),
+            CLOSE_RANGE => self.close_range(a as u32, b as u32, c as u32),
             FORK | VFORK | CLONE | CLONE3 => self.create_task(op, args),
             EXECVEAT => {
                 let mut path = [0; MAX_PATH];
@@ -244,10 +250,9 @@ impl Kernel<'_> {
             GETTID => Ok(self.tasks[i].pid),
             GETPPID => Ok(self.tasks[i].ppid),
             GETRESUID | GETRESGID | SETRESUID | SETRESGID => self.res_ids(op, a, b, c),
-            UNAME | GETSID | GETPGID | SETPGID | GETPGRP | SETSID | SETUID | GETUID | TIME
-            | TIMES | SETGID | GETGID | GETEUID | GETEGID | UMASK | SETREUID | SETREGID => {
-                self.system(op, a, b)
-            }
+            CAPGET | CAPSET | SETFSUID | SETFSGID | UNAME | GETSID | GETPGID | SETPGID
+            | GETPGRP | SETSID | SETUID | GETUID | TIME | TIMES | SETGID | GETGID | GETEUID
+            | GETEGID | UMASK | SETREUID | SETREGID => self.system(op, a, b),
             TICKS => Ok(self.ticks),
             SLEEP => {
                 self.tasks[i].state = State::Sleep(self.ticks.saturating_add(a));

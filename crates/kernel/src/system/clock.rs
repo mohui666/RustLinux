@@ -41,7 +41,7 @@ impl Kernel<'_> {
         let pair = buf.as_chunks::<8>().0;
         let sec = usize::from_le_bytes(pair[0]);
         let ns = usize::from_le_bytes(pair[1]);
-        t.id.root()?;
+        t.id.require(crate::system::caps::SYS_TIME)?;
         self.set_realtime(sec, ns)?;
         Ok(0)
     }

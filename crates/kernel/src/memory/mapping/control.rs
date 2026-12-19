@@ -45,7 +45,7 @@ impl Space {
 impl Kernel<'_> {
     pub(super) fn can_lock(&self, pages: usize, skip: Range<usize>) -> Result<()> {
         let t = &self.tasks[self.current];
-        if t.id.euid != 0 {
+        if !t.id.has(crate::system::caps::IPC_LOCK) {
             let limit = t.limits[8][0] as usize / PAGE;
             if limit == 0 {
                 return Err(EPERM);

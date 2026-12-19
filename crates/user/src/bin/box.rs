@@ -506,6 +506,8 @@ fn check() -> Result<()> {
 
 #[path = "../atcheck.rs"]
 mod atcheck;
+#[path = "../capcheck.rs"]
+mod capcheck;
 #[path = "../clockcheck.rs"]
 mod clockcheck;
 #[path = "../eventcheck.rs"]
@@ -530,6 +532,8 @@ mod network;
 mod pathcheck;
 #[path = "../prctlcheck.rs"]
 mod prctlcheck;
+#[path = "../resourcecheck.rs"]
+mod resourcecheck;
 #[path = "../schedcheck.rs"]
 mod schedcheck;
 #[path = "../signalcheck.rs"]
@@ -542,6 +546,8 @@ mod threadsignal;
 mod timercheck;
 #[path = "../transfercheck.rs"]
 mod transfercheck;
+#[path = "../vectorcheck.rs"]
+mod vectorcheck;
 #[path = "../verify.rs"]
 mod verify;
 #[path = "../vmcheck.rs"]

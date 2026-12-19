@@ -10,12 +10,24 @@ use crate::{
     arch,
     process::{Kernel, State},
     procfs,
+    system::caps,
     vfs::MEDIA,
 };
 use shared::{
     abi::*,
     fs::{BLK, BLOCK, CHAR, DIR, FILE, MAX_FILE, Meta, NAME},
 };
+
+fn clear_setid(meta: &mut Meta) {
+    if meta.mode & 0xf000 == DIR {
+        return;
+    }
+    meta.mode &= !0o4000;
+    // Without group execution this bit does not confer privilege.
+    if meta.mode & 0o010 != 0 {
+        meta.mode &= !0o2000;
+    }
+}
 
 const FILES: usize = 128;
 const PIPES: usize = 8;
@@ -148,6 +160,9 @@ impl Kernel<'_> {
                     self.fs.truncate(n)?;
                     self.mem.refresh(&self.fs, n)?;
                     let mut m = m;
+                    if !self.tasks[i].id.has(caps::FSETID) {
+                        clear_setid(&mut m);
+                    }
                     m.time = self.now() as u32;
                     m.changed = m.time;
                     self.fs.update(n, m)?;
@@ -345,6 +360,9 @@ impl Kernel<'_> {
             .write(node, pos, &buf[..buf.len().min(limit - pos)])?;
         self.mem.refresh(&self.fs, node)?;
         let mut meta = self.fs.meta(node)?;
+        if size != 0 && !task.id.has(caps::FSETID) {
+            clear_setid(&mut meta);
+        }
         meta.changed = stamp;
         meta.time = stamp;
         self.fs.update(node, meta)?;
@@ -445,7 +463,7 @@ impl Kernel<'_> {
                         .read(&mut buf[..len], f.flags & NONBLOCK != 0)?,
 
                     CHAR if d == 0x104 => {
-                        task.id.root()?;
+                        task.id.require(caps::SYS_RAWIO)?;
                         let k = len.min(65536usize.saturating_sub(f.pos));
                         for (j, b) in buf[..k].iter_mut().enumerate() {
                             *b = arch::in8((f.pos + j) as u16);
@@ -519,7 +537,7 @@ impl Kernel<'_> {
                     BLK => self.fs.block(d)?.raw_write(f.pos, buf)?,
                     CHAR if matches!(d, 0x103 | 0x105) => buf.len(),
                     CHAR if d == 0x104 => {
-                        task.id.root()?;
+                        task.id.require(caps::SYS_RAWIO)?;
                         let k = buf.len().min(65536usize.saturating_sub(f.pos));
                         for (j, &b) in buf[..k].iter().enumerate() {
                             arch::out8((f.pos + j) as u16, b);
@@ -747,6 +765,9 @@ impl Kernel<'_> {
         self.flush_maps()?;
         self.fs.resize(n, len)?;
         self.mem.refresh(&self.fs, n)?;
+        if !self.tasks[self.current].id.has(caps::FSETID) {
+            clear_setid(&mut meta);
+        }
         meta.time = self.now() as u32;
         meta.changed = meta.time;
         self.fs.update(n, meta)?;
@@ -810,15 +831,27 @@ impl Kernel<'_> {
             CHMOD | FCHMOD => {
                 id.owner(m)?;
                 m.mode = (m.mode & 0xf000) | (b as u16 & 0o7777);
+                if !id.in_group(m.gid) && !id.has(caps::FSETID) {
+                    m.mode &= !0o2000;
+                }
             }
             CHOWN | FCHOWN => {
-                id.root()?;
-                if b as i32 != -1 {
-                    m.uid = u16::try_from(b).map_err(|_| EINVAL)?;
+                let uid = if b as u32 == u32::MAX {
+                    m.uid
+                } else {
+                    u16::try_from(b as u32).map_err(|_| EINVAL)?
+                };
+                let gid = if c as u32 == u32::MAX {
+                    m.gid
+                } else {
+                    u8::try_from(c as u32).map_err(|_| EINVAL)?
+                };
+                if id.fsuid != m.uid || uid != m.uid || (gid != m.gid && !id.in_group(gid)) {
+                    id.require(caps::CHOWN)?;
                 }
-                if c as i32 != -1 {
-                    m.gid = u8::try_from(c).map_err(|_| EINVAL)?;
-                }
+                m.uid = uid;
+                m.gid = gid;
+                clear_setid(&mut m);
             }
             _ => {
                 if b == 0 {
@@ -856,7 +889,7 @@ impl Kernel<'_> {
                 }
                 id.permit(self.fs.meta(n)?, 1)?;
                 if op == CHROOT {
-                    id.root()?;
+                    id.require(caps::SYS_CHROOT)?;
                     self.tasks[i].root = n;
                 }
                 self.tasks[i].cwd = n;

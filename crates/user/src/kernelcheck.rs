@@ -327,6 +327,12 @@ pub fn run() -> Result<()> {
     print!("ok  mounts / mount IDs / read-only state\n");
     crate::signalfdcheck::run()?;
     print!("ok  signalfd / poll\n");
+    crate::resourcecheck::run()?;
+    print!("ok  unshare / close_range / timed System V wait\n");
+    crate::vectorcheck::run()?;
+    print!("ok  vectored positioned I/O\n");
+    crate::capcheck::run()?;
+    print!("ok  filesystem IDs / capabilities\n");
     crate::nativecheck::run()?;
     print!("ok  native TLS / clocks / vector IO / descriptor flags\n");
     Ok(())

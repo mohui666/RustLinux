@@ -239,6 +239,8 @@ impl Task {
                         | WRITE
                         | READV
                         | WRITEV
+                        | PREADV2
+                        | PWRITEV2
                         | ACCEPT
                         | ACCEPT4
                         | RECVFROM
@@ -531,7 +533,7 @@ impl Kernel<'_> {
                 continue;
             }
             let allowed = t.tgid == tgid
-                || sender.euid == 0
+                || sender.has(crate::system::caps::KILL)
                 || [sender.uid, sender.euid]
                     .iter()
                     .any(|u| *u == t.id.uid || *u == t.id.saved_uid)

@@ -40,6 +40,48 @@ struct Clone {
 }
 
 impl Kernel<'_> {
+    pub fn unshare(&mut self, flags: usize) -> Result<usize> {
+        if flags & !(FILES | FS | SYSVSEM | THREAD | SIGHAND | VM) != 0 {
+            return Err(EINVAL);
+        }
+        let i = self.current;
+        let caller = &self.tasks[i];
+        let others = || {
+            self.tasks
+                .iter()
+                .filter(|t| t.alive() && t.pid != caller.pid)
+        };
+        if flags & (THREAD | SIGHAND | VM) != 0 && others().any(|t| t.tgid == caller.tgid)
+            || flags & (SIGHAND | VM) != 0 && others().any(|t| t.sighand_id == caller.sighand_id)
+            || flags & VM != 0 && others().any(|t| t.space.root() == caller.space.root())
+        {
+            return Err(EINVAL);
+        }
+        // A sharing group can outlive the task which created it. Allocate
+        // from a disjoint range so an unsharing parent never reuses its PID.
+        let key = (1..=2 * SLOTS + 1)
+            .map(|n| usize::MAX - n)
+            .find(|&id| {
+                !self
+                    .tasks
+                    .iter()
+                    .any(|t| t.alive() && (t.fs_id == id || t.undo_id == id))
+            })
+            .ok_or(EAGAIN)?;
+        if flags & FILES != 0 {
+            self.unshare_files(i)?;
+        }
+        if flags & FS != 0 {
+            self.tasks[i].fs_id = key;
+        }
+        if flags & SYSVSEM != 0 {
+            let old = core::mem::replace(&mut self.tasks[i].undo_id, key);
+            if !self.tasks.iter().any(|t| t.alive() && t.undo_id == old) {
+                self.ipc.exit(&mut self.mem, old);
+            }
+        }
+        Ok(0)
+    }
     pub fn create_task(&mut self, op: usize, [a, b, c, d, e, ..]: [usize; 6]) -> Result<usize> {
         let params = match op {
             FORK | VFORK => Clone {

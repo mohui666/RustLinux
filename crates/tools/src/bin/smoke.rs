@@ -435,7 +435,7 @@ fn main() -> io::Result<()> {
         for name in ["linux-probe", "linux-pie"] {
             g.verify_output(
                 &format!("{name} alpha beta"),
-                "linux-std ok: argv, environment, clocks, heap, files, directories, Unix sockets, threads\n",
+                "linux-std ok: argv, environment, clocks, heap, files, directories, Unix sockets, threads, TCP, UDP\n",
             )?;
         }
         println!("ok: unmodified Linux Rust std programs (ET_EXEC, static PIE)");
@@ -501,6 +501,9 @@ fn main() -> io::Result<()> {
             "ok  temporary inodes / timestamps / exchange\n",
             "ok  mounts / mount IDs / read-only state\n",
             "ok  signalfd / poll\n",
+            "ok  unshare / close_range / timed System V wait\n",
+            "ok  vectored positioned I/O\n",
+            "ok  filesystem IDs / capabilities\n",
             "ok  native TLS / clocks / vector IO / descriptor flags\n"
         ),
     )?;

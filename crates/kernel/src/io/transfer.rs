@@ -30,7 +30,7 @@ impl Pipe {
         self.start = (self.start + count) % CHUNK;
         self.len -= count;
     }
-    fn append(&mut self, data: &[u8]) -> Result<usize> {
+    pub(super) fn append(&mut self, data: &[u8]) -> Result<usize> {
         if !self.reader {
             return Err(EPIPE);
         }

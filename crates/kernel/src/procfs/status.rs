@@ -88,12 +88,12 @@ impl Kernel<'_> {
         writeln!(
             out,
             "Uid:\t{}\t{}\t{}\t{}",
-            id.uid, id.euid, id.saved_uid, id.euid
+            id.uid, id.euid, id.saved_uid, id.fsuid
         )?;
         writeln!(
             out,
             "Gid:\t{}\t{}\t{}\t{}",
-            id.gid, id.egid, id.saved_gid, id.egid
+            id.gid, id.egid, id.saved_gid, id.fsgid
         )?;
         write!(out, "FDSize:\t{FD_COUNT}\nGroups:\t")?;
         for gid in &id.groups[..id.count] {
@@ -118,6 +118,15 @@ impl Kernel<'_> {
             out,
             "Threads:\t{threads}\nSigPnd:\t{pending:016x}\nShdPnd:\t{shared:016x}\nSigBlk:\t{blocked:016x}\nSigIgn:\t{ignored:016x}\nSigCgt:\t{caught:016x}"
         )?;
+        for (label, bits) in [
+            ("CapInh", id.caps.inheritable),
+            ("CapPrm", id.caps.permitted),
+            ("CapEff", id.caps.effective),
+            ("CapBnd", id.caps.bounding),
+            ("CapAmb", id.caps.ambient),
+        ] {
+            writeln!(out, "{label}:\t{bits:016x}")?;
+        }
         writeln!(out, "NoNewPrivs:\t{}", usize::from(t.no_new_privs))?;
         out.write_str("Cpus_allowed:\t00000001\nCpus_allowed_list:\t0\n")
     }

@@ -94,7 +94,7 @@ impl Kernel<'_> {
         Ok(())
     }
     pub fn mount(&mut self, path: &str, target: Option<&str>, flags: usize) -> Result<usize> {
-        self.tasks[self.current].id.root()?;
+        self.tasks[self.current].id.require(caps::SYS_ADMIN)?;
         let Some(target) = target else {
             return self.unmount(path, flags);
         };

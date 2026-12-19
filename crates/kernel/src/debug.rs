@@ -162,9 +162,10 @@ impl Task {
     fn may_trace(&self, child: &Self) -> bool {
         let id = child.id;
         self.tgid != child.tgid
-            && (self.id.euid == 0
+            && (self.id.has(crate::system::caps::SYS_PTRACE)
                 || [id.uid, id.euid, id.saved_uid] == [self.id.euid; 3]
-                    && [id.gid, id.egid, id.saved_gid] == [self.id.egid; 3])
+                    && [id.gid, id.egid, id.saved_gid] == [self.id.egid; 3]
+                    && id.caps.permitted & !self.id.caps.permitted == 0)
     }
 }
 impl Kernel<'_> {
@@ -358,7 +359,7 @@ impl Kernel<'_> {
                     return Err(EINVAL);
                 }
                 if a > ((t.frame.flags >> 12) & 3) {
-                    t.id.root()?;
+                    t.id.require(crate::system::caps::SYS_RAWIO)?;
                 }
                 t.frame.flags = (t.frame.flags & !0x3000) | (a << 12);
             }
@@ -368,7 +369,7 @@ impl Kernel<'_> {
                     .filter(|&v| v > a && v <= 1024)
                     .ok_or(EINVAL)?;
                 if c != 0 {
-                    t.id.root()?;
+                    t.id.require(crate::system::caps::SYS_RAWIO)?;
                 }
                 for port in a..end {
                     let bit = 1 << (port % 8);
