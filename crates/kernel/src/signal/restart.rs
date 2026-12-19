@@ -20,6 +20,7 @@ pub(super) struct Restart {
 impl Task {
     pub(super) fn interrupt_blocked(&mut self) {
         self.tty_wait = None;
+        self.socket_wait = None;
         self.select_until = None;
         self.signals.wait = None;
         self.frame.rip = self.frame.rip.wrapping_add(2);
@@ -34,6 +35,10 @@ impl Task {
     }
 
     pub(super) fn stop_wait(&mut self) {
+        if self.socket_wait.is_some() {
+            self.interrupt_blocked();
+            return;
+        }
         let op = self.frame.rax;
         let wait = match op {
             NANOSLEEP | CLOCK_NANOSLEEP => {

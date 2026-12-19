@@ -39,8 +39,8 @@ impl Credentials {
     }
     pub fn override_access(&self, m: Meta, need: u16) -> Result<()> {
         let dir = m.mode & 0xf000 == shared::fs::DIR;
-        if self.has(caps::DAC_OVERRIDE) && (need & 1 == 0 || dir || m.mode & 0o111 != 0)
-            || self.has(caps::DAC_READ_SEARCH) && (need == 4 || dir && need & 2 == 0)
+        if (need & 1 == 0 || dir || m.mode & 0o111 != 0) && self.authorize(caps::DAC_OVERRIDE)
+            || (need == 4 || dir && need & 2 == 0) && self.authorize(caps::DAC_READ_SEARCH)
         {
             Ok(())
         } else {
@@ -66,7 +66,7 @@ impl Credentials {
         let current = self.triple(user);
         let [real, effective, saved] = current;
         let mut next = current;
-        let privileged = self.has(if user { caps::SETUID } else { caps::SETGID });
+        let privileged = self.authorize(if user { caps::SETUID } else { caps::SETGID });
         let requested = args.map(|id| id as u32);
         let [a, b, _] = requested;
         match op {

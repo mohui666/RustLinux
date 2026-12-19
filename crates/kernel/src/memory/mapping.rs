@@ -370,6 +370,7 @@ impl Space {
     fn remove_pages(&self, mem: &mut Memory, range: core::ops::Range<usize>) {
         let start = range.start;
         let end = range.end;
+        self.clear_attributes(mem, range.clone());
         for i in range {
             let p = self.pte(i);
             if p != 0 {
@@ -399,19 +400,17 @@ impl Space {
         }
         result
     }
-    fn protect(
+    fn check_protection(
         &self,
         mem: &Memory,
         fs: &Vfs<'_>,
-        start: usize,
-        size: usize,
+        range: core::ops::Range<usize>,
         prot: usize,
     ) -> Result<()> {
         if prot & !7 != 0 {
             return Err(EINVAL);
         }
-        let range = self.bounds(start, size)?;
-        for i in range.clone() {
+        for i in range {
             let p = self.pte(i);
             if p & SEALED != 0 {
                 return Err(EPERM);
@@ -434,9 +433,6 @@ impl Space {
             if p & READ_ONLY != 0 && prot & 2 != 0 {
                 return Err(EACCES);
             }
-        }
-        for i in range {
-            self.set_pte(i, self.permissions(mem, self.pte(i), prot));
         }
         Ok(())
     }
@@ -523,6 +519,9 @@ impl Kernel<'_> {
         let task = &self.tasks[self.current];
         let space = &task.space;
         space.reserve(&mut self.mem, addr, len)?;
+        if fixed {
+            space.clear_attributes(&mut self.mem, range.clone());
+        }
         self.mem.hold_secret(slot, range.len());
         for (j, idx) in range.enumerate() {
             let p = secret::placeholder(slot, offset + j * PAGE) | if locked { LOCKED } else { 0 };
@@ -542,21 +541,43 @@ impl Kernel<'_> {
         }
         Ok(addr)
     }
+    pub(super) fn protect_user(
+        &mut self,
+        addr: usize,
+        len: usize,
+        prot: usize,
+        key: i32,
+    ) -> Result<usize> {
+        if !addr.is_multiple_of(PAGE) {
+            return Err(EINVAL);
+        }
+        if len == 0 {
+            return Ok(0);
+        }
+        if len > MAX_SPAN {
+            return Err(ENOMEM);
+        }
+        let task = &mut self.tasks[self.current];
+        let space = &task.space;
+        if key != -1 && !space.has_key(key) {
+            return Err(EINVAL);
+        }
+        let range = space.bounds(addr, len)?;
+        space.convert_heap(&mut self.mem, range.clone())?;
+        space.check_protection(&self.mem, &self.fs, range.clone(), prot)?;
+        let bits = task.protection_key(prot, key);
+        let space = &task.space;
+        for page in range {
+            let p = space.permissions(&self.mem, space.pte(page), prot);
+            space.set_pte(page, space.rekey(p, bits));
+        }
+        Ok(0)
+    }
     pub fn mapping(&mut self, op: usize, args: [usize; 6]) -> Result<usize> {
         let [a, b, c, ..] = args;
         let i = self.current;
         if op == MPROTECT {
-            if b == 0 && a.is_multiple_of(PAGE) {
-                return Ok(0);
-            }
-            if b > MAX_SPAN {
-                return Err(ENOMEM);
-            }
-            let space = &self.tasks[i].space;
-            let range = space.bounds(a, b)?;
-            space.convert_heap(&mut self.mem, range)?;
-            self.tasks[i].space.protect(&self.mem, &self.fs, a, b, c)?;
-            return Ok(0);
+            return self.protect_user(a, b, c, -1);
         }
         if op == MUNMAP {
             let space = &self.tasks[i].space;
@@ -692,7 +713,11 @@ impl Kernel<'_> {
                 }
             }
         }
-        let mut flags = MAPPED;
+        let mut flags = MAPPED | self.tasks[i].protection_key(prot, -1).unwrap_or(0);
+        let space = &self.tasks[i].space;
+        if fixed {
+            space.clear_attributes(&mut self.mem, range.clone());
+        }
         if locked {
             flags |= LOCKED;
         }

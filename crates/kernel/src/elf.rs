@@ -137,11 +137,12 @@ impl Args {
             (17, HZ),
             (23, usize::from(start.secure)),
             (25, entropy),
-            (26, 0),
+            (26, 2),  // AT_HWCAP2: HWCAP2_FSGSBASE
             (27, 28), // AT_RSEQ_FEATURE_SIZE
             (28, 32), // AT_RSEQ_ALIGN
             (31, filename),
             (33, space.map_vdso(mem, start.vdso_seed)?), // AT_SYSINFO_EHDR
+            (51, crate::signal::minimum_stack()),        // AT_MINSIGSTKSZ
             (0, 0),
         ];
         let stack = (data - (self.total + 3 + 2 * aux.len()) * 8) & !15;

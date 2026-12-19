@@ -1,8 +1,8 @@
 //! x86-64 rt_sigframe with the native 64-bit ucontext and an aligned
-//! FXSAVE area. The caller's red zone is untouched, including on nesting.
+//! XSAVE area. The caller's red zone is untouched, including on nesting.
 use super::*;
 use crate::{
-    arch::{self, Frame},
+    arch::{self, Frame, xstate},
     memory::{Memory, user_range},
 };
 
@@ -10,6 +10,11 @@ const SS_ONSTACK: u32 = 1;
 const SS_DISABLE: u32 = 2;
 const SS_AUTODISARM: u32 = 1 << 31;
 const MIN_STACK: usize = 2048;
+const MAGIC1: u32 = 0x4650_5853;
+const MAGIC2: u32 = 0x4650_5845;
+pub fn minimum_stack() -> usize {
+    (SIZE + 15 + xstate::size() + 4 + 63).next_multiple_of(16)
+}
 const UC: usize = 8;
 const STACK: usize = UC + 16;
 const MCONTEXT: usize = STACK + 24;
@@ -105,7 +110,8 @@ impl Task {
         } else {
             f.rsp.checked_sub(128).ok_or(EFAULT)?
         };
-        let fp = top.checked_sub(512).ok_or(EFAULT)? & !63;
+        let bytes = xstate::size();
+        let fp = top.checked_sub(bytes + 4).ok_or(EFAULT)? & !63;
         // An ordinary SysV function starts eight bytes below a 16-byte boundary.
         let base = (fp.checked_sub(SIZE).ok_or(EFAULT)? & !15)
             .checked_sub(8)
@@ -116,8 +122,8 @@ impl Task {
         let saved_mask = s.suspended.unwrap_or(s.mask);
         let mut data = [0u8; SIZE];
         data[..8].copy_from_slice(&a.restorer.to_le_bytes());
-        // UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS. This CPU uses FXSAVE.
-        data[UC..UC + 8].copy_from_slice(&6usize.to_le_bytes());
+        // UC_FP_XSTATE | UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS.
+        data[UC..UC + 8].copy_from_slice(&7usize.to_le_bytes());
         data[STACK..MCONTEXT].copy_from_slice(&stack.encode(f.rsp));
         let segments = f.cs | f.ss << 48;
         let fault = if info.fault { info.value } else { 0 };
@@ -157,9 +163,23 @@ impl Task {
         }
         data[MASK..INFO].copy_from_slice(&saved_mask.to_le_bytes());
         data[INFO..].copy_from_slice(&info.bytes(sig));
-        self.space.check_write(mem, base, fp + 512 - base)?;
-        self.space.write(mem, fp, &self.fpu.0)?;
-        self.space.write(mem, base, &data)?;
+        let mut image = self.fpu;
+        image.bits(image.used() | 3);
+        image.0[464..468].copy_from_slice(&MAGIC1.to_le_bytes());
+        image.0[468..472].copy_from_slice(&((bytes + 4) as u32).to_le_bytes());
+        image.0[472..480].copy_from_slice(&xstate::features().to_le_bytes());
+        image.0[480..484].copy_from_slice(&(bytes as u32).to_le_bytes());
+        // The interrupted thread might have disabled writes to its stack.
+        // Keep the original PKRU in the frame and reset it for the handler.
+        self.space.update_pkru(0);
+        let result = (|| {
+            self.space.check_write(mem, base, fp + bytes + 4 - base)?;
+            self.space.write(mem, fp, &image.0[..bytes])?;
+            self.space.write(mem, fp + bytes, &MAGIC2.to_le_bytes())?;
+            self.space.write(mem, base, &data)
+        })();
+        self.space.update_pkru(self.fpu.pkru());
+        result?;
         if switch && stack.flags & SS_AUTODISARM != 0 {
             s.alt = AltStack::default();
         }
@@ -178,6 +198,7 @@ impl Task {
         frame.flags &= !(0x100 | 0x400 | 0x10000);
         self.frame = frame;
         self.fpu = arch::Fpu::default();
+        self.space.update_pkru(self.fpu.pkru());
         Ok(())
     }
     pub fn restore(&mut self) -> Result<()> {
@@ -223,13 +244,41 @@ impl Task {
         };
         let mut fpu = arch::Fpu::default();
         if g(23) != 0 {
-            self.space.read(g(23), &mut fpu.0)?;
-            self.validate_fpu(&mut fpu.0)?;
+            let fp = g(23);
+            self.space.read(fp, &mut fpu.0[..xstate::HEADER])?;
+            let bytes = fpu.word(480) as usize;
+            let mut tail = [0; 4];
+            let extended = if fpu.word(464) == MAGIC1
+                && (576..=xstate::size()).contains(&bytes)
+                && bytes <= fpu.word(468) as usize
+            {
+                self.space
+                    .read(fp.checked_add(bytes).ok_or(EFAULT)?, &mut tail)?;
+                tail == MAGIC2.to_le_bytes()
+            } else {
+                false
+            };
+            if extended {
+                if !fp.is_multiple_of(64) {
+                    return Err(EFAULT);
+                }
+                let mask = u64::from_le_bytes(fpu.0[472..480].try_into().map_err(|_| EFAULT)?);
+                self.space
+                    .read(fp + xstate::HEADER, &mut fpu.0[xstate::HEADER..bytes])?;
+                if fpu.used() & !xstate::features() != 0 {
+                    return Err(EINVAL);
+                }
+                fpu.bits(fpu.used() & mask);
+            } else {
+                fpu.bits(3);
+            }
+            fpu.validate()?;
         }
         self.frame = frame;
         self.signals.mask = mask;
         self.signals.alt = stack;
         self.fpu = fpu;
+        self.space.update_pkru(self.fpu.pkru());
         Ok(())
     }
 }

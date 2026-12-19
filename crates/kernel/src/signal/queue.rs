@@ -36,6 +36,7 @@ pub(super) struct Info {
     pub(super) uid: u32,
     pub(super) value: usize,
     pub(super) fault: bool,
+    pub(super) pkey: u32,
     pub(super) timer: bool,
     pub(super) child_time: [usize; 2],
 }
@@ -47,7 +48,9 @@ impl Info {
         data[8..12].copy_from_slice(&self.code.to_le_bytes());
         if self.fault {
             data[16..24].copy_from_slice(&self.value.to_le_bytes());
-            if sig == SIGSYS {
+            if sig == 11 && self.code == 4 {
+                data[32..36].copy_from_slice(&self.pkey.to_le_bytes());
+            } else if sig == SIGSYS {
                 data[24..28].copy_from_slice(&self.pid.to_le_bytes());
                 data[28..32].copy_from_slice(&self.uid.to_le_bytes());
             }
@@ -224,7 +227,10 @@ impl Task {
         if !(1..=31).contains(&sig) {
             return;
         }
-        let code = if sig == 11 && self.frame.vector == 14 && self.frame.error & 1 != 0 {
+        let protection = sig == 11 && self.frame.vector == 14;
+        let code = if protection && self.frame.error & 32 != 0 {
+            4 // SEGV_PKUERR
+        } else if protection && self.frame.error & 1 != 0 {
             2
         } else {
             1
@@ -232,6 +238,7 @@ impl Task {
         let info = Info {
             code,
             value: addr,
+            pkey: if code == 4 { self.space.pkey(addr) } else { 0 },
             fault: true,
             ..Info::default()
         };
@@ -285,9 +292,13 @@ impl Task {
         }
         let stopping = (19..=22).contains(&sig) && self.signals.actions[sig - 1].handler == 0;
         let retrying = self.state == State::Ready
-            && (self.delay.is_some() || self.select_until.is_some() || self.futex.is_some());
+            && (self.delay.is_some()
+                || self.select_until.is_some()
+                || self.futex.is_some()
+                || self.socket_wait.is_some());
         if !stopping && (matches!(self.state, State::Wait(_) | State::Io) || retrying) {
-            let restart = self.signals.actions[sig - 1].flags & RESTART != 0
+            let restart = self.socket_wait.is_none()
+                && self.signals.actions[sig - 1].flags & RESTART != 0
                 && (matches!(
                     self.frame.rax,
                     FLOCK
@@ -301,6 +312,7 @@ impl Task {
                         | MQ_TIMEDRECEIVE
                         | ACCEPT
                         | ACCEPT4
+                        | CONNECT
                         | RECVFROM
                         | SENDTO
                         | SENDMSG

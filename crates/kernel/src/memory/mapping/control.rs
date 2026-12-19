@@ -193,17 +193,17 @@ impl Kernel<'_> {
                 {
                     return Err(EINVAL);
                 }
-                for j in range {
-                    let p = space.pte(j);
-                    space.set_pte(
-                        j,
-                        match advice {
-                            10 => p | OMIT,
-                            11 => p & !OMIT,
-                            18 => p | WIPE,
-                            _ => p & !WIPE,
-                        },
-                    );
+                let flag = if advice < 18 { OMIT } else { WIPE };
+                let enable = matches!(advice, 10 | 18);
+                if enable {
+                    space.reserve_attributes(&mut self.mem, range.clone(), |_| true)?;
+                }
+                for j in range.clone() {
+                    let old = space.attributes(j);
+                    space.set_attributes(j, if enable { old | flag } else { old & !flag });
+                }
+                if !enable {
+                    space.trim_attributes(&mut self.mem, range);
                 }
                 Ok(())
             }

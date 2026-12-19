@@ -225,7 +225,7 @@ impl Kernel<'_> {
         if result == Err(EPIPE) && request.flags & MSG_NOSIGNAL != 0 {
             return Err(EPIPE);
         }
-        let n = self.wait_socket(mode, result)?;
+        let n = self.wait_socket(socket, request.send, mode, result)?;
         Ok((n, request.send && n < length))
     }
 

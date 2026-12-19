@@ -1,3 +1,4 @@
+mod acct;
 mod at;
 mod cache;
 mod descriptors;
@@ -84,6 +85,7 @@ pub struct Files {
     pub views: [View; crate::process::SLOTS + 1],
     pub(crate) names: [crate::vfs::Name; FILES],
     opened_by: [crate::system::Credentials; FILES],
+    accounting: Option<acct::Accounting>,
     table: [File; FILES],
     advice: [cache::Advice; FILES],
     pipes: [Pipe; PIPES],
@@ -99,6 +101,7 @@ impl Files {
             views: [View::default(); crate::process::SLOTS + 1],
             names: [crate::vfs::Name::EMPTY; FILES],
             opened_by: [crate::system::Credentials::default(); FILES],
+            accounting: None,
             table: [File::default(); FILES],
             advice: [cache::Advice::default(); FILES],
             pipes: [Pipe::EMPTY; PIPES],
@@ -132,8 +135,11 @@ impl Files {
         if self.events.fan_holds(|n| (n >> 13) as usize == v) {
             return true;
         }
-        self.table.iter().any(|f| {
-            f.refs > 0 && matches!(f.kind,Kind::Disk(n)|Kind::Terminal(n,_)|Kind::Device(n,_) if (n>>13) as usize==v)
+        // The accounting pin is detached by unmount itself. Ordinary
+        // descriptors and pending fanotify events still keep the mount busy.
+        self.table.iter().enumerate().any(|(i,f)| {
+            f.refs > 0 && !self.accounting.as_ref().is_some_and(|a|a.index==i && f.refs==1)
+                && matches!(f.kind,Kind::Disk(n)|Kind::Terminal(n,_)|Kind::Device(n,_) if (n>>13) as usize==v)
         })
     }
     pub fn open(&self, n: u16) -> bool {
@@ -205,6 +211,23 @@ impl Kernel<'_> {
         name: &crate::vfs::Name,
     ) -> Result<usize> {
         let fd = self.free_fd()?;
+        let idx = self.open_description(n, new, flags, name)?;
+        let view = &mut self.files.views[self.tasks[self.current].files_id];
+        view.fds[fd] = Some(idx);
+        if flags & CLOEXEC != 0 {
+            view.cloexec |= 1 << fd;
+        }
+        Ok(fd)
+    }
+    // Internal owners take the open description directly. They neither
+    // consume nor transiently expose a descriptor in the process's table.
+    fn open_description(
+        &mut self,
+        n: u16,
+        new: bool,
+        flags: usize,
+        name: &crate::vfs::Name,
+    ) -> Result<usize> {
         let idx = self.files.available()?;
         let i = self.current;
         let path_only = flags & O_PATH != 0;
@@ -287,11 +310,9 @@ impl Kernel<'_> {
             refs: 1,
             pos: 0,
         };
-        self.files.views[self.tasks[i].files_id].fds[fd] = Some(idx);
-        if flags & CLOEXEC != 0 {
-            self.files.views[self.tasks[i].files_id].cloexec |= 1 << fd;
-        }
-        Ok(fd)
+        self.files.names[idx] = *name;
+        self.files.opened_by[idx] = self.tasks[i].id;
+        Ok(idx)
     }
     pub fn close(&mut self, i: usize, fd: usize) -> Result<usize> {
         let idx = self.take_descriptor(i, fd)?;

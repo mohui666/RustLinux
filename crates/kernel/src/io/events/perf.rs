@@ -208,7 +208,7 @@ impl Kernel<'_> {
                 c.owner = None;
             }
         }
-        *stats = Stats::default();
+        stats.stop();
     }
 
     pub(in crate::io) fn release_perf(&mut self, index: usize) {

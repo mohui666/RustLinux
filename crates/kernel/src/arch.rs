@@ -1,6 +1,8 @@
+pub mod xstate;
 use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
 use core::ptr::addr_of_mut;
+pub use xstate::{Fpu, pku_enabled};
 
 pub const SYSCALL_VECTOR: usize = 256;
 global_asm!(
@@ -43,9 +45,16 @@ struct Descriptor {
     base: u64,
 }
 
+// The x86-64 C ABI returns this pair in RAX and RDX. Capture both
+// bases before clearing the user segment selectors in trap_common.
+#[repr(C)]
+pub struct Bases {
+    pub fs: usize,
+    pub gs: usize,
+}
 unsafe extern "C" {
     fn load_gdt(ptr: *const Descriptor);
-    fn enter(frame: *mut Frame);
+    fn enter(frame: *mut Frame) -> Bases;
     fn syscall_entry();
     static vectors: [u64; 34];
 }
@@ -66,8 +75,11 @@ pub fn activate(cpu: &crate::debug::Cpu) {
         );
         addr_of_mut!(LDT).write(cpu.ldt);
     }
-    set_msr(0xc000_0100, cpu.fs_base as u64);
-    set_msr(0xc000_0101, cpu.gs_base as u64);
+    // SAFETY: FSGSBASE is enabled at boot. Both bases are canonical
+    // values supplied by userspace instructions or verified setters.
+    unsafe {
+        asm!("wrfsbase {}", "wrgsbase {}", in(reg) cpu.fs_base, in(reg) cpu.gs_base, options(nostack));
+    }
 }
 
 fn set_msr(index: u32, value: u64) {
@@ -80,14 +92,7 @@ fn set_msr(index: u32, value: u64) {
 }
 
 pub fn init() {
-    // SAFETY: the QEMU x86_64 CPU supports FXSAVE and OSFXSR.
-    unsafe {
-        // Page-table bits 59..62 hold software metadata on this target.
-        // Disable both user and supervisor protection keys before using them.
-        const PROTECTION_KEYS: u64 = (1 << 22) | (1 << 24);
-        asm!("mov rax,cr4", "and rax,{mask}", "or rax,0x600", "mov cr4,rax", "fninit",
-            mask = in(reg) !PROTECTION_KEYS, out("rax") _);
-    }
+    xstate::init();
     let tss = addr_of_mut!(TSS) as u64;
     // SAFETY: single CPU, interrupts disabled. These tables stay resident and
     // supervisor-only. A reserved interrupt stack precedes the kernel BSS.
@@ -159,13 +164,14 @@ pub fn device_window(slot: usize, phys: usize) -> usize {
     }
     va
 }
-pub fn run(ctx: &mut Frame, root: usize) {
+fn run(ctx: &mut Frame, root: usize) -> Bases {
     // SAFETY: root belongs to this live task and maps the kernel identically.
     // The trap stub disables IRQs, restores kernel RSP and fills this frame.
     unsafe {
         asm!("mov cr3, {}", in(reg) root, options(nostack));
-        enter(ctx);
+        let bases = enter(ctx);
         asm!("mov cr3, {}", in(reg) crate::handoff::PML4, options(nostack));
+        bases
     }
 }
 pub fn fault_address() -> usize {
@@ -253,30 +259,4 @@ extern "C" fn fatal_trap(vector: usize, code: usize, ip: usize) -> ! {
         fault_address()
     ));
     poweroff()
-}
-
-#[repr(align(16))]
-#[derive(Clone, Copy)]
-pub struct Fpu(pub(crate) [u8; 512]);
-impl Default for Fpu {
-    fn default() -> Self {
-        let mut state = Self([0; 512]);
-        state.0[..2].copy_from_slice(&0x37fu16.to_le_bytes());
-        state.0[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
-        state
-    }
-}
-impl Fpu {
-    pub fn run(&mut self, frame: &mut Frame, root: usize) {
-        // SAFETY: 16-byte aligned private FXSAVE area. Native kernel code
-        // uses the soft-float ABI and does not touch user floating registers.
-        unsafe {
-            asm!("fxrstor64 [{}]",in(reg) self.0.as_ptr(),options(nostack));
-        }
-        run(frame, root);
-        // SAFETY: the same task still owns this 512-byte, aligned buffer.
-        unsafe {
-            asm!("fxsave64 [{}]",in(reg) self.0.as_mut_ptr(),options(nostack));
-        }
-    }
 }

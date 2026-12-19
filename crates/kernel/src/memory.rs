@@ -1,12 +1,15 @@
 //! Per-process sparse page tables for native ELF64.
 //! User virtual addresses are always translated while running on the
 //! kernel's private identity mapping. Never dereference a user pointer.
+mod attributes;
 mod mapping;
 mod maps;
 mod origin;
+mod pkeys;
 mod secret;
 mod tables;
 mod vdso;
+use attributes::{OMIT, WIPE};
 use core::ptr;
 use shared::abi::*;
 pub use tables::user_range;
@@ -20,12 +23,10 @@ const USER: usize = 4;
 const ACCESSED: usize = 1 << 5;
 const COW: usize = 1 << 9;
 // Non-present private anonymous entries keep permissions until first use.
-// The upper software bits are available without CR4.PKE or CR4.PKS.
+// Bits 52..58 remain software-defined with hardware protection keys.
 const ZERO: usize = 1 << 56;
 const LOCKED: usize = 1 << 57;
 const SEALED: usize = 1 << 58;
-const OMIT: usize = 1 << 59;
-const WIPE: usize = 1 << 60;
 // Never share a library page after it was privately modified.
 const PRIVATE: usize = 1 << 10;
 const NX: usize = 1 << 63;
@@ -131,7 +132,6 @@ pub struct Space {
     pub loader: maps::Image,
     pub layout: [usize; 4],
     pub lock_future: bool,
-    pub numa_modes: [u16; 3],
     pub lock_onfault: bool,
     stack_floor: usize,
     stack_top: usize,
@@ -240,9 +240,11 @@ impl Space {
                     continue;
                 }
                 mem.unmap(p);
+                self.set_attributes(page, 0);
                 set(pt, page - base, 0);
             }
             if from < base + 512 {
+                self.trim_attributes(mem, base..base + 512);
                 self.prune(mem, base);
             }
         }
@@ -483,6 +485,7 @@ impl Space {
         let last = self.index(end - 1)?;
         for i in self.index(va)?..=last {
             let addr = i * PAGE;
+            self.copy_access(self.pte(i), true)?;
             self.demand(addr, self.pte(i))?;
             if self.pte(i) == 0 && self.zero(addr) {
                 self.map(mem, addr, Access::Data)?;
@@ -503,6 +506,7 @@ impl Space {
         while !out.is_empty() {
             let n = out.len().min(PAGE - va % PAGE);
             let pte = self.pte(self.index(va)?);
+            self.copy_access(pte, false)?;
             if self.zero(va) && pte == 0 || pte & (USER | ZERO) == USER | ZERO {
                 self.demand(va, pte)?;
                 out[..n].fill(0);

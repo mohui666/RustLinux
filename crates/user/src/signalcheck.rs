@@ -2,6 +2,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 use user::*;
 
+mod xstate;
 const SIG: usize = 12;
 const EXTRA: usize = 1 << 50;
 static HANDLED: AtomicUsize = AtomicUsize::new(0);
@@ -50,13 +51,14 @@ extern "C" fn handler(sig: usize, info: *const u8, uc: *mut usize) {
 #[unsafe(naked)]
 extern "C" fn context_probe(_pid: usize, _sig: usize, _sentinel: usize) -> usize {
     // SAFETY: leaf function, RSP is never adjusted. The two scratch words
-    // are entirely in the caller-provided red zone. XMM7 is caller-saved.
+    // are entirely in the caller-provided red zone. YMM7 is caller-saved.
     core::arch::naked_asm!(
-        "mov [rsp-8],rdx","mov [rsp-128],rdx","movq xmm7,rdx",
+        "mov [rsp-8],rdx","mov [rsp-128],rdx","vmovq xmm7,rdx","vpbroadcastq ymm7,xmm7",
         "mov eax,{call}","syscall",
         "cmp [rsp-8],rdx","jne 2f","cmp [rsp-128],rdx","jne 2f",
-        "movq rcx,xmm7","cmp rcx,rdx","jne 2f","ret",
-        "2:","mov eax,1","ret",call=const TKILL);
+        "vmovq rcx,xmm7","cmp rcx,rdx","jne 2f",
+        "vextracti128 xmm6,ymm7,1","vpextrq rcx,xmm6,1","cmp rcx,rdx","jne 2f",
+        "vzeroupper","ret","2:","vzeroupper","mov eax,1","ret",call=const TKILL);
 }
 
 extern "C" fn probe_handler(_sig: usize) {
@@ -394,6 +396,30 @@ fn trace_regs(child: usize) -> Result<()> {
     cvt(trace(0x4205, 2, vec.as_mut_ptr() as usize))?;
     fp[3] |= 1usize << 31;
     check(trace(15, 0, fp.as_ptr() as usize) == EINVAL)?;
+    let mut state = [0u64; 512];
+    let p = state.as_mut_ptr() as usize;
+    let mut vector = [p, 4096];
+    let v = vector.as_mut_ptr() as usize;
+    cvt(trace(0x4204, 0x202, v))?;
+    let bytes = vector[1];
+    check(
+        bytes == core::arch::x86_64::__cpuid_count(0xd, 0).ebx as usize
+            && state[58] & 0x207 == 0x207
+            && state[64] & !state[58] == 0,
+    )?;
+    state[64] |= 4;
+    state[72] = SENTINEL as u64;
+    cvt(trace(0x4205, 0x202, v))?;
+    state[72] = 0;
+    cvt(trace(0x4204, 0x202, v))?;
+    check(state[72] == SENTINEL as u64)?;
+    for (slot, bit) in [(64, 1 << 63), (65, 1 << 63), (71, 1), (3, 1 << 31)] {
+        state[slot] ^= bit;
+        check(trace(0x4205, 0x202, v) == EINVAL)?;
+        state[slot] ^= bit;
+    }
+    vector[1] = bytes - 8;
+    check(trace(0x4205, 0x202, vector.as_mut_ptr() as usize) == EFAULT)?;
     Ok(())
 }
 fn tracing() -> Result<()> {
@@ -447,6 +473,7 @@ fn scheduling(pid: usize) -> Result<()> {
 pub fn run() -> Result<()> {
     let pid = cvt(syscall(GETPID, 0, 0, 0))?;
     alternate_stack(pid)?;
+    xstate::run()?;
     queue(pid)?;
     child_notifications()?;
     identity(pid)?;

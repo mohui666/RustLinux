@@ -1,7 +1,18 @@
 //! Per-thread capability sets and Linux v3 capget/capset. On x86-64
 //! the two halves of a set are interleaved with the other two sets.
 use super::{Credentials, Kernel, State};
+use core::sync::atomic::{AtomicBool, Ordering};
 use shared::abi::*;
+
+// Authorization is checked on copies of credentials throughout the VFS.
+// There is one CPU and syscall dispatch cannot be preempted. Keep the
+// transient grant bit only across one dispatch, never as an access input.
+static GRANTED: AtomicBool = AtomicBool::new(false);
+pub(crate) fn take_grant() -> bool {
+    let used = GRANTED.load(Ordering::Relaxed);
+    GRANTED.store(false, Ordering::Relaxed);
+    used
+}
 
 const VERSION: u32 = 0x2008_0522;
 const LAST_CAP: usize = 40;
@@ -24,6 +35,7 @@ pub const SYS_MODULE: u64 = 1 << 16;
 pub const SYS_RAWIO: u64 = 1 << 17;
 pub const SYS_CHROOT: u64 = 1 << 18;
 pub const SYS_PTRACE: u64 = 1 << 19;
+pub const SYS_PACCT: u64 = 1 << 20;
 pub const SYS_ADMIN: u64 = 1 << 21;
 pub const SYS_BOOT: u64 = 1 << 22;
 pub const SYS_NICE: u64 = 1 << 23;
@@ -194,8 +206,21 @@ impl Credentials {
     pub fn has(&self, mask: u64) -> bool {
         self.caps.effective & mask == mask
     }
+    // A successful authorization counts as privilege use for acct(2).
+    // Merely inspecting an effective set with has() does not.
+    pub(super) fn authorize(&self, mask: u64) -> bool {
+        if !self.has(mask) {
+            return false;
+        }
+        GRANTED.store(true, Ordering::Relaxed);
+        true
+    }
     pub fn require(&self, mask: u64) -> Result<()> {
-        if self.has(mask) { Ok(()) } else { Err(EPERM) }
+        if self.authorize(mask) {
+            Ok(())
+        } else {
+            Err(EPERM)
+        }
     }
     pub fn in_group(&self, gid: u32) -> bool {
         self.fsgid == gid || self.groups[..self.count].contains(&gid)
@@ -267,7 +292,8 @@ impl Credentials {
         let id = self;
         let old = if user { id.fsuid } else { id.fsgid };
         let new = arg as u32;
-        let allowed = id.triple(user).contains(&new) || id.has(if user { SETUID } else { SETGID });
+        let allowed =
+            id.triple(user).contains(&new) || id.authorize(if user { SETUID } else { SETGID });
         if new != u32::MAX && new != old && allowed {
             if user {
                 id.fsuid = new;

@@ -1,7 +1,9 @@
 //! Read-only process, memory, and network information. No snapshots go to
 //! the disk. An open descriptor pins the PID it observed, not just its slot.
+mod cpu;
 mod limits;
 mod status;
+pub(crate) use status::{comm, tty};
 mod tasks;
 use crate::{
     process::{Kernel, State, Task},
@@ -336,7 +338,7 @@ impl Kernel<'_> {
             ),
             7 => self.modules.list(out),
             8 => out.write_str("ext2\nnodev\tproc\n"),
-            9 => out.write_str("processor\t: 0\narchitecture\t: x86_64\n"),
+            9 => cpu::render(out),
             10 => writeln!(out, " 0: {ticks} timer"),
             _ => self.network_info(n - NET_BASE, out),
         }

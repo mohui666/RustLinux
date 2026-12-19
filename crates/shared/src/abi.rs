@@ -166,6 +166,7 @@ native_calls! {
     SETRLIMIT = 160,
     CHROOT = 161,
     SYNC = 162,
+    ACCT = 163,
     SETTIMEOFDAY = 164,
     MOUNT = 165,
     UMOUNT = 166,
@@ -307,6 +308,9 @@ native_calls! {
     COPY_FILE_RANGE = 326,
     PREADV2 = 327,
     PWRITEV2 = 328,
+    PKEY_MPROTECT = 329,
+    PKEY_ALLOC = 330,
+    PKEY_FREE = 331,
     STATX = 332,
     IO_PGETEVENTS = 333,
     RSEQ = 334,
@@ -437,6 +441,7 @@ pub const ENOKEY: isize = -126;
 pub const EKEYEXPIRED: isize = -127;
 pub const EKEYREVOKED: isize = -128;
 pub const EMLINK: isize = -31;
+pub const EDOM: isize = -33;
 pub const ERANGE: isize = -34;
 pub const ENOMSG: isize = -42;
 pub const EIDRM: isize = -43;

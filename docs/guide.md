@@ -2,7 +2,7 @@
 
 ## 第一次启动
 
-主线使用 x86-64 UEFI、Q35、现代 VirtIO PCI 和 TCG。宿主机需要 64 位环境，Apple Silicon 可以通过 QEMU 运行相同的客体镜像。请先安装 [rustup](https://rustup.rs/)、Git 和 Make。仓库的 [工具链文件](../rust-toolchain.toml) 会选择 Rust 编译器、裸机、UEFI 和 Linux musl 目标。首次构建需要联网获取固定依赖。
+主线使用 x86-64 UEFI、Q35、现代 VirtIO PCI 和 TCG。启动脚本选择 QEMU 的 max CPU 模型，完整验收需要 AVX2、FSGSBASE 和用户页保护键。宿主机需要 64 位环境，Apple Silicon 可以通过 QEMU 运行相同的客体镜像。请先安装 [rustup](https://rustup.rs/)、Git 和 Make。仓库的 [工具链文件](../rust-toolchain.toml) 会选择 Rust 编译器、裸机、UEFI 和 Linux musl 目标。首次构建需要联网获取固定依赖。
 
 ```sh
 # macOS

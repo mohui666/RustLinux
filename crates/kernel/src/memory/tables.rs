@@ -55,6 +55,9 @@ fn release_tree(mem: &mut Memory, table: usize, depth: usize) {
         if depth == 0 {
             mem.unmap(value);
         } else if value & USER != 0 {
+            if depth == 1 {
+                attributes::release(mem, value);
+            }
             release_tree(mem, value & ADDR, depth - 1);
         }
     }
@@ -69,15 +72,7 @@ impl Space {
         Ok(va / PAGE)
     }
     fn leaf(&self, page: usize) -> Option<usize> {
-        let mut table = self.root;
-        for level in LEVELS {
-            let branch = entry(table, (page >> level) & 511);
-            if branch & USER == 0 {
-                return None;
-            }
-            table = branch & ADDR;
-        }
-        Some(table)
+        self.directory_entry(page).map(|(_, _, pde)| pde & ADDR)
     }
     pub(super) fn pte(&self, page: usize) -> usize {
         self.leaf(page).map_or(0, |table| entry(table, page & 511))
@@ -121,9 +116,12 @@ impl Space {
             *slot = (table, i);
             table = branch & ADDR;
         }
-        for (parent, i) in path.into_iter().rev() {
+        for (level, (parent, i)) in path.into_iter().rev().enumerate() {
             if (0..SLOTS).any(|j| entry(table, j) != 0) {
                 break;
+            }
+            if level == 0 {
+                attributes::release(mem, entry(parent, i));
             }
             set(parent, i, 0);
             mem.release(table);
@@ -159,16 +157,25 @@ impl Space {
         for addr in (LOW..HIGH).step_by(HUGE_BYTES) {
             set(table, addr / HUGE_BYTES, addr | VALID | WRITE | LARGE);
         }
+        space.init_keys(None);
         Ok(space)
     }
     pub fn root(&self) -> usize {
         self.root
     }
-    pub fn pages(&self, mem: &Memory) -> [usize; 3] {
-        let mut counters = [0; 3];
-        for (_, pt) in self.leaves() {
+    // Resident, swapped, shared and virtual pages. Account for the
+    // entire brk reservation, even pages with no materialized PTE.
+    pub fn pages(&self, mem: &Memory) -> [usize; 4] {
+        let heap = self.heap / PAGE..self.brk.div_ceil(PAGE);
+        let mut counters = [0, 0, 0, heap.len()];
+        for (base, pt) in self.leaves() {
             for j in 0..SLOTS {
                 let p = entry(pt, j);
+                if (p & (VALID | SWAPPED | ZERO) != 0 || secret::marked(p))
+                    && !heap.contains(&(base + j))
+                {
+                    counters[3] += 1;
+                }
                 if p & VALID != 0 {
                     counters[0] += 1;
                     if secret::marked(p) || mem.references(p & ADDR) > 1 {
@@ -193,7 +200,6 @@ impl Space {
             interp_name: self.interp_name,
             loader: self.loader,
             layout: self.layout,
-            numa_modes: self.numa_modes,
             stack_floor: self.stack_floor,
             stack_top: self.stack_top,
             mmap_base: self.mmap_base,
@@ -215,7 +221,7 @@ impl Space {
         child.interp_name = self.interp_name;
         child.loader = self.loader;
         child.layout = self.layout;
-        child.numa_modes = self.numa_modes;
+        child.init_keys(Some(self));
         child.stack_floor = self.stack_floor;
         child.stack_top = self.stack_top;
         child.mmap_base = self.mmap_base;
@@ -230,9 +236,17 @@ impl Space {
                     return Err(e);
                 }
             };
+            let attrs = match self.copy_attributes(&child, mem, base) {
+                Ok(table) => table,
+                Err(e) => {
+                    child.destroy(mem);
+                    return Err(e);
+                }
+            };
             for j in 0..SLOTS {
                 let mut pte = entry(pt, j);
-                if pte == 0 || pte & OMIT != 0 {
+                let flags = if attrs == 0 { 0 } else { entry(attrs, j) };
+                if pte == 0 || flags & OMIT != 0 {
                     continue;
                 }
                 if secret::marked(pte) {
@@ -241,7 +255,7 @@ impl Space {
                     set(dest, j, pte & !LOCKED);
                     continue;
                 }
-                if pte & (ZERO | WIPE) != 0 {
+                if pte & ZERO != 0 || flags & WIPE != 0 {
                     let mut p = (pte & !(ADDR | LOCKED | SWAPPED | VALID | COW | PRIVATE)) | ZERO;
                     if pte & COW != 0 {
                         p |= WRITE;

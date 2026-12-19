@@ -1,7 +1,7 @@
 //! Debugging a child process and maintaining the x86 task-local CPU state.
 mod kcmp;
 use crate::{
-    arch::Frame,
+    arch::{Frame, xstate},
     memory::user_range,
     process::{Kernel, State, Task},
 };
@@ -44,6 +44,7 @@ const SETREGSET: usize = 0x4205;
 const GET_RSEQ_CONFIGURATION: usize = 0x420f;
 const PRSTATUS: usize = 1;
 const FPREGSET: usize = 2;
+const XSTATE: usize = 0x202;
 const GPRS: usize = 27;
 const USER_FLAGS: usize = 0x25_0dd5;
 
@@ -151,18 +152,6 @@ impl Task {
         self.cpu.gs_base = gs_base;
         Ok(())
     }
-    pub(crate) fn validate_fpu(&self, image: &mut [u8; 512]) -> Result<()> {
-        // Use the current CPU's own FXSAVE mask. The mask supplied in
-        // the new image is user memory and cannot authorize new bits.
-        let mask = u32::from_le_bytes(self.fpu.0[28..32].try_into().map_err(|_| EFAULT)?);
-        let allowed = if mask == 0 { 0xffbf } else { mask & 0xffff };
-        let mxcsr = u32::from_le_bytes(image[24..28].try_into().map_err(|_| EFAULT)?);
-        if mxcsr & !allowed != 0 {
-            return Err(EINVAL);
-        }
-        image[28..32].copy_from_slice(&mask.to_le_bytes());
-        Ok(())
-    }
     // Landlock permits tracing only within this domain and descendants.
     pub(crate) fn can_trace_domain(&self, target: &Self) -> bool {
         self.landlock & !target.landlock == 0
@@ -207,6 +196,13 @@ impl Kernel<'_> {
                 };
                 task.space.write(&mut self.mem, addr, &base.to_le_bytes())?;
             }
+            // All supported components are enabled at exec, with no
+            // dynamic supervisor or large tile state on this CPU.
+            0x1021 | 0x1022 => {
+                task.space
+                    .write(&mut self.mem, addr, &xstate::features().to_le_bytes())?
+            }
+            0x1023 if addr < 19 => return Err(EOPNOTSUPP),
             _ => return Err(EINVAL),
         }
         Ok(0)
@@ -219,7 +215,8 @@ impl Kernel<'_> {
             GETFPREGS | SETFPREGS => FPREGSET,
             _ => addr,
         };
-        let mut bytes = [0u8; 512];
+        let mut image = self.tasks[j].fpu.regset();
+        let bytes = &mut image.0;
         let len = match kind {
             PRSTATUS => {
                 for (out, n) in bytes
@@ -232,10 +229,8 @@ impl Kernel<'_> {
                 }
                 8 * GPRS
             }
-            FPREGSET => {
-                bytes = self.tasks[j].fpu.0;
-                bytes.len()
-            }
+            FPREGSET => xstate::HEADER,
+            XSTATE => xstate::size(),
             _ => return Err(EINVAL),
         };
         let vector = matches!(request, GETREGSET | SETREGSET);
@@ -254,14 +249,20 @@ impl Kernel<'_> {
             (data, len)
         };
         if set {
+            if count != len && kind != PRSTATUS {
+                return Err(if kind == XSTATE { EFAULT } else { EINVAL });
+            }
             caller.read(base, &mut bytes[..count])?;
             let child = &mut self.tasks[j];
             if kind == PRSTATUS {
                 let words = bytes.as_chunks::<8>().0;
                 child.set_registers(core::array::from_fn(|n| usize::from_le_bytes(words[n])))?;
             } else {
-                child.validate_fpu(&mut bytes)?;
-                child.fpu.0 = bytes;
+                if kind == FPREGSET {
+                    image.bits(image.used() | 3);
+                }
+                image.validate()?;
+                child.fpu = image;
             }
         } else {
             caller.write(&mut self.mem, base, &bytes[..count])?;

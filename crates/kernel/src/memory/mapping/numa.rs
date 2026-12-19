@@ -1,9 +1,8 @@
 //! One memory node backs the entire frame allocator. Policies still belong
-//! to threads and address ranges independently. PTE tags survive page
-//! replacement, COW, swapping and unmapping without a parallel range tree.
+//! to threads and ranges independently. The per-leaf companion stores the
+//! full policy for each page, including nonresident and swapped pages.
 use super::*;
 use crate::system::caps::SYS_NICE;
-use core::ops::Range;
 
 const DEFAULT: u16 = 0;
 const PREFERRED: u16 = 1;
@@ -21,14 +20,7 @@ const NODE: usize = 1;
 const ADDRESS: usize = 2;
 const ALLOWED: usize = 4;
 const MOVE_ALL: usize = 4;
-// PKE/PKS are disabled. The two remaining software bits index three
-// nondefault policies in the owning address space. Zero always means default.
-const SHIFT: usize = 61;
-pub(super) const TAG: usize = 3 << SHIFT;
 
-fn tag(pte: usize) -> usize {
-    (pte & TAG) >> SHIFT
-}
 fn mask_bytes(maxnode: usize) -> Result<usize> {
     // Both the Linux syscall and libnuma pass a one-past-bit-count bound.
     let bits = maxnode.checked_sub(1).ok_or(EINVAL)?;
@@ -86,12 +78,6 @@ impl Space {
         }
     }
 
-    fn policy_of(&self, pte: usize) -> u16 {
-        match tag(pte) {
-            0 => DEFAULT,
-            n => self.numa_modes[n - 1],
-        }
-    }
     fn mapped_entry(&self, addr: usize) -> Result<usize> {
         let p = self.pte(self.index(addr)?);
         if (p == 0 && !self.zero(addr) && !self.is_library(addr))
@@ -111,66 +97,6 @@ impl Space {
             return Err(EFAULT);
         }
         Ok(0)
-    }
-
-    /// Reserve all output tags before changing a PTE. Ignore the pages
-    /// being replaced when reclaiming a tag from a previous binding.
-    fn binding_plan(
-        &self,
-        range: Range<usize>,
-        change: Option<u16>,
-        inside: u8,
-    ) -> Result<([u16; 3], [usize; 4])> {
-        let mut modes = self.numa_modes;
-        if let Some(mode) = change {
-            if mode == DEFAULT {
-                return Ok((modes, [0; 4]));
-            }
-            // The common case needs no page-table sweep. Reclaim stale
-            // labels only once all three slots have been assigned.
-            if let Some(slot) = modes
-                .iter()
-                .position(|&m| m == mode)
-                .or_else(|| modes.iter().position(|&m| m == DEFAULT))
-            {
-                modes[slot] = mode;
-                return Ok((modes, [(slot + 1) << SHIFT; 4]));
-            }
-        }
-        let mut occupied = 0u8;
-        for (base, table) in self.leaves() {
-            for j in 0..512 {
-                if !range.contains(&(base + j)) {
-                    occupied |= 1 << tag(entry(table, j));
-                }
-            }
-        }
-        let mut tags = [0; 4];
-        for (old, target) in tags.iter_mut().enumerate() {
-            if inside & (1 << old) == 0 {
-                continue;
-            }
-            let wanted = match change {
-                Some(mode) => mode,
-                None if old == 0 => continue,
-                None => {
-                    let mode = self.numa_modes[old - 1];
-                    if !matches!(mode & MODE, BIND | MANY) {
-                        return Err(EOPNOTSUPP);
-                    }
-                    mode | HOME
-                }
-            };
-            let slot = modes
-                .iter()
-                .position(|&mode| mode == wanted)
-                .or_else(|| (0..3).find(|i| occupied & (2 << i) == 0))
-                .ok_or(ENOMEM)?;
-            occupied |= 2 << slot;
-            modes[slot] = wanted;
-            *target = (slot + 1) << SHIFT;
-        }
-        Ok((modes, tags))
     }
 }
 
@@ -199,7 +125,7 @@ impl Kernel<'_> {
         let range = space
             .bounds(start, len)
             .map_err(|_| if change.is_none() { ENOENT } else { EFAULT })?;
-        let mut inside = 0u8;
+        let mut bound = false;
         for j in range.clone() {
             let addr = j * PAGE;
             let p = match space.mapped_entry(addr) {
@@ -215,24 +141,33 @@ impl Kernel<'_> {
             if flags != 0 && p & VALID != 0 {
                 space.resident_node(&self.mem, addr)?;
             }
-            inside |= 1 << tag(p);
-        }
-        if change.is_none() && inside & !1 == 0 {
-            return Err(ENOENT);
-        }
-        let (modes, tags) = space.binding_plan(range.clone(), change, inside)?;
-        if change.is_some_and(|mode| mode != DEFAULT) {
-            space.convert_heap(&mut self.mem, range.clone())?;
-        }
-        let root = space.root();
-        for j in range {
-            let p = space.pte(j);
-            if p != 0 {
-                space.set_pte(j, (p & !TAG) | tags[tag(p)]);
+            if change.is_none() {
+                let mode = space.attributes(j) as u16;
+                if mode != DEFAULT {
+                    if !matches!(mode & MODE, BIND | MANY) {
+                        return Err(EOPNOTSUPP);
+                    }
+                    bound = true;
+                }
             }
         }
-        for task in self.tasks.iter_mut().filter(|t| t.space.root() == root) {
-            task.space.numa_modes = modes;
+        if change.is_none() && !bound {
+            return Err(ENOENT);
+        }
+        if change.is_some_and(|mode| mode != DEFAULT) {
+            space.convert_heap(&mut self.mem, range.clone())?;
+            space.reserve_attributes(&mut self.mem, range.clone(), |_| true)?;
+        }
+        for j in range.clone() {
+            let old = space.attributes(j);
+            if let Some(mode) = change {
+                space.set_attributes(j, (old & !attributes::POLICY) | usize::from(mode));
+            } else if old & attributes::POLICY != 0 {
+                space.set_attributes(j, old | usize::from(HOME));
+            }
+        }
+        if change == Some(DEFAULT) {
+            space.trim_attributes(&mut self.mem, range);
         }
         Ok(0)
     }
@@ -252,7 +187,8 @@ impl Kernel<'_> {
         let mode = if flags == ALLOWED {
             DEFAULT
         } else if flags & ADDRESS != 0 {
-            space.policy_of(space.mapped_entry(addr)?) & !HOME
+            space.mapped_entry(addr)?;
+            space.attributes(addr / PAGE) as u16 & !HOME
         } else {
             task.mempolicy
         };

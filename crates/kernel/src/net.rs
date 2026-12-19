@@ -5,6 +5,7 @@ mod batch;
 mod control;
 mod message;
 mod status;
+mod timeout;
 
 const INET_SOCKETS: usize = 24;
 const UNIX_SOCKETS: usize = 16;
@@ -323,23 +324,6 @@ impl Kernel<'_> {
         space.write(&mut self.mem, p, &raw[..n.min(room)])?;
         space.write(&mut self.mem, count, &(n as u32).to_le_bytes())
     }
-    fn wait_socket(&mut self, flags: usize, result: Result<usize>) -> Result<usize> {
-        match result {
-            Err(EAGAIN | EINPROGRESS | EALREADY) if flags & NONBLOCK == 0 => {
-                let task = &mut self.tasks[self.current];
-                if task.pending_signal() {
-                    return Err(EINTR);
-                }
-                task.state = State::Io;
-                Ok(0)
-            }
-            Err(EPIPE) => {
-                self.tasks[self.current].post(13);
-                Err(EPIPE)
-            }
-            other => other,
-        }
-    }
     fn socket_with_flags(&mut self, socket: Socket, flags: usize) -> Result<usize> {
         // The caller reserves both descriptor and file slots before
         // creating or accepting the protocol endpoint.
@@ -409,6 +393,11 @@ impl Kernel<'_> {
             _ => {}
         }
         let (s, mode) = self.socket_fd(a)?;
+        if matches!(op, GETSOCKOPT | SETSOCKOPT)
+            && let Some(send) = timeout::direction(b, c)
+        {
+            return self.socket_timeout(s, send, op, d, e);
+        }
         self.net.poll(self.ticks);
         let result = match op {
             BIND | CONNECT => {
@@ -484,6 +473,9 @@ impl Kernel<'_> {
                         let fd = self.socket_with_flags(child, flags)?;
                         if let (Socket::Unix(listener), Socket::Unix(server)) = (s, child) {
                             self.net.tracker.accept(listener, server)?;
+                        } else {
+                            let timeouts = *self.net.tracker.timeouts(s)?;
+                            *self.net.tracker.timeouts(child)? = timeouts;
                         }
                         return Ok(fd);
                     }
@@ -569,7 +561,7 @@ impl Kernel<'_> {
             }
         }
         self.net.poll(self.ticks);
-        self.wait_socket(mode, result.map(|_| 0).map_err(errno))
+        self.wait_socket(s, op == CONNECT, mode, result.map(|_| 0).map_err(errno))
     }
     pub fn socket_ioctl(&mut self, s: Socket, op: usize, p: usize) -> Result<usize> {
         let t = &mut self.tasks[self.current];

@@ -79,6 +79,7 @@ impl Kernel<'_> {
             // No bytes were consumed. Retry the two-byte SYSCALL on wakeup.
             t.frame.rip = t.frame.rip.wrapping_sub(2);
         } else {
+            t.socket_wait = None;
             t.frame.rax = result.unwrap_or_else(|e| e as usize);
         }
     }
@@ -298,6 +299,8 @@ impl Kernel<'_> {
                 self.tasks[i].state = State::Sleep(self.ticks.saturating_add(a));
                 Ok(0)
             }
+            ACCT => self.account(a),
+            PKEY_MPROTECT | PKEY_ALLOC | PKEY_FREE => self.pkey_call(op, args),
             BRK => self.resize_break(a),
             GETCWD => {
                 let mut buf = [0; MAX_PATH];

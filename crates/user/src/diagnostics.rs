@@ -4,6 +4,7 @@
 
 use user::*;
 
+mod acctcheck;
 mod advisecheck;
 mod aio_check;
 mod atcheck;

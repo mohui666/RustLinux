@@ -37,6 +37,7 @@ pub(crate) struct Stats {
     watchers: usize,
     stamp: Option<u64>,
     total: Sample,
+    retired_faults: [u64; 2],
 }
 
 impl Stats {
@@ -48,7 +49,7 @@ impl Stats {
     pub(super) fn unwatch(&mut self) {
         self.watchers -= 1;
         if self.watchers == 0 {
-            *self = Self::default();
+            self.stop();
         }
     }
 
@@ -85,13 +86,32 @@ impl Stats {
         }
     }
 
+    pub(super) fn stop(&mut self) {
+        self.watchers = 0;
+        self.stamp = None;
+        self.total.user = 0;
+        self.total.kernel = 0;
+        self.total.switches = 0;
+    }
+
+    // Lifetime faults are needed at process exit without a perf watcher.
+    // Performance events continue to subtract their own starting sample.
     pub(crate) fn fault(&mut self, major: bool) {
-        if self.watched() {
-            if major {
-                self.total.major += 1;
-            } else {
-                self.total.minor += 1;
-            }
+        if major {
+            self.total.major += 1;
+        } else {
+            self.total.minor += 1;
+        }
+    }
+    pub(crate) fn faults(&self) -> [u64; 2] {
+        [
+            self.total.minor + self.retired_faults[0],
+            self.total.major + self.retired_faults[1],
+        ]
+    }
+    pub(crate) fn collect_faults(&mut self, retired: &Self) {
+        for (total, n) in self.retired_faults.iter_mut().zip(retired.faults()) {
+            *total += n;
         }
     }
 

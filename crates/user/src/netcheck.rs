@@ -61,6 +61,80 @@ fn ready_flags(fd: usize) -> Result<u16> {
     Ok((entry[1] >> 16) as u16)
 }
 
+fn set_timeout(fd: usize, option: usize, micros: i64) -> Result<usize> {
+    let tv = [0i64, micros];
+    cvt(syscall5(
+        SETSOCKOPT,
+        fd,
+        SOL_SOCKET,
+        option,
+        tv.as_ptr() as usize,
+        16,
+    ))
+}
+
+fn timeout_check(a: usize, b: usize) -> Result<()> {
+    expect(set_timeout(b, SO_RCVTIMEO, 1_000_000) == Err(EDOM))?;
+    set_timeout(b, SO_RCVTIMEO_NEW, 1)?;
+    let mut tv = [0i64; 2];
+    let mut len = 16u32;
+    cvt(syscall5(
+        GETSOCKOPT,
+        b,
+        SOL_SOCKET,
+        SO_RCVTIMEO,
+        tv.as_mut_ptr() as usize,
+        (&raw mut len) as usize,
+    ))?;
+    expect(len == 16 && tv == [0, (1_000_000 / HZ) as i64])?;
+    let mut buf = [0u8; PAGE];
+    let iov = [buf.as_mut_ptr() as usize, 1];
+    let ticks = || syscall(TIMES, 0, 0, 0);
+    let before = ticks();
+    expect(syscall(READV, b, iov.as_ptr() as usize, 1) == EAGAIN && ticks() > before)?;
+
+    // The send timer belongs to the open socket, including duplicated fds.
+    let alias = cvt(syscall(DUP, a, 0, 0))?;
+    set_timeout(alias, SO_SNDTIMEO, 1)?;
+    close(alias)?;
+    expect(send(a, &buf)? == PAGE)?;
+    let before = ticks();
+    expect(send(a, b"!") == Err(EAGAIN) && ticks() > before)?;
+    expect(read(b, &mut buf)? == PAGE)?;
+    set_timeout(a, SO_SNDTIMEO_NEW, 0)?;
+
+    // Socket timeouts make an interrupted read return EINTR even when
+    // the handler requests SA_RESTART.
+    extern "C" fn alarm(_: usize) {}
+    #[unsafe(naked)]
+    extern "C" fn restore() -> ! {
+        // SAFETY: RET from the signal handler leaves the native frame on the stack.
+        core::arch::naked_asm!("mov eax,{nr}","syscall","ud2",nr=const SIGRETURN);
+    }
+    let action = [
+        alarm as *const () as usize,
+        0x1400_0000,
+        restore as *const () as usize,
+        0,
+    ];
+    let mut old = [0usize; 4];
+    cvt(syscall5(
+        SIGACTION,
+        14,
+        action.as_ptr() as usize,
+        old.as_mut_ptr() as usize,
+        8,
+        0,
+    ))?;
+    set_timeout(b, SO_RCVTIMEO, 300_000)?;
+    let timer = [0usize, 0, 0, 30_000];
+    cvt(syscall(SETITIMER, 0, timer.as_ptr() as usize, 0))?;
+    expect(recv(b, &mut buf, 0) == Err(EINTR))?;
+    cvt(syscall5(SIGACTION, 14, old.as_ptr() as usize, 0, 8, 0))?;
+    set_timeout(b, SO_RCVTIMEO, 0)?;
+    Ok(())
+}
+
 fn check_batch(a: usize, b: usize) -> Result<()> {
     const WAIT_FOR_ONE: usize = 0x10000;
     const DONTWAIT: usize = 0x40;
@@ -92,7 +166,10 @@ fn check_batch(a: usize, b: usize) -> Result<()> {
     timeout[1] = 20_000_000;
     expect(call(RECVMMSG, &[b, p, 2, 0, timeout.as_mut_ptr() as usize])? == 1)?;
     expect(timeout == [0, 0] && rx[0][7] == PAD | 2 && &first[..2] == b"ab")?;
-    expect(call(RECVMMSG, &[b, p, 1, 0, timeout.as_mut_ptr() as usize])? == 0)
+    expect(call(RECVMMSG, &[b, p, 1, 0, timeout.as_mut_ptr() as usize])? == 0)?;
+    set_timeout(b, SO_RCVTIMEO, 1)?;
+    send(a, b"xy")?;
+    expect(call(RECVMMSG, &[b, p, 2, 0, 0])? == 1 && &first[..2] == b"xy")
 }
 
 fn check_vectors() -> Result<()> {
@@ -225,6 +302,10 @@ fn check_listener() -> Result<()> {
     listen(listener, 2)?;
     expect(socket_option(listener, SO_ACCEPTCONN)? == 1)?;
     expect(syscall5(ACCEPT4, listener, 0, 0, 0, 0) == EAGAIN)?;
+    cvt(syscall(FCNTL, listener, 4, 0))?;
+    set_timeout(listener, SO_RCVTIMEO, 1)?;
+    expect(accept(listener) == Err(EAGAIN))?;
+    cvt(syscall(FCNTL, listener, 4, NONBLOCK))?;
     let parent = cvt(syscall(GETPID, 0, 0, 0))?;
     let child = fork()?;
     if child == 0 {
@@ -372,6 +453,7 @@ pub fn verify() -> Result<()> {
     expect(!readable(b, 0)?)?;
     let dupe = cvt(syscall(DUP, a, 0, 0))?;
     close(a)?;
+    timeout_check(dupe, b)?;
     expect(send(dupe, b"unix")? == 4 && readable(b, 0)?)?;
     expect(recv(b, &mut buf, PEEK)? == 4 && &buf[..4] == b"unix")?;
     shutdown(dupe, 1)?;

@@ -130,9 +130,11 @@ trap_common:
     mov ax, 16
     mov ds,ax
     mov es,ax
-    xor eax,eax
-    mov fs,ax
-    mov gs,ax
+    rdfsbase rax
+    rdgsbase rdx
+    xor ecx,ecx
+    mov fs,cx
+    mov gs,cx
     mov rsi, rsp
     mov rsp, [rip+saved_rsp]
     pop rdi

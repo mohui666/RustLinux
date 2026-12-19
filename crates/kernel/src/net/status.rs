@@ -34,6 +34,7 @@ struct Entry {
     inbox: control::Inbox,
     shut: u8,
     listening: bool,
+    timeouts: [Option<usize>; 2],
     peer: Option<Handle>,
     datagram_target: Option<Handle>,
     sources: [u8; address::SENDERS],
@@ -73,6 +74,7 @@ impl Tracker {
             inbox: control::Inbox::new(false),
             shut: 0,
             listening: false,
+            timeouts: [None; 2],
             peer: None,
             datagram_target: None,
             sources: [0; address::SENDERS],
@@ -93,6 +95,9 @@ impl Tracker {
             .flatten()
             .find(|e| e.socket == socket)
             .ok_or(EBADF)
+    }
+    pub(super) fn timeouts(&mut self, socket: Socket) -> Result<&mut [Option<usize>; 2]> {
+        Ok(&mut self.get_mut(socket)?.timeouts)
     }
     pub(super) fn inbox(&mut self, socket: Socket) -> Option<&mut control::Inbox> {
         Some(&mut self.get_mut(socket).ok()?.inbox)

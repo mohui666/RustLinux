@@ -292,6 +292,7 @@ impl Kernel<'_> {
             limits: parent.limits,
             root: parent.root,
             start_ticks: self.ticks,
+            fork_no_exec: true,
             fpu: parent.fpu,
             group: parent.group,
             state: State::Ready,

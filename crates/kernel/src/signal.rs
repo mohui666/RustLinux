@@ -11,6 +11,7 @@ mod resource;
 mod restart;
 mod signalfd;
 use frame::AltStack;
+pub use frame::minimum_stack;
 use queue::{Info, Pending};
 pub const QUEUE_LEN: usize = 16;
 

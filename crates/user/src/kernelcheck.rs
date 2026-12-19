@@ -340,6 +340,7 @@ pub fn run() -> Result<()> {
         perfcheck,
         uffdcheck,
         keycheck,
+        acctcheck,
         nativecheck,
     );
     print!("ok  kernel checks complete\n");

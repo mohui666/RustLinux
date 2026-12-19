@@ -189,6 +189,7 @@ impl Kernel<'_> {
         if self.volume_busy(v) {
             return Err(EBUSY);
         }
+        self.unmount_accounting(v)?;
         self.fs.sync()?;
         self.fs.mounts[v] = Mount::default();
         self.notify_unmount(v);

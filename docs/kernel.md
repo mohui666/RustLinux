@@ -6,7 +6,7 @@ RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进�
 
 1. [构建脚本](../scripts/build.sh) 将 ELF64 内核的可加载内容和字库嵌进 `BOOTX64.EFI`，再用 [mkboot](../crates/tools/src/bin/mkboot.rs) 构造 FAT 格式的 EFI 启动卷。
 2. [UEFI 入口](../crates/kernel/boot/uefi.rs) 读取时间和可选的 [GOP 屏幕参数](https://uefi.org/specs/UEFI/2.10/12_Protocols_Console_Support.html#graphics-output-protocol)，为内核和页池预留物理地址 32 至 176 MiB，随后 128 MiB 作为根盘缓存、32 MiB 作为匿名文件卷，使用内存映射键[退出引导服务](https://uefi.org/specs/UEFI/2.10/07_Services_Boot_Services.html#efi-boot-services-exitbootservices)。随后切换页表和内核栈，跳到 `0x2010000`。图形窗口没有运行宿主终端程序。
-3. [内核](../crates/kernel/src/main.rs) 安装异常、陷阱与 TSS，借助 HPET 校准本地 APIC 的 100 Hz 定时器。Q35 提供一颗虚拟 CPU 与 512 MiB 内存。实现依赖固定 PCI 插槽和内存布局，启动脚本是设备配置的权威入口。
+3. [内核](../crates/kernel/src/main.rs) 安装异常、陷阱与 TSS，借助 HPET 校准本地 APIC 的 100 Hz 定时器。Q35 提供一颗虚拟 CPU 与 512 MiB 内存。TCG 使用 max CPU 模型，启用 XSAVE、AVX 和 FSGSBASE，处理器支持时开启用户页保护键。[处理器信息](../crates/kernel/src/procfs/cpu.rs) 取自 CPUID。实现依赖固定 PCI 插槽和内存布局，启动脚本是设备配置的权威入口。
 4. [VirtIO PCI](../crates/kernel/src/virtio.rs) 使用现代设备能力和分离式队列，按 [VirtIO 规范](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) 发布描述符并回收已用缓冲区。磁盘、网卡、键盘、指针、随机数设备与宿主控制台共用这层传输。[随机数驱动](../crates/kernel/src/entropy.rs) 通过 VirtIO RNG 从 QEMU 获取数据，供 `getrandom`、`/dev/random` 和 `/dev/urandom` 读取。设备超时会返回错误。图形显示由固件交接的线性帧缓冲提供。
 5. [ELF 加载器](../crates/kernel/src/elf.rs) 校验架构和段范围，加载 `/bin/sh` 为 PID 1，返回用户态。Shell、工具和自测都受同一套地址检查约束。
 
@@ -28,12 +28,13 @@ RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进�
 - [kcmp](../crates/kernel/src/debug/kcmp.rs) 对本进程和满足跟踪权限的直接子进程比较文件、地址空间、描述符表、目录上下文、信号处理表、信号量撤销记录、I/O 上下文以及 epoll 目标。
 - [I/O 优先级](../crates/kernel/src/system/ioprio.rs) 可以按线程、进程组和用户设置与查询。普通 fork 复制优先级，CLONE_IO 可共享已分配的上下文。io_uring 中等待管道读写的请求按提交时的优先级排队，同级保持提交顺序。同步磁盘访问还没有分级调度。
 - [暂停后的等待恢复](../crates/kernel/src/signal/restart.rs) 保存 nanosleep、poll 和定时 futex 等待原来的截止时间。SIGCONT 后通过 restart_syscall 恢复，已消耗的记录不能重放。select 和 ppoll 保留暂停前的剩余时长。
+- [进程记账](../crates/kernel/src/io/acct.rs) 由 acct 开启或关闭，日志采用 acct_v3 记录。最后一个线程退出时记录整个线程组的运行时间、缺页次数、用户和组身份和退出状态。日志文件由内核独立持有，可轮转。
 - [单核调度](../crates/kernel/src/system/sched.rs) 按策略和优先级选择就绪线程，区分 FIFO、RR、普通、批处理和空闲任务。支持设置调度参数、查询 CPU 亲和性和在派生时重置策略。[实时时钟](../crates/kernel/src/system/clock.rs) 的调整独立于单调时钟。[CPU 和实时运行时间限制](../crates/kernel/src/signal/resource.rs) 分别处理软限信号和硬限终止。定时中断仍按 100 Hz 产生。
 - [权限](../crates/kernel/src/system/caps.rs) 区分实际、有效、保存和文件系统身份，按线程维护有效、许可、可继承、边界和环境能力集。文件访问、调度、时钟、模块与网络按操作检查能力。exec 处理 setuid、setgid 和 no_new_privs。[文件能力](../crates/shared/src/fs/file_caps.rs) 存入 ext2 的 `security.capability`，可读写第二版记录与根 UID 为 0 的第三版记录。执行时结合能力边界、可继承集、环境能力、nosuid 和 no_new_privs 计算新身份及 AT_SECURE。修改文件内容会撤销文件能力。当前只支持初始用户命名空间。
 - [用户密钥和密钥环](../crates/kernel/src/process/keyring.rs) 支持线程、进程、会话及按用户划分的密钥环。按所有者、组、持有关系检查权限，支持链接、搜索、撤销和过期。全机共 64 个槽位，每个 user 类型的值最多 32767 字节。request_key 仅搜索本机密钥环，尚不调用用户态帮助程序。
 - [Landlock](../crates/kernel/src/io/landlock.rs) 支持 ABI 6。文件与目录权限、设备 ioctl、TCP 绑定及连接端口按层收紧。可以限制信号和抽象 Unix 套接字的跨域访问。子任务和执行新程序后保留限制。跨目录移动需有 REFER 权限，不能扩大有效权限。打开时记录后续 ftruncate 权限。进程跟踪受沙箱层级约束。
 - [seccomp](../crates/kernel/src/process/seccomp.rs) 在系统调用分派前执行严格模式或经验证的经典 BPF 过滤器。新策略需要 no_new_privs 或管理能力，可同步到同组线程，在 fork 和 exec 后保留。全机使用固定的 64 个过滤器槽和 4096 条指令空间。用户通知监听器和 ptrace 过滤事件尚未实现。
-- [信号](../crates/kernel/src/signal.rs) 使用 64 位掩码、进程和线程待处理队列、备用栈及原生信号帧，保存通用与浮点寄存器。进程定时器按线程组累计，定向投递仍使用线程 ID。[POSIX 定时器](../crates/kernel/src/signal/posix.rs) 支持绝对和相对到期时间、线程投递和超限计数。[调试接口](../crates/kernel/src/debug.rs) 面向受控子进程，并处理长模式下的权限和描述符操作。
+- [信号](../crates/kernel/src/signal.rs) 使用 64 位掩码、进程和线程待处理队列、备用栈及原生信号帧，保存通用寄存器和 [XSAVE 扩展状态](../crates/kernel/src/arch/xstate.rs)。线程切换时独立保存 x87、SSE、AVX、PKRU、FS 和 GS 基址。信号栈上使用 64 字节对齐的标准格式，辅助向量提供 AT_MINSIGSTKSZ。进程定时器按线程组累计，定向投递仍使用线程 ID。[POSIX 定时器](../crates/kernel/src/signal/posix.rs) 支持绝对和相对到期时间、线程投递和超限计数。[调试接口](../crates/kernel/src/debug.rs) 支持读取和设置通用寄存器、浮点寄存器及 NT_X86_XSTATE。写回前检查大小、功能位、保留区和 MXCSR。
 - [可重启序列](../crates/kernel/src/system/rseq.rs) 通过辅助向量公布注册区大小和对齐要求。抢占切换及信号投递会检查临界区并按注册的中止地址恢复执行。内存屏障按当前单核执行环境实现。
 - [futex](../crates/kernel/src/futex.rs) 支持等待、位集、批量唤醒、重排队、向量等待和线程退出时清理普通 robust list。共享映射按物理页代次和偏移识别锁，私有映射使用页表根和虚拟地址。实现依赖单核内核态串行执行，优先级继承锁暂未提供。
 - [软件性能事件](../crates/kernel/src/io/events/perf.rs) 允许观察调用线程的运行时间、上下文切换和缺页。计时区分用户态与内核态。支持分组读数、启停和复位。目标退出后读数冻结。暂不支持硬件计数、采样环、跨进程采集和子任务自动继承。
@@ -52,7 +53,9 @@ RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进�
 
 [memfd_secret](../crates/kernel/src/memory/secret.rs) 提供不可执行、按需分配的共享映射。首次访问时检查文件边界和锁页限额，移除对应的内核直接映射。系统调用不能将这些页用作输入或输出缓冲区。关闭描述符后已有映射仍然有效，最后一个引用消失后恢复映射并清零页面。
 
-[内存策略](../crates/kernel/src/memory/mapping/numa.rs) 区分线程默认策略和映射范围的策略。当前只有节点 0，move_pages 可以查询页面驻留情况。migrate_pages 检查进程权限和源、目标节点集合，单节点无需物理迁移。mbind 和 set_mempolicy_home_node 更新映射策略，暂不迁移页面。每个地址空间最多保留三种不同的非默认映射策略。标签跟随写时复制、换页和重映射，进程共享地址空间时也共享相应标签。
+[内存策略](../crates/kernel/src/memory/mapping/numa.rs) 区分线程默认策略和映射范围的策略。当前只有节点 0，move_pages 可以查询页面驻留情况。migrate_pages 检查进程权限和源、目标节点集合，单节点无需物理迁移。mbind 和 set_mempolicy_home_node 更新映射策略，暂不迁移页面。[按需分配的页表附页](../crates/kernel/src/memory/attributes.rs) 逐页保存策略、DONTFORK 和 WIPEONFORK。标签跟随写时复制、换页和重映射，进程共享地址空间时也共享相应标签。
+
+[内存保护键](../crates/kernel/src/memory/pkeys.rs) 按地址空间分配，线程通过 PKRU 独立限制读写。页表中保留 4 位硬件键号。用户态访问被拒绝时产生带地址和键号的 SEGV_PKUERR。内核为当前线程复制用户缓冲区时也检查权限。
 
 [memfd](../crates/kernel/src/io/at/memfd.rs) 使用独立的 32 MiB 内存卷，文件未链接到可见目录。创建和复制文件描述符、增减长度、写入与共享映射受到[文件封印](../crates/kernel/src/vfs/seals.rs)约束。已有的可写映射可在设置 FUTURE_WRITE 后继续写回。暂不支持大页匿名文件。
 
@@ -73,6 +76,8 @@ RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进�
 `/bin/box` → [用户套接字接口](../crates/user/src/net.rs) → [原生套接字调用与文件描述符适配](../crates/kernel/src/net.rs) → [RustNet](https://github.com/mohui666/RustNet) → [VirtIO Net](../crates/kernel/src/nic.rs)。
 
 RustLinux 负责校验地址、描述符生命周期、阻塞唤醒、就绪通知、时钟和网卡。内核把 sendmsg、recvmsg 和批量收发的用户向量转换为协议栈的字节缓冲区，维护本地地址命名空间和对端身份。独立协议栈负责本地套接字、回环、ARP、IPv4、ICMP、UDP 和 TCP。内核分配 24 个网络槽和 16 个本地槽。TCP 支持监听、主动连接、重传与关闭，一个连接同一时间保留一个未确认段。使用静态 IPv4 地址，未实现 DHCP、IPv6、完整拥塞控制和发送端分片。
+
+[套接字超时](../crates/kernel/src/net/timeout.rs) 支持 SO_RCVTIMEO、SO_SNDTIMEO 和对应的 NEW 编号。原生 timeval 以两个 64 位字段传递，向上取整到时钟节拍。阻塞调用在首次等待时确定期限，唤醒重试不重置超时。已完成部分数据时返回传输量。非阻塞调用立即返回。
 
 [本地套接字传递文件](../crates/kernel/src/net/control.rs) 使用 SCM_RIGHTS。发送成功后，内核持有打开文件的引用。stream 以字节位置标记传递边界，datagram 以消息数标记，支持空数据报。接收时分配新描述符并共享文件偏移，可设置 MSG_CMSG_CLOEXEC。预读保留排队内容，控制区不足时返回 MSG_CTRUNC。SO_PASSCRED 可随消息接收发送时的进程身份，显式 SCM_CREDENTIALS 需通过权限检查。SO_PEERCRED 和 SO_PEERPIDFD 取连接建立时的对端身份和进程句柄。流中相邻且身份相同的纯凭据写入合并记录。全局最多有 64 条控制消息记录。暂不允许传递本地套接字或 io_uring，避免嵌套引用形成环。
 

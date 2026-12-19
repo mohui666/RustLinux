@@ -4,11 +4,11 @@
 use super::*;
 use core::fmt;
 
-fn comm(t: &Task) -> &str {
+pub(crate) fn comm(t: &Task) -> &str {
     let name = label(t);
     &name[..name.floor_char_boundary(15.min(name.len()))]
 }
-fn tty(channel: usize) -> usize {
+pub(crate) fn tty(channel: usize) -> usize {
     match channel {
         0..=7 => 0x401 + channel,
         8..=9 => 0x440 + channel - 8,
@@ -41,14 +41,10 @@ impl Kernel<'_> {
             }
             2 => self.task_status(task, pages, threads, out),
             4 => {
-                let [resident, swapped, shared] = pages;
+                let [resident, _, shared, virtual_size] = pages;
                 let [code, end, _, _] = task.space.proc_layout();
                 let text = end.saturating_sub(code).div_ceil(PAGE);
-                writeln!(
-                    out,
-                    "{} {resident} {shared} {text} 0 0 0",
-                    resident + swapped
-                )
+                writeln!(out, "{} {resident} {shared} {text} 0 0 0", virtual_size)
             }
             _ => Err(fmt::Error),
         }
@@ -56,7 +52,7 @@ impl Kernel<'_> {
     fn task_status(
         &self,
         t: &Task,
-        [resident, swapped, _]: [usize; 3],
+        [resident, swapped, _, virtual_size]: [usize; 4],
         threads: usize,
         out: &mut Text,
     ) -> fmt::Result {
@@ -108,7 +104,7 @@ impl Kernel<'_> {
         writeln!(
             out,
             "VmSize:\t{} kB\nVmRSS:\t{} kB\nVmSwap:\t{} kB",
-            (resident + swapped) * kb,
+            virtual_size * kb,
             resident * kb,
             swapped * kb
         )?;
@@ -135,7 +131,7 @@ impl Kernel<'_> {
     fn task_stat(
         &self,
         t: &Task,
-        [resident, swapped, _]: [usize; 3],
+        [resident, _, _, virtual_size]: [usize; 4],
         threads: usize,
         [user, system]: [usize; 2],
         out: &mut Text,
@@ -176,7 +172,7 @@ impl Kernel<'_> {
         write!(
             out,
             " {} {resident} {} {code} {end} 0 0 0",
-            (resident + swapped) * PAGE,
+            virtual_size * PAGE,
             t.limits[5][0]
         )?;
         // 31..34 are the low 31 bits; full masks are in status.

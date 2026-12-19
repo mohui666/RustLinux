@@ -106,6 +106,14 @@ impl Kernel<'_> {
         let space = &self.tasks[i].space;
         let dst = space.bounds(dest, new)?;
         space.reserve(&mut self.mem, dest, new)?;
+        let tail_attrs = space.attributes(src.end - 1);
+        if let Err(error) = space.reserve_attributes(&mut self.mem, dst.clone(), |page| {
+            let source = (src.start + page - dst.start).min(src.end - 1);
+            space.attributes(source) != 0
+        }) {
+            space.prune_range(&mut self.mem, dst);
+            return Err(error);
+        }
         let mut staged = [0usize; COUNT];
         if !lazy {
             for j in 0..growth {
@@ -127,6 +135,7 @@ impl Kernel<'_> {
                         for frame in &staged[..j] {
                             self.mem.release(*frame);
                         }
+                        space.trim_attributes(&mut self.mem, dst.clone());
                         space.prune_range(&mut self.mem, dst);
                         self.reap_mappings()?;
                         return Err(e);
@@ -137,15 +146,17 @@ impl Kernel<'_> {
         if dest != addr {
             for (old_idx, new_idx) in src.clone().zip(dst.clone()) {
                 let p = space.pte(old_idx);
+                space.set_attributes(new_idx, space.attributes(old_idx));
                 if alias && secret::marked(p) {
                     let (slot, _) = self.mem.secret_backing(p);
                     self.mem.hold_secret(slot, 1);
                 } else if alias {
                     *self.mem.count(p & ADDR) += 1;
                 } else if leave {
-                    let flags = p & (USER | WRITE | NX | MAPPED | OMIT | WIPE | numa::TAG);
+                    let flags = p & (USER | WRITE | NX | MAPPED | pkeys::MASK);
                     space.set_pte(old_idx, flags | ZERO | if p & COW != 0 { WRITE } else { 0 });
                 } else {
+                    space.set_attributes(old_idx, 0);
                     space.set_pte(old_idx, 0);
                 }
                 self.mem.unmap(space.pte(new_idx));
@@ -155,8 +166,7 @@ impl Kernel<'_> {
                 space.remove_pages(&mut self.mem, src.start + dst.len()..src.end);
             }
         }
-        let flags = tail
-            & (USER | WRITE | NX | MAPPED | SHARED | READ_ONLY | OMIT | WIPE | LOCKED | numa::TAG)
+        let flags = tail & (USER | WRITE | NX | MAPPED | SHARED | READ_ONLY | LOCKED | pkeys::MASK)
             | if tail & COW != 0 { WRITE } else { 0 };
         for (j, idx) in (dst.start + src.len()..dst.end).enumerate() {
             self.mem.unmap(space.pte(idx));
@@ -169,9 +179,12 @@ impl Kernel<'_> {
                 } else {
                     staged[j] | VALID
                 };
+            space.set_attributes(idx, tail_attrs);
             space.set_pte(idx, p);
         }
+        space.trim_attributes(&mut self.mem, dst);
         if !alias && !leave && addr != dest {
+            space.trim_attributes(&mut self.mem, src.clone());
             space.prune_range(&mut self.mem, src);
         }
         if dest != addr {

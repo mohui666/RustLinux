@@ -254,8 +254,6 @@ impl Kernel<'_> {
             }
         };
         let index = self.file(fd)?;
-        self.files.names[index] = name;
-        self.files.opened_by[index] = self.tasks[self.current].id;
         if !new && flags & TRUNC != 0 {
             self.notify_file(index, IN_MODIFY);
         }

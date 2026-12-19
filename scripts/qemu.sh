@@ -43,7 +43,7 @@ fi
 if [[ ${RUSTLINUX_DISPLAY:-none} != none || ${RUSTLINUX_FRAMEBUFFER:-0} == 1 ]]; then
     set -- -device bochs-display,addr=2 -device virtio-tablet-pci,disable-legacy=on,addr=0xc "$@"
 fi
-exec "$qemu" -machine q35,i8042=off,pic=off,pit=off -accel tcg -cpu qemu64 -m 512M -smp 1 -vga none \
+exec "$qemu" -machine q35,i8042=off,pic=off,pit=off -accel tcg -cpu max -m 512M -smp 1 -vga none \
     -drive if=pflash,format=raw,unit=0,readonly=on,file="$code" \
     -drive if=pflash,format=raw,unit=1,snapshot=on,file="$vars" \
     -display "${RUSTLINUX_DISPLAY:-none}" -serial none -monitor none -no-reboot \

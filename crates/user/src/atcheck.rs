@@ -244,6 +244,12 @@ fn startup_data(process: usize) -> Result<()> {
             6 if value == PAGE => found |= 1,
             9 if (USER_BASE..USER_END).contains(&value) => found |= 2,
             17 if value == HZ => found |= 4,
+            26 if value & 2 == 2 => found |= 64,
+            51 if value >= 440 + core::arch::x86_64::__cpuid_count(0xd, 0).ebx as usize + 4
+                && value.is_multiple_of(16) =>
+            {
+                found |= 32
+            }
             31 if (USER_BASE..USER_END).contains(&value) => found |= 8,
             33 if value.is_multiple_of(PAGE) && (USER_BASE + PAGE..USER_END).contains(&value) => {
                 // SAFETY: AT_SYSINFO_EHDR is the immutable ELF header
@@ -256,7 +262,7 @@ fn startup_data(process: usize) -> Result<()> {
             _ => {}
         }
     }
-    check!(found == 31);
+    check!(found == 127);
     check!(syscall(PERSONALITY, usize::MAX, 0, 0) == 0);
     check!(syscall(PERSONALITY, 8, 0, 0) == EINVAL);
     // Execute this inode again with a replacement argv and environment.

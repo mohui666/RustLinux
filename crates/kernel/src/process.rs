@@ -18,6 +18,13 @@ const PRIORITY: u16 = 20;
 const ADDR_NO_RANDOMIZE: u32 = 0x0004_0000;
 
 impl Task {
+    pub fn pkru(&self) -> u32 {
+        self.fpu.pkru()
+    }
+    pub fn set_pkru(&mut self, value: u32) {
+        self.fpu.set_pkru(value);
+        self.space.update_pkru(value);
+    }
     pub fn set_personality(&mut self, value: u32) -> Result<usize> {
         let old = self.personality;
         match value {
@@ -59,6 +66,8 @@ pub struct Task {
     pub id: crate::system::Credentials,
     pub cpu: crate::debug::Cpu,
     pub perf: crate::io::PerfStats,
+    pub fork_no_exec: bool,
+    pub superpriv: bool,
     pub uffd: Option<crate::io::PendingFault>,
     pub trace: crate::debug::Trace,
     pub session: usize,
@@ -80,6 +89,7 @@ pub struct Task {
     pub clear_tid: usize,
     pub delay: Option<crate::time::Delay>,
     pub batch: Option<crate::net::Batch>,
+    pub socket_wait: Option<(crate::net::Socket, usize)>,
     pub uring_wait: Option<(usize, usize)>,
     pub nondumpable: bool,
     pub subreaper: bool,
@@ -340,6 +350,7 @@ impl Kernel<'_> {
                 self.current = next;
             }
             let i = self.current;
+            self.tasks[i].space.activate_pkru(self.tasks[i].pkru());
             self.tasks[i].perf.scheduled();
             self.tasks[i].uffd = None;
             if self.mem.free_pages() < 120 {
@@ -366,8 +377,11 @@ impl Kernel<'_> {
             let system_tick = crate::timer::pending();
             arch::activate(&task.cpu);
             task.perf.enter_user();
-            task.fpu.run(&mut task.frame, task.space.root());
+            let bases = task.fpu.run(&mut task.frame, task.space.root());
+            task.cpu.fs_base = bases.fs;
+            task.cpu.gs_base = bases.gs;
             task.perf.enter_kernel();
+            task.space.activate_pkru(task.pkru());
             match task.frame.vector {
                 32 => {
                     crate::timer::ack();
@@ -383,7 +397,12 @@ impl Kernel<'_> {
                 arch::SYSCALL_VECTOR => {
                     task.trace.original = task.frame.rax;
                     if self.permit_syscall()? {
+                        crate::system::caps::take_grant();
                         self.dispatch();
+                        let used = crate::system::caps::take_grant();
+                        if used && self.tasks[i].alive() {
+                            self.tasks[i].superpriv = true;
+                        }
                     } else {
                         self.tasks[i].discard_restart();
                     }
@@ -398,6 +417,10 @@ impl Kernel<'_> {
                 }
                 14 => {
                     let address = arch::fault_address();
+                    if task.frame.error & 32 != 0 {
+                        task.fault_signal(11, address);
+                        continue;
+                    }
                     if self.handle_secret_fault(i, address) || self.handle_uffd_fault(i, address) {
                         continue;
                     }
@@ -588,6 +611,7 @@ impl Kernel<'_> {
         t.clear_tid = 0;
         t.delay = None;
         t.batch = None;
+        t.socket_wait = None;
         t.uring_wait = None;
         t.cpu = crate::debug::Cpu::default();
         if t.trace.attached {
@@ -617,6 +641,7 @@ impl Kernel<'_> {
         space.library = t.space.library;
         core::mem::replace(&mut t.space, space).destroy(&mut self.mem);
         t.frame = frame;
+        t.fork_no_exec = false;
         t.name.fill(0);
         let name = path.rsplit('/').next().unwrap_or("");
         let count = name.floor_char_boundary(t.name.len().min(name.len()));
@@ -675,6 +700,8 @@ impl Kernel<'_> {
             task.start_ticks = old.start_ticks;
             task.leader = old.leader;
             task.exit_signal = old.exit_signal;
+            task.superpriv |= old.superpriv;
+            task.perf.collect_faults(&old.perf);
             task.ticks += old.ticks;
             task.system_ticks += old.system_ticks;
             task.child_ticks += old.child_ticks;
@@ -705,6 +732,7 @@ impl Kernel<'_> {
         self.release_futexes(i);
         self.release_screen(i);
         self.flush_maps()?;
+        self.account_exit(i, status);
         if self.tasks[i].pid == 1
             && !self
                 .tasks
@@ -766,6 +794,8 @@ impl Kernel<'_> {
             self.record_pidfd_exit(tid, status);
             let retired = core::mem::take(&mut self.tasks[i]);
             let head = &mut self.tasks[leader];
+            head.superpriv |= retired.superpriv;
+            head.perf.collect_faults(&retired.perf);
             head.ticks += retired.ticks;
             head.system_ticks += retired.system_ticks;
             head.child_ticks += retired.child_ticks;
