@@ -75,6 +75,15 @@ impl Kernel<'_> {
         if growth > 0 && tail & LOCKED != 0 {
             self.can_lock(growth, 0..0)?;
         }
+        let secret = if growth != 0 && secret::marked(tail) {
+            let (slot, offset) = self.mem.secret_backing(tail);
+            if offset + (growth + 1) * PAGE > secret::CAPACITY {
+                return Err(EOVERFLOW);
+            }
+            Some((slot, offset))
+        } else {
+            None
+        };
         let backing = if tail & VALID != 0 {
             self.mem
                 .mapped_file(tail & ADDR)
@@ -89,7 +98,7 @@ impl Kernel<'_> {
         {
             return Err(EPERM);
         }
-        let lazy = tail & (SHARED | LOCKED) == 0 && backing.is_none();
+        let lazy = secret.is_some() || tail & (SHARED | LOCKED) == 0 && backing.is_none();
         if !lazy && growth > COUNT {
             return Err(ENOMEM);
         }
@@ -128,7 +137,10 @@ impl Kernel<'_> {
         if dest != addr {
             for (old_idx, new_idx) in src.clone().zip(dst.clone()) {
                 let p = space.pte(old_idx);
-                if alias {
+                if alias && secret::marked(p) {
+                    let (slot, _) = self.mem.secret_backing(p);
+                    self.mem.hold_secret(slot, 1);
+                } else if alias {
                     *self.mem.count(p & ADDR) += 1;
                 } else if leave {
                     let flags = p & (USER | WRITE | NX | MAPPED | OMIT | WIPE | numa::TAG);
@@ -148,7 +160,15 @@ impl Kernel<'_> {
             | if tail & COW != 0 { WRITE } else { 0 };
         for (j, idx) in (dst.start + src.len()..dst.end).enumerate() {
             self.mem.unmap(space.pte(idx));
-            let p = flags | if lazy { ZERO } else { staged[j] | VALID };
+            let p = flags
+                | if let Some((slot, offset)) = secret {
+                    self.mem.hold_secret(slot, 1);
+                    secret::placeholder(slot, offset + (j + 1) * PAGE)
+                } else if lazy {
+                    ZERO
+                } else {
+                    staged[j] | VALID
+                };
             space.set_pte(idx, p);
         }
         if !alias && !leave && addr != dest {

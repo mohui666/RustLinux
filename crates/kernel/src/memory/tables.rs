@@ -171,7 +171,7 @@ impl Space {
                 let p = entry(pt, j);
                 if p & VALID != 0 {
                     counters[0] += 1;
-                    if mem.references(p & ADDR) > 1 {
+                    if secret::marked(p) || mem.references(p & ADDR) > 1 {
                         counters[2] += 1;
                     }
                 } else if p & SWAPPED != 0 {
@@ -229,6 +229,12 @@ impl Space {
             for j in 0..SLOTS {
                 let mut pte = entry(pt, j);
                 if pte == 0 || pte & OMIT != 0 {
+                    continue;
+                }
+                if secret::marked(pte) {
+                    let (slot, _) = mem.secret_backing(pte);
+                    mem.hold_secret(slot, 1);
+                    set(dest, j, pte & !LOCKED);
                     continue;
                 }
                 if pte & (ZERO | WIPE) != 0 {

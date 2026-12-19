@@ -19,7 +19,7 @@ check:
 	./scripts/check-readme
 	./scripts/check-mainline
 	cargo fmt --all -- --check
-	rustfmt --check --edition 2024 crates/kernel/boot/uefi.rs crates/user/linux/probe.rs
+	rustfmt --check --edition 2024 crates/kernel/boot/uefi.rs crates/kernel/src/vdso/lib.rs crates/user/linux/probe.rs
 	cargo clippy --locked --all-targets -- -D warnings
 	cargo clippy --locked --release --target x86_64-unknown-none -p kernel -p user -- -D warnings
 	cargo test --locked -p shared -p tools

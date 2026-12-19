@@ -3,7 +3,7 @@ use user::{net::*, *};
 fn expect(ok: bool) -> Result<()> {
     if ok { Ok(()) } else { Err(EIO) }
 }
-fn name(op: usize, fd: usize) -> Result<[u8; 16]> {
+pub(crate) fn name(op: usize, fd: usize) -> Result<[u8; 16]> {
     let mut a = [0; 16];
     let mut len = 16i32;
     call(op, &[fd, a.as_mut_ptr() as usize, (&raw mut len) as usize])?;

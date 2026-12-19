@@ -2,10 +2,11 @@ mod at;
 mod cache;
 mod descriptors;
 mod events;
-pub(crate) use events::inotify;
+pub(crate) use events::{PerfStats, inotify};
 mod landlock;
 mod locks;
 mod process_vm;
+mod secret;
 use descriptors::View;
 mod transfer;
 mod vector;
@@ -51,6 +52,7 @@ enum Kind {
     Socket(crate::net::Socket),
     FsContext(at::Context),
     Ruleset(u8),
+    Secret(usize),
     Event,
 }
 #[derive(Clone, Copy, Default)]
@@ -87,7 +89,8 @@ pub struct Files {
     pipes: [Pipe; PIPES],
     locks: locks::Locks,
     rules: landlock::Rules,
-    may_truncate: [bool; FILES],
+    open_rights: [landlock::OpenRights; FILES],
+    unix_domains: [u64; FILES],
     events: events::Events,
 }
 impl Files {
@@ -102,7 +105,8 @@ impl Files {
             events: events::Events::new(),
             locks: locks::Locks::new(),
             rules: landlock::Rules::new(),
-            may_truncate: [true; FILES],
+            open_rights: [landlock::OpenRights::default(); FILES],
+            unix_domains: [0; FILES],
         };
         files.views[0].users = 1;
         files.views[0].fds[..3].copy_from_slice(&[Some(0), Some(1), Some(1)]);
@@ -175,12 +179,12 @@ impl Kernel<'_> {
         let idx = self.files.available()?;
         let i = self.current;
         let path_only = flags & O_PATH != 0;
-        let may_truncate = self.landlock_open(n, name, flags, new)?;
         if !path_only && flags & 3 == 3 {
             return Err(EINVAL);
         }
         let m = self.fs.meta(n)?;
         let kind = m.mode & 0xf000;
+        let open_rights = self.landlock_open(n, name, flags, new, kind)?;
         if !path_only && matches!(kind, CHAR | BLK) && self.fs.options(n).nodev() {
             return Err(EACCES);
         }
@@ -241,7 +245,7 @@ impl Kernel<'_> {
             Kind::Disk(n)
         };
         self.files.advice[idx] = cache::Advice::default();
-        self.files.may_truncate[idx] = may_truncate;
+        self.files.open_rights[idx] = open_rights;
         self.files.table[idx] = File {
             kind,
             flags: if path_only {
@@ -293,6 +297,7 @@ impl Kernel<'_> {
             self.notify_file(idx, mask);
             self.release_uring(idx);
             self.release_fanotify(idx);
+            self.release_perf(idx);
             self.files.events.close(idx);
             self.files.names[idx] = crate::vfs::Name::EMPTY;
             match kind {
@@ -305,6 +310,7 @@ impl Kernel<'_> {
                         self.reap_detached();
                     }
                 }
+                Kind::Secret(slot) => self.mem.put_secret(slot),
                 Kind::Reader(p) => self.files.pipes[p].reader = false,
                 Kind::Writer(p) => self.files.pipes[p].writer = false,
                 Kind::Socket(s) => {
@@ -498,7 +504,7 @@ impl Kernel<'_> {
         task.space.check_write(&mut self.mem, addr, len)?;
         let n = match f.kind {
             Kind::FsContext(_) => return Err(ENODATA),
-            Kind::Ruleset(_) => return Err(EINVAL),
+            Kind::Ruleset(_) | Kind::Secret(_) => return Err(EINVAL),
             Kind::Console | Kind::Terminal(_, _) => {
                 let channel = f.kind.channel();
                 let tty = &mut self.terminals[channel];
@@ -601,7 +607,7 @@ impl Kernel<'_> {
         let buf = &mut data[..count.min(CHUNK)];
         task.space.read(addr, buf)?;
         let written = match f.kind {
-            Kind::FsContext(_) | Kind::Ruleset(_) => return Err(EINVAL),
+            Kind::FsContext(_) | Kind::Ruleset(_) | Kind::Secret(_) => return Err(EINVAL),
             Kind::Device(n, d) => {
                 let size = match self.fs.meta(n)?.mode & 0xf000 {
                     BLK if d == MEDIA => return Err(EROFS),
@@ -738,6 +744,42 @@ impl Kernel<'_> {
     }
     pub fn ioctl(&mut self, fd: usize, req: usize, ptr: usize) -> Result<usize> {
         let idx = self.file(fd)?;
+        let file = self.files.table[idx];
+        if file.flags & O_PATH != 0 {
+            return Err(EBADF);
+        }
+        let req = req as u32 as usize;
+        if matches!(file.kind, Kind::Device(..) | Kind::Terminal(..)) {
+            self.files.open_rights[idx].ioctl(req)?;
+        }
+        match req {
+            // FIONCLEX/FIOCLEX change the descriptor. FIONBIO changes
+            // the shared open description and is visible through dup.
+            0x5450 | 0x5451 => return self.fcntl(fd, 2, req & 1),
+            0x5421 => {
+                let mut value = [0u8; 4];
+                self.tasks[self.current].space.read(ptr, &mut value)?;
+                let flags = if i32::from_le_bytes(value) == 0 {
+                    file.flags & !NONBLOCK
+                } else {
+                    file.flags | NONBLOCK
+                };
+                return self.fcntl(fd, 4, flags);
+            }
+            2 if matches!(
+                file.kind,
+                Kind::Disk(_) | Kind::Device(..) | Kind::Terminal(..)
+            ) =>
+            {
+                self.tasks[self.current].space.write(
+                    &mut self.mem,
+                    ptr,
+                    &(BLOCK as i32).to_le_bytes(),
+                )?;
+                return Ok(0);
+            }
+            _ => {}
+        }
         if let Kind::Disk(node) = self.files.table[idx].kind {
             return self.attr_ioctl(idx, node, req, ptr);
         }
@@ -757,6 +799,11 @@ impl Kernel<'_> {
         tty.control(&mut self.tasks[self.current].space, &mut self.mem, req, ptr)
     }
     fn stat_data(&self, n: Option<u16>, fd: usize) -> Result<(Stat, Option<u32>)> {
+        if n.is_none()
+            && let Some(slot) = self.secret_file(fd)?
+        {
+            return Ok((self.mem.secret_stat(slot), None));
+        }
         if n.is_none()
             && let Some(stat) = self.files.events.queue_stat(self.file(fd)?)
         {
@@ -874,6 +921,9 @@ impl Kernel<'_> {
         }
     }
     pub fn file_op(&mut self, op: usize, fd: usize, b: usize, c: usize) -> Result<usize> {
+        if let Some(slot) = self.secret_file(fd)? {
+            return self.secret_op(slot, op, b);
+        }
         let (n, flags) = self.disk_fd(fd)?;
         if flags & O_PATH != 0 && !matches!(op, FCHDIR | FSTATFS) {
             return Err(EBADF);
@@ -895,9 +945,7 @@ impl Kernel<'_> {
                     return Err(EINVAL);
                 }
                 let idx = self.file(fd)?;
-                if !self.files.may_truncate[idx] {
-                    return Err(EACCES);
-                }
+                self.files.open_rights[idx].truncate()?;
                 return self.change_size(n, b, Some(self.files.names[idx]));
             }
             FCHMOD | FCHOWN => {
@@ -1096,6 +1144,7 @@ impl Kernel<'_> {
     pub fn install_socket(&mut self, s: crate::net::Socket) -> Result<usize> {
         let fd = self.free_fd()?;
         let idx = self.files.available()?;
+        self.files.unix_domains[idx] = self.tasks[self.current].landlock;
         self.files.table[idx] = File {
             kind: Kind::Socket(s),
             flags: RDWR,

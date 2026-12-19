@@ -41,7 +41,9 @@ impl Kernel<'_> {
                 if pipe.reader { output } else { output | ERR }
             }
             Kind::FsContext(_) => 0,
-            Kind::Disk(_) | Kind::Device(_, _) | Kind::Ruleset(_) => READABLE | WRITABLE,
+            Kind::Disk(_) | Kind::Device(_, _) | Kind::Ruleset(_) | Kind::Secret(_) => {
+                READABLE | WRITABLE
+            }
             Kind::Console | Kind::Terminal(_, _) => {
                 let ch = file.kind.channel();
                 let tty = &self.terminals[ch];

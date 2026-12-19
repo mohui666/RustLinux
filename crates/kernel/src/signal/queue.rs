@@ -692,7 +692,7 @@ impl Kernel<'_> {
                     .iter()
                     .any(|u| *u == t.id.uid || *u == t.id.saved_uid)
                 || (sig == 18 && t.session == session);
-            if !allowed || (t.tgid == 1 && sig == 9) {
+            if !allowed || !self.landlock_signal(t) || (t.tgid == 1 && sig == 9) {
                 if result.is_err() {
                     result = Err(EPERM);
                 }

@@ -44,6 +44,7 @@ impl State {
 pub struct Task {
     pub id: crate::system::Credentials,
     pub cpu: crate::debug::Cpu,
+    pub perf: crate::io::PerfStats,
     pub trace: crate::debug::Trace,
     pub session: usize,
     pub leader: bool,
@@ -136,6 +137,7 @@ pub fn boot() -> Result<()> {
     let (fs, device) = disk::load()?;
     let mut mem = Memory::new();
     mem.swap.start()?;
+    mem.init_vdso()?;
     let executable = fs.lookup(ROOT, "/bin/sh")?;
     let mut entropy = crate::entropy::Source::open()?;
     let start = elf::Startup {
@@ -143,6 +145,7 @@ pub fn boot() -> Result<()> {
         stack_limit: crate::system::initial_limits()[3][0],
         id: crate::system::Credentials::default(),
         random: entropy.seed()?,
+        vdso_seed: u32::from_le_bytes(entropy.seed()?.as_chunks::<4>().0[0]),
     };
     let fs = crate::vfs::Vfs::new(fs, device, entropy.seed()?)?;
     let init = elf::Program::parse(&fs, executable, 0, false)?;
@@ -211,6 +214,7 @@ pub fn boot() -> Result<()> {
         kernel.fs.root_dev
     );
     let _ = kernel.net.report(&mut kernel.machine);
+    kernel.publish_clock();
     kernel.run()
 }
 
@@ -250,6 +254,9 @@ impl Kernel<'_> {
         self.page_in_for(self.current, va)
     }
     pub(crate) fn page_in_for(&mut self, i: usize, va: usize) -> Result<()> {
+        self.load_page(i, va).map(|_| ())
+    }
+    fn load_page(&mut self, i: usize, va: usize) -> Result<bool> {
         let library = self.tasks[i].space.is_library(va);
         let source = |t: &Task| if library { t.space.library } else { t.exe };
         let exe = source(&self.tasks[i]);
@@ -279,6 +286,7 @@ impl Kernel<'_> {
             .filter(|t| t.state == State::Ready)
             .count();
         self.machine.tick(self.ticks, runnable);
+        self.publish_clock();
         self.net.poll(self.ticks);
         self.poll_tty()?;
         self.process_timers();
@@ -297,7 +305,11 @@ impl Kernel<'_> {
     fn run(&mut self) -> Result<()> {
         loop {
             if self.should_pick() {
-                let Some(next) = self.pick() else {
+                let chosen = self.pick();
+                if chosen != Some(self.current) {
+                    self.tasks[self.current].perf.switched_out();
+                }
+                let Some(next) = chosen else {
                     arch::idle();
                     self.idle_ticks += 1;
                     self.tick()?;
@@ -306,6 +318,7 @@ impl Kernel<'_> {
                 self.current = next;
             }
             let i = self.current;
+            self.tasks[i].perf.scheduled();
             if self.mem.free_pages() < 120 {
                 for j in 1..=SLOTS {
                     if self.tasks[(i + j) % SLOTS]
@@ -329,7 +342,9 @@ impl Kernel<'_> {
             // accumulated during kernel work, not during user execution.
             let system_tick = crate::timer::pending();
             arch::activate(&task.cpu);
+            task.perf.enter_user();
             task.fpu.run(&mut task.frame, task.space.root());
+            task.perf.enter_kernel();
             match task.frame.vector {
                 32 => {
                     crate::timer::ack();
@@ -357,13 +372,19 @@ impl Kernel<'_> {
                     task.post(5);
                 }
                 14 => {
+                    if self.handle_secret_fault(i, arch::fault_address()) {
+                        continue;
+                    }
+                    let task = &mut self.tasks[i];
                     if task
                         .space
                         .fault(&mut self.mem, arch::fault_address(), task.frame.error)
                         .is_err()
                     {
                         let missing = task.space.missing.take();
-                        if missing.is_none_or(|va| self.page_in(va).is_err()) {
+                        if let Some(major) = missing.and_then(|va| self.load_page(i, va).ok()) {
+                            self.tasks[i].perf.fault(major);
+                        } else {
                             if cfg!(feature = "trace") {
                                 let t = &self.tasks[i];
                                 arch::log(format_args!(
@@ -376,6 +397,8 @@ impl Kernel<'_> {
                             }
                             self.tasks[i].fault_signal(11, arch::fault_address());
                         }
+                    } else {
+                        task.perf.fault(false);
                     }
                 }
                 trap => {
@@ -482,6 +505,7 @@ impl Kernel<'_> {
             path,
             id,
             random: self.entropy.seed()?,
+            vdso_seed: seed(8),
         };
         if !self.tasks[i].trace.attached && !self.tasks[i].no_new_privs && !options.nosuid() {
             if m.mode & 0o4000 != 0 {
@@ -545,6 +569,9 @@ impl Kernel<'_> {
         let name = path.rsplit('/').next().unwrap_or("");
         let count = name.floor_char_boundary(t.name.len().min(name.len()));
         t.name[..count].copy_from_slice(&name.as_bytes()[..count]);
+        if t.nondumpable {
+            self.retire_perf(i);
+        }
         // Release old image references before close-on-exec and retiring
         // mappings. If another kind of reference remains, its last release
         // owns reclamation. An unlinked inode must only be freed once.
@@ -642,6 +669,7 @@ impl Kernel<'_> {
             arch::serial_write(b"sync complete | power off\n");
             arch::poweroff();
         }
+        self.retire_perf(i);
         self.cancel_uring_task(i);
         self.release_aio(i);
         self.release_files(i)?;

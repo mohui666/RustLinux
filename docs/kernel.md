@@ -16,6 +16,8 @@ RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进�
 
 [程序加载器](../crates/kernel/src/elf.rs) 识别原生 x86-64 的 ET_EXEC 和位置无关的 ET_DYN。用户栈按 16 字节对齐，启动参数包括 argc、argv、envp 和[辅助向量](https://man7.org/linux/man-pages/man3/getauxval.3.html)。PIE 和解释器使用独立随机装载地址。存在 PT_INTERP 时，先用进程的根目录、工作目录和执行权限解析解释器，再在新的地址空间里装载两个映像。初始 RIP 指向解释器，AT_ENTRY 保留主程序入口，AT_BASE 传递解释器基址。装载错误不替换旧进程。动态依赖库的查找、重定位由用户态加载器完成。默认根盘不附带 Linux 发行版的动态库。
 
+[vDSO](../crates/kernel/src/vdso/lib.rs) 由 Rust 工具链构建，ELF 头地址经 AT_SYSINFO_EHDR 传给用户程序。exec 随机选择相邻的只读时钟页和只读可执行代码页，fork 继承映射。两帧由所有进程共用。按 [x86-64 约定](https://man7.org/linux/man-pages/man7/vdso.7.html) 导出带版本的时间和 CPU 查询符号。墙上时钟、粗粒度单调时间和当前单核拓扑可在用户态读取。高精度单调时钟与 CPU 时间仍使用系统调用。
+
 [分派器](../crates/kernel/src/syscall.rs) 采用 [Linux 6.18 的 x86-64 编号](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/arch/x86/entry/syscalls/syscall_64.tbl?h=linux-6.18.y)。映射、文件元数据、套接字和 `select` 使用原生寄存器和长整型布局。RustLinux 专用服务位于 `0x10000` 起的独立范围。未知调用返回 `ENOSYS`。
 
 [回归程序](../crates/tools/src/bin/smoke.rs) 合并三次启动的结果，核对 `NATIVE_CALLS` 里的每个调用号是否成功执行。暂停与挂起等待信号时，按约定返回 EINTR 也计入。io_cancel 成功受理取消时返回 EINPROGRESS，测试还会读回对应完成事件并核对结果。它只统计走过的路径。信号、资源限制、调试接口、文件系统和进程模型仍有语义差异。以下各节记录实际能力和限制。
@@ -27,11 +29,12 @@ RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进�
 - [I/O 优先级](../crates/kernel/src/system/ioprio.rs) 可以按线程、进程组和用户设置与查询。普通 fork 复制优先级，CLONE_IO 可共享已分配的上下文。io_uring 中等待管道读写的请求按提交时的优先级排队，同级保持提交顺序。同步磁盘访问还没有分级调度。
 - [单核调度](../crates/kernel/src/system/sched.rs) 按策略和优先级选择就绪线程，区分 FIFO、RR、普通、批处理和空闲任务。支持设置调度参数、查询 CPU 亲和性和在派生时重置策略。[实时时钟](../crates/kernel/src/system/clock.rs) 的调整独立于单调时钟。[CPU 和实时运行时间限制](../crates/kernel/src/signal/resource.rs) 分别处理软限信号和硬限终止。定时中断仍按 100 Hz 产生。
 - [权限](../crates/kernel/src/system/caps.rs) 区分实际、有效、保存和文件系统身份，按线程维护有效、许可、可继承、边界和环境能力集。文件访问、调度、时钟、模块与网络按操作检查能力。exec 处理 setuid、setgid 和 no_new_privs。暂不支持文件能力和用户命名空间。
-- [Landlock](../crates/kernel/src/io/landlock.rs) 支持文件系统 ABI 3。规则按目录和文件授权，逐层收紧。子任务和执行新程序后保留限制。跨目录移动需有 REFER 权限，不能扩大有效权限。打开时记录后续 ftruncate 权限。进程跟踪受沙箱层级约束。
+- [Landlock](../crates/kernel/src/io/landlock.rs) 支持 ABI 6。文件与目录权限、设备 ioctl、TCP 绑定及连接端口按层收紧。可以限制信号和抽象 Unix 套接字的跨域访问。子任务和执行新程序后保留限制。跨目录移动需有 REFER 权限，不能扩大有效权限。打开时记录后续 ftruncate 权限。进程跟踪受沙箱层级约束。
 - [seccomp](../crates/kernel/src/process/seccomp.rs) 在系统调用分派前执行严格模式或经验证的经典 BPF 过滤器。新策略需要 no_new_privs 或管理能力，可同步到同组线程，在 fork 和 exec 后保留。全机使用固定的 64 个过滤器槽和 4096 条指令空间。用户通知监听器和 ptrace 过滤事件尚未实现。
 - [信号](../crates/kernel/src/signal.rs) 使用 64 位掩码、进程和线程待处理队列、备用栈及原生信号帧，保存通用与浮点寄存器。进程定时器按线程组累计，定向投递仍使用线程 ID。[POSIX 定时器](../crates/kernel/src/signal/posix.rs) 支持绝对和相对到期时间、线程投递和超限计数。[调试接口](../crates/kernel/src/debug.rs) 面向受控子进程，并处理长模式下的权限和描述符操作。
 - [可重启序列](../crates/kernel/src/system/rseq.rs) 通过辅助向量公布注册区大小和对齐要求。抢占切换及信号投递会检查临界区并按注册的中止地址恢复执行。内存屏障按当前单核执行环境实现。
 - [futex](../crates/kernel/src/futex.rs) 支持等待、位集、批量唤醒、重排队、向量等待和线程退出时清理普通 robust list。共享映射按物理页代次和偏移识别锁，私有映射使用页表根和虚拟地址。实现依赖单核内核态串行执行，优先级继承锁暂未提供。
+- [软件性能事件](../crates/kernel/src/io/events/perf.rs) 允许观察调用线程的运行时间、上下文切换和缺页。计时区分用户态与内核态。支持分组读数、启停和复位。目标退出后读数冻结。暂不支持硬件计数、采样环、跨进程采集和子任务自动继承。
 - [fanotify](../crates/kernel/src/io/events/fanotify.rs) 提供需要管理能力的通知组。可标记文件、目录与直接子项，合并打开、读取、写入和关闭事件。队列保留目标引用，接收时重新验证访问权限并交付描述符。支持忽略掩码、清空标记和队列溢出通知。尚无权限仲裁、按文件句柄报告或挂载级标记。
 - [Linux AIO](../crates/kernel/src/io/events/aio.rs) 使用映射到进程的完成环。定位读写、向量 I/O 和同步操作可在提交时完成。POLL 持有原始打开文件的引用，等待就绪或取消后写入完成环并按需通知 eventfd。允许应用直接消费完成项，支持带超时和临时信号掩码的等待。当前最多 16 个上下文、128 个等待就绪的请求，未实现独立磁盘工作线程或按 I/O 优先级调度。
 - [io_uring](../crates/kernel/src/io/events/uring.rs) 在用户进程映射提交队列、完成队列和请求项。注册文件引用打开的文件对象，描述符编号复用不会改变请求目标。可查询操作支持情况，支持 eventfd 通知。普通文件操作在提交线程内执行。管道读写在等待期间保留文件引用和向量快照，支持按次指定非阻塞、关闭及退出取消。等待就绪和超时的请求可以延迟完成。当前最多 8 个环，未提供 SQPOLL 线程。
@@ -42,6 +45,8 @@ RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进�
 ## 内存和磁盘
 
 [四级页表](../crates/kernel/src/memory/tables.rs) 在 x86-64 的低半规范地址空间内按需分配，页长 4 KiB。用户地址从 64 KiB 开始，32 至 48 MiB 留给内核入口、代码和栈，用户栈的顶部在 `0x7fff_ff00_0000`。主线程栈预留 8 MiB 虚拟空间，只有初始参数和后续实际访问的页占用物理内存。栈软限制约束新页分配。物理页池共 128 MiB。遍历时跳过空目录，解除显式映射后回收空表。fork 共享只读页，第一次私有写入触发复制。[显式映射](../crates/kernel/src/memory/mapping.rs) 支持匿名与文件页、共享和私有映射、保护变更及解除映射。匿名私有映射默认在首次访问时分配物理页。每次映射最多 4 GiB，共享页和文件页在建立映射时填充。私有文件映射保留文件来源直到最后一页解除，以便丢弃修改后重读。支持[驻留查询、锁页、密封和访问建议](../crates/kernel/src/memory/mapping/control.rs)，以及[调整大小、移动和共享别名](../crates/kernel/src/memory/mapping/remap.rs)。专用交换盘共 8 MiB，第一个槽位保存位图及签名。
+
+[memfd_secret](../crates/kernel/src/memory/secret.rs) 提供不可执行、按需分配的共享映射。首次访问时检查文件边界和锁页限额，移除对应的内核直接映射。系统调用不能将这些页用作输入或输出缓冲区。关闭描述符后已有映射仍然有效，最后一个引用消失后恢复映射并清零页面。
 
 [内存策略](../crates/kernel/src/memory/mapping/numa.rs) 区分线程默认策略和映射范围的策略。当前只有节点 0，move_pages 可以查询页面驻留情况。mbind 和 set_mempolicy_home_node 更新映射策略，暂不迁移页面。每个地址空间最多保留三种不同的非默认映射策略。标签跟随写时复制、换页和重映射，进程共享地址空间时也共享相应标签。
 

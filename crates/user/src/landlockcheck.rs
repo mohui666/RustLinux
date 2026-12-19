@@ -13,6 +13,7 @@ const READ_DIR: u64 = 8;
 const REMOVE_FILE: u64 = 1 << 5;
 const MAKE_REG: u64 = 1 << 8;
 const REFER: u64 = 1 << 13;
+const IOCTL_DEV: u64 = 1 << 15;
 
 macro_rules! check {
     ($ok:expr) => {
@@ -32,11 +33,13 @@ fn create(mask: u64) -> Result<usize> {
     ))
 }
 fn grant(set: usize, fd: usize, allowed: u64) -> Result<usize> {
-    let rule = [allowed, fd as u64];
+    add(set, 1, [allowed, fd as u64])
+}
+fn add(set: usize, kind: usize, rule: [u64; 2]) -> Result<usize> {
     cvt(syscall5(
         LANDLOCK_ADD_RULE,
         set,
-        1,
+        kind,
         rule.as_ptr() as usize,
         0,
         0,
@@ -52,8 +55,120 @@ pub fn after_exec() -> Result<()> {
     close(open("/proc/self/status", RDONLY)?)
 }
 
-fn sandbox(set: usize, dir: usize, file: usize) -> Result<()> {
+fn ports() -> Result<()> {
+    use user::net::*;
+    let local = [127, 0, 0, 1];
+    let server = socket(AF_INET, STREAM, 6)?;
+    bind(server, &ipv4(local, 0))?;
+    listen(server, 1)?;
+    let target = crate::netcheck::name(GETSOCKNAME, server)?;
+    let port = u16::from_be_bytes([target[2], target[3]]);
+    let attr = [0u64, 3, 4, 1];
+    let ptr = attr.as_ptr() as usize;
+    check!(
+        syscall(LANDLOCK_CREATE_RULESET, ptr, 32, 0) == E2BIG
+            && syscall(LANDLOCK_CREATE_RULESET, ptr, 24, 0) == EINVAL
+    );
+    let set = cvt(syscall(LANDLOCK_CREATE_RULESET, ptr, 16, 0))?;
+    check!(add(set, 2, [1, 65536]) == Err(EINVAL) && add(set, 2, [0, 0]) == Err(ENOMSG));
+    add(set, 2, [1, 0])?;
+    add(set, 2, [2, u64::from(port)])?;
     restrict(set)?;
+    close(set)?;
+    let client = socket(AF_INET, STREAM, 0)?;
+    check!(bind(client, &target) == Err(EACCES));
+    bind(client, &[0; 16])?;
+    let denied = ipv4(local, port ^ 1);
+    check!(connect(client, &denied) == Err(EACCES));
+    connect(client, &target)?;
+    close(accept(server)?)?;
+    close(client)?;
+    close(server)?;
+    let udp = socket(AF_INET, DGRAM, 0)?;
+    bind(udp, &target)?;
+    connect(udp, &denied)?;
+    close(udp)
+}
+
+fn scopes() -> Result<()> {
+    use user::net::*;
+    let outside = b"\x01\0\0old";
+    let inside = b"\x01\0\0new";
+    let datagram = socket(AF_UNIX, DGRAM, 0)?;
+    bind(datagram, outside)?;
+    let prior = socket(AF_UNIX, DGRAM, 0)?;
+    connect(prior, outside)?;
+    let parent = cvt(syscall(GETPPID, 0, 0, 0))?;
+    cvt(syscall(KILL, parent, 0, 0))?;
+    let attr = [0u64, 0, 3];
+    let scope = cvt(syscall(
+        LANDLOCK_CREATE_RULESET,
+        attr.as_ptr() as usize,
+        24,
+        0,
+    ))?;
+    // CLONE_FILES leaves the listener in this table after its creator
+    // exits. Installing the same ruleset again must form a distinct domain.
+    let creator = cvt(syscall(CLONE, 0x400 | 17, 0, 0))?;
+    if creator == 0 {
+        restrict(scope)?;
+        let server = socket(AF_UNIX, STREAM, 0)?;
+        bind(server, outside)?;
+        listen(server, 1)?;
+        exit(server + 8);
+    }
+    let status = wait(creator, 0)?.1;
+    check!(status & 255 == 0 && status >= 8 << 8);
+    let server = (status as usize >> 8) - 8;
+    restrict(scope)?;
+    close(scope)?;
+    let own = cvt(syscall(GETPID, 0, 0, 0))?;
+    check!(syscall(KILL, parent, 0, 0) == EPERM && syscall(KILL, own, 0, 0) == 0);
+    let client = socket(AF_UNIX, STREAM, 0)?;
+    let later = socket(AF_UNIX, DGRAM, 0)?;
+    check!(connect(client, outside) == Err(EPERM) && connect(later, outside) == Err(EPERM));
+    check!(send(prior, b"ok")? == 2);
+    let local = socket(AF_UNIX, STREAM, 0)?;
+    bind(local, inside)?;
+    listen(local, 1)?;
+    connect(client, inside)?;
+    close(accept(local)?)?;
+    for fd in [server, datagram, prior, later, client, local] {
+        close(fd)?;
+    }
+    Ok(())
+}
+
+fn devices(old: usize) -> Result<()> {
+    let blocked = open("/dev/tty0", 0o400)?;
+    let allowed = open("/dev/tty1", 0o400)?;
+    let block = open("/dev/ram", RDONLY)?;
+    let mut size = 0u64;
+    let ptr = (&raw mut size) as usize;
+    check!(syscall(IOCTL, old, 0x5413, ptr) == 0 && syscall(IOCTL, allowed, 0x5413, ptr) == 0);
+    check!(
+        syscall(IOCTL, blocked, 0x5413, ptr) == EACCES
+            && syscall(IOCTL, block, 0x541b, ptr) == EACCES
+    );
+    cvt(syscall(IOCTL, blocked, 0x5451, 0))?;
+    check!(syscall(FCNTL, blocked, 1, 0) == 1);
+    for fd in [old, blocked, allowed, block] {
+        close(fd)?;
+    }
+    Ok(())
+}
+
+fn sandbox(set: usize, dir: usize, file: usize) -> Result<()> {
+    use user::net::*;
+    ports()?;
+    scopes()?;
+    let tty = open("/dev/tty0", 0o400)?;
+    restrict(set)?;
+    devices(tty)?;
+    let unix = socket(AF_UNIX, STREAM, 0)?;
+    check!(bind(unix, b"\x01\0/tmp/.llsock\0") == Err(EACCES));
+    bind(unix, b"\x01\0\0llsock")?;
+    close(unix)?;
     grant(set, file, READ_FILE)?;
     close(set)?;
     check!(syscall(UMOUNT, p(c"/proc"), 0, 0) == EPERM);
@@ -102,9 +217,9 @@ fn sandbox(set: usize, dir: usize, file: usize) -> Result<()> {
 }
 
 pub fn run() -> Result<()> {
-    check!(syscall(LANDLOCK_CREATE_RULESET, 0, 0, 1) == 3);
-    check!(create(0) == Err(ENOMSG) && create(1 << 15) == Err(EINVAL));
-    let set = create(0x7fff)?;
+    check!(syscall(LANDLOCK_CREATE_RULESET, 0, 0, 1) == 6);
+    check!(create(0) == Err(ENOMSG) && create(1 << 16) == Err(EINVAL));
+    let set = create(0xffff)?;
     check!(syscall(FCNTL, set, 1, 0) == 1 && grant(set, set, READ_FILE) == Err(EBADFD));
     path_call(MKDIR, ROOM, 0o755)?;
     let dir = open(ROOM, O_PATH)?;
@@ -121,6 +236,8 @@ pub fn run() -> Result<()> {
     for (path, rights) in [
         ("/tmp", MAKE_REG | REFER | REMOVE_FILE),
         ("/proc", READ_FILE),
+        ("/dev", READ_FILE),
+        ("/dev/tty1", IOCTL_DEV),
         ("/bin/kerneltest", READ_FILE | EXEC),
     ] {
         let fd = open(path, O_PATH)?;

@@ -13,6 +13,7 @@ pub struct Startup<'a> {
     pub path: &'a str,
     pub id: crate::system::Credentials,
     pub random: [u8; 16],
+    pub vdso_seed: u32,
 }
 
 const BYTES: usize = 120 * 1024;
@@ -139,6 +140,7 @@ impl Args {
             (27, 28), // AT_RSEQ_FEATURE_SIZE
             (28, 32), // AT_RSEQ_ALIGN
             (31, filename),
+            (33, space.map_vdso(mem, start.vdso_seed)?), // AT_SYSINFO_EHDR
             (0, 0),
         ];
         let stack = (data - (self.total + 3 + 2 * aux.len()) * 8) & !15;

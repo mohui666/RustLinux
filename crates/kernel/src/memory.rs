@@ -4,7 +4,9 @@
 mod mapping;
 mod maps;
 mod origin;
+mod secret;
 mod tables;
+mod vdso;
 use core::ptr;
 use shared::abi::*;
 pub use tables::user_range;
@@ -41,6 +43,8 @@ pub enum Access {
 pub struct Memory {
     cache: mapping::Cache,
     origins: origin::Origins,
+    secrets: secret::Secrets,
+    vdso: [usize; 2],
     refs: [u16; COUNT],
     generation: [u32; COUNT],
     pub copies: usize,
@@ -53,6 +57,8 @@ impl Memory {
         Self {
             cache: mapping::Cache::new(),
             origins: origin::Origins::new(),
+            secrets: secret::Secrets::new(),
+            vdso: [0; 2],
             refs: [0; COUNT],
             generation: [0; COUNT],
             copies: 0,
@@ -99,7 +105,10 @@ impl Memory {
         }
     }
     fn unmap(&mut self, pte: usize) {
-        if pte & SWAPPED != 0 {
+        if secret::marked(pte) {
+            let (slot, _) = self.secret_backing(pte);
+            self.put_secret(slot);
+        } else if pte & SWAPPED != 0 {
             self.swap.release((pte & ADDR) / PAGE);
         } else if pte & VALID != 0 {
             self.release(pte & ADDR);
@@ -136,7 +145,8 @@ fn entry(table: usize, i: usize) -> usize {
 }
 fn set(table: usize, i: usize, value: usize) {
     debug_assert!(i < 512);
-    // SAFETY: the kernel runs on its own CR3, this table is not active.
+    // SAFETY: callers own the live table, use an in-page index, and
+    // invalidate translations after changing any active direct-map leaf.
     unsafe {
         (table as *mut usize).add(i).write_volatile(value);
     }
@@ -311,6 +321,7 @@ impl Space {
         let p = self.pte(self.index(va).ok()?);
         (p & VALID != 0 && p & (WRITE | PRIVATE) == 0).then_some(p)
     }
+    /// Report whether the missing page required storage I/O.
     pub fn page_in(
         &mut self,
         mem: &mut Memory,
@@ -318,7 +329,7 @@ impl Space {
         fs: &crate::vfs::Vfs<'_>,
         n: u16,
         shared: Option<usize>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let va = va / PAGE * PAGE;
         let i = self.index(va)?;
         let p = self.pte(i);
@@ -329,7 +340,7 @@ impl Space {
                 return Err(e);
             }
             self.set_pte(i, (p & !(ADDR | SWAPPED)) | VALID | frame);
-            return Ok(());
+            return Ok(true);
         }
         if !self.is_library(va) || self.pte(i) != 0 {
             return Err(EFAULT);
@@ -345,9 +356,14 @@ impl Space {
             self.set_pte(i, mem.alloc()? | VALID | USER | COW);
             self.initialize(va, &buf)?;
         }
-        Ok(())
+        Ok(shared.is_none())
     }
     fn demand(&self, va: usize, pte: usize) -> Result<()> {
+        // All software user copies, including ptrace and process_vm_*,
+        // require a kernel mapping. Secret frames have none.
+        if secret::marked(pte) {
+            return Err(EFAULT);
+        }
         if pte & ZERO != 0 && (STACK..self.stack_floor).contains(&va) {
             return Err(EFAULT);
         }
@@ -419,7 +435,7 @@ impl Space {
         if p == 0 && self.zero(addr) {
             return Ok((self.root, addr));
         }
-        if p & USER == 0 || p & (VALID | SWAPPED | ZERO) == 0 {
+        if secret::marked(p) || p & USER == 0 || p & (VALID | SWAPPED | ZERO) == 0 {
             return Err(EFAULT);
         }
         if !private && p & mapping::SHARED != 0 {

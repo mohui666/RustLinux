@@ -46,8 +46,11 @@ impl Image {
 enum Source<'a> {
     Anonymous,
     File(u16, &'a Name),
+    Secret(u64),
     Heap,
     Stack,
+    Vvar,
+    Vdso,
 }
 struct Region<'a> {
     start: usize,
@@ -101,10 +104,10 @@ impl<'a> Listing<'a, '_> {
                 's'
             },
         ];
-        let (dev, ino) = if let Source::File(node, _) = r.source {
-            (self.kernel.fs.dev(node), crate::vfs::inode(node))
-        } else {
-            (0, 0)
+        let (dev, ino) = match r.source {
+            Source::File(node, _) => (self.kernel.fs.dev(node), u64::from(crate::vfs::inode(node))),
+            Source::Secret(ino) => (secret::DEV, ino),
+            _ => (0, 0),
         };
         write!(
             self,
@@ -126,8 +129,11 @@ impl<'a> Listing<'a, '_> {
                 let len = self.kernel.display_name(node, name, &mut data).unwrap_or(0);
                 core::str::from_utf8(&data[..len]).unwrap_or("")
             }
+            Source::Secret(_) => "/secretmem (deleted)",
             Source::Heap => "[heap]",
             Source::Stack => "[stack]",
+            Source::Vvar => "[vvar]",
+            Source::Vdso => "[vdso]",
             Source::Anonymous => "",
         };
         if !path.is_empty() {
@@ -146,7 +152,7 @@ impl<'a> Listing<'a, '_> {
             && prev.end == r.start
             && prev.source == r.source
             && prev.flags == r.flags
-            && (!matches!(r.source, Source::File(..))
+            && (!matches!(r.source, Source::File(..) | Source::Secret(_))
                 || prev.offset + (prev.end - prev.start) == r.offset)
         {
             prev.end = r.end;
@@ -182,7 +188,7 @@ impl Space {
         for (base, pt) in self.leaves() {
             for j in 0..512 {
                 let pte = entry(pt, j);
-                if pte & (VALID | SWAPPED | ZERO) == 0 {
+                if pte & (VALID | SWAPPED | ZERO) == 0 && !secret::marked(pte) {
                     continue;
                 }
                 let start = (base + j) * PAGE;
@@ -196,7 +202,10 @@ impl Space {
                     })?;
                 }
                 cursor = cursor.max(start + PAGE);
-                let (source, offset) = if pte & mapping::MAPPED != 0 {
+                let (source, offset) = if secret::marked(pte) {
+                    let (slot, offset) = mem.secret_backing(pte);
+                    (Source::Secret(mem.secret_stat(slot).ino), offset)
+                } else if pte & mapping::MAPPED != 0 {
                     if pte & VALID != 0
                         && let Some((node, offset, name)) = mem.mapped_file(pte & ADDR)
                     {
@@ -204,6 +213,10 @@ impl Space {
                     } else {
                         (Source::Anonymous, 0)
                     }
+                } else if pte & ADDR == mem.vdso[0] {
+                    (Source::Vvar, 0)
+                } else if pte & ADDR == mem.vdso[1] {
+                    (Source::Vdso, 0)
                 } else if (STACK..USER_END).contains(&start) {
                     (Source::Stack, 0)
                 } else if (self.heap..heap_end).contains(&start) {

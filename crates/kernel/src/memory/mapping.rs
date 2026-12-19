@@ -277,7 +277,7 @@ impl Space {
         let end = self.index(last).map_err(|_| EINVAL)? + 1;
         Ok(start..end)
     }
-    fn gap(&self, hint: usize, len: usize, fixed: bool) -> Result<usize> {
+    pub(super) fn gap(&self, hint: usize, len: usize, fixed: bool) -> Result<usize> {
         let low = self.brk.next_multiple_of(PAGE);
         let high = STACK - PAGE;
         if len == 0 || len > MAX_SPAN || len > high.saturating_sub(low) {
@@ -408,7 +408,10 @@ impl Space {
             if p & SEALED != 0 {
                 return Err(EPERM);
             }
-            if p & (VALID | SWAPPED | ZERO) == 0 {
+            if secret::marked(p) && prot & 4 != 0 {
+                return Err(EACCES);
+            }
+            if p & (VALID | SWAPPED | ZERO) == 0 && !secret::marked(p) {
                 return Err(ENOMEM);
             }
             // COW copies retain file provenance. Consult the current mount
@@ -482,6 +485,54 @@ impl Kernel<'_> {
         self.reap_detached();
         Ok(())
     }
+    fn map_secret(
+        &mut self,
+        slot: usize,
+        addr: usize,
+        [_, len, prot, flags, _, offset]: [usize; 6],
+    ) -> Result<usize> {
+        if flags & 15 == 2 {
+            return Err(EINVAL);
+        }
+        if prot & 4 != 0 {
+            return Err(EPERM);
+        }
+        if offset + len > secret::CAPACITY {
+            return Err(EOVERFLOW);
+        }
+        let task = &self.tasks[self.current];
+        let range = task.space.bounds(addr, len)?;
+        let locked = flags & MAP_LOCKED != 0 || task.space.lock_future;
+        if locked {
+            self.can_lock(range.len(), range.clone())?;
+        }
+        let populate = flags & POPULATE != 0
+            || locked && (!task.space.lock_onfault || flags & MAP_LOCKED != 0);
+        let fixed = flags & (FIXED | NOREPLACE) != 0;
+        if fixed {
+            self.flush_maps()?;
+        }
+        let task = &self.tasks[self.current];
+        let space = &task.space;
+        space.reserve(&mut self.mem, addr, len)?;
+        self.mem.hold_secret(slot, range.len());
+        for (j, idx) in range.enumerate() {
+            let p = secret::placeholder(slot, offset + j * PAGE) | if locked { LOCKED } else { 0 };
+            let mut p = space.permissions(&self.mem, p, prot);
+            // MAP_POPULATE is best effort. A missing or over-limit page
+            // still faults normally when first accessed by user mode.
+            if populate && prot != 0 {
+                p = self.mem.populate_secret(p, task.limits[8][0]).unwrap_or(p);
+            }
+            let old = space.pte(idx);
+            space.set_pte(idx, p);
+            self.mem.unmap(old);
+        }
+        if fixed {
+            self.reap_mappings()?;
+        }
+        Ok(addr)
+    }
     pub fn mapping(&mut self, op: usize, args: [usize; 6]) -> Result<usize> {
         let [a, b, c, ..] = args;
         let i = self.current;
@@ -547,6 +598,11 @@ impl Kernel<'_> {
         } else {
             space.gap(hint / PAGE * PAGE, len, false)?
         };
+        if flags & ANON == 0
+            && let Some(slot) = self.secret_file(fd)?
+        {
+            return self.map_secret(slot, addr, args);
+        }
         let uring = if flags & ANON == 0 {
             self.uring_pages(fd, offset, len, shared)?
         } else {

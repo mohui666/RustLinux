@@ -250,7 +250,7 @@ impl Kernel<'_> {
         } else if flags & ADDRESS != 0 {
             // Unlike move_pages, a node lookup faults in an absent page.
             let p = space.mapped_entry(addr)?;
-            if p != 0 && p & USER == 0 {
+            if secret::marked(p) || p != 0 && p & USER == 0 {
                 return Err(EFAULT);
             }
             if p & VALID == 0 {

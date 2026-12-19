@@ -277,15 +277,19 @@ fn stat(req: &[u64; 5], buf: &mut [u8]) -> Result<usize> {
         0,
     ))
 }
-fn word(buf: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap())
+fn word(buf: &[u8], offset: usize) -> Result<u32> {
+    Ok(u32::from_le_bytes(
+        *buf.get(offset..).and_then(|s| s.first_chunk()).ok_or(EIO)?,
+    ))
 }
-fn wide(buf: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(buf[offset..offset + 8].try_into().unwrap())
+fn wide(buf: &[u8], offset: usize) -> Result<u64> {
+    Ok(u64::from_le_bytes(
+        *buf.get(offset..).and_then(|s| s.first_chunk()).ok_or(EIO)?,
+    ))
 }
 fn value(buf: &[u8], offset: usize) -> Result<&[u8]> {
-    let start = 512 + word(buf, offset) as usize;
-    let data = buf.get(start..word(buf, 0) as usize).ok_or(EIO)?;
+    let start = 512 + word(buf, offset)? as usize;
+    let data = buf.get(start..word(buf, 0)? as usize).ok_or(EIO)?;
     CStr::from_bytes_until_nul(data)
         .map(CStr::to_bytes)
         .map_err(|_| EIO)
@@ -310,17 +314,17 @@ fn mount_queries(old: u64, ram: u64) -> Result<()> {
     let mut buf = [0u8; 768];
     check!(stat(&req, &mut buf[..512]) == Err(EOVERFLOW));
     check!(stat(&req, &mut buf)? == 0);
-    check!(wide(&buf, 8) == 0x127f && wide(&buf, 144) & 0x127f == 0x127f);
-    check!(word(&buf, 16) == 1 && word(&buf, 20) == 1 && wide(&buf, 24) == 0xef53);
-    check!(wide(&buf, 40) == ram && wide(&buf, 48) == root);
-    check!(u64::from(word(&buf, 56)) == old && word(&buf, 60) == 1);
+    check!(wide(&buf, 8)? == 0x127f && wide(&buf, 144)? & 0x127f == 0x127f);
+    check!(word(&buf, 16)? == 1 && word(&buf, 20)? == 1 && wide(&buf, 24)? == 0xef53);
+    check!(wide(&buf, 40)? == ram && wide(&buf, 48)? == root);
+    check!(u64::from(word(&buf, 56)?) == old && word(&buf, 60)? == 1);
     check!(value(&buf, 36)? == b"ext2" && value(&buf, 104)? == b"/");
     check!(value(&buf, 108)? == POINT.to_bytes() && value(&buf, 124)? == DEVICE.to_bytes());
-    let ns = wide(&buf, 112);
+    let ns = wide(&buf, 112)?;
     check!(ns != 0);
     req = [32, proc, 3, ns, 0];
-    check!(stat(&req, &mut buf[..40])? == 0 && word(&buf, 0) == 40);
-    check!(wide(&buf, 24) == 0x9fa0 && word(&buf, 32) & 1 == 1);
+    check!(stat(&req, &mut buf[..40])? == 0 && word(&buf, 0)? == 40);
+    check!(wide(&buf, 24)? == 0x9fa0 && word(&buf, 32)? & 1 == 1);
     req[3] = ns + 1;
     check!(stat(&req, &mut buf) == Err(ENOENT));
     req = [40, ram, 0, 0, 1];

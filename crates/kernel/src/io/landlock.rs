@@ -1,8 +1,11 @@
-//! Landlock filesystem ABI 3. Rules grant rights within one layer; all
+//! Landlock ABI 6. Rules grant rights within one layer; all
 //! installed layers must independently allow the operation. Open descriptions
 //! own mutable rulesets, while restrict_self installs an immutable snapshot.
+mod device;
+mod ports;
 use super::*;
 use crate::vfs::{Name, memfd};
+pub(super) use device::OpenRights;
 use shared::fs::LINK_MODE;
 
 const EXEC: u16 = 1;
@@ -20,8 +23,11 @@ const MAKE_BLOCK: u16 = 1 << 11;
 const MAKE_SYM: u16 = 1 << 12;
 const REFER: u16 = 1 << 13;
 const RESIZE: u16 = 1 << 14;
-const VALID: u64 = (1 << 15) - 1;
-const FILE_RIGHTS: u16 = EXEC | WRITE_FILE | READ_FILE | RESIZE;
+const IOCTL_DEV: u16 = 1 << 15;
+const VALID: u16 = u16::MAX;
+const FILE_RIGHTS: u16 = EXEC | WRITE_FILE | READ_FILE | RESIZE | IOCTL_DEV;
+const ABSTRACT_UNIX: u8 = 1;
+const SIGNAL_SCOPE: u8 = 2;
 const MAX_LAYERS: u32 = 16;
 const SETS: usize = u64::BITS as usize;
 const RULES: usize = 32;
@@ -42,6 +48,9 @@ impl Rule {
 #[derive(Clone, Copy, Default)]
 struct Set {
     handled: u16,
+    net: u16,
+    scoped: u8,
+    ports: [ports::Port; RULES],
     entries: [Rule; RULES],
 }
 pub(super) struct Rules([Set; SETS]);
@@ -100,12 +109,22 @@ impl Kernel<'_> {
     // live open descriptions. A layer stays live until its last task exits.
     fn landlock_slot(&self) -> Result<usize> {
         let mut busy = 0u64;
-        for task in self.tasks.iter().filter(|t| t.alive()) {
+        for task in self.tasks.iter().filter(|t| t.state != State::Free) {
             busy |= task.landlock;
         }
-        for file in self.files.table.iter().filter(|f| f.refs != 0) {
-            if let Kind::Ruleset(slot) = file.kind {
-                busy |= 1u64 << slot;
+        for (index, file) in self
+            .files
+            .table
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.refs != 0)
+        {
+            match file.kind {
+                Kind::Ruleset(slot) => busy |= 1u64 << slot,
+                // The creating task may exit while a child or registered
+                // file still owns the original Unix socket description.
+                Kind::Socket(crate::net::Socket::Unix(_)) => busy |= self.files.unix_domains[index],
+                _ => {}
             }
         }
         slots(!busy).next().ok_or(ENOMEM)
@@ -132,7 +151,7 @@ impl Kernel<'_> {
     fn landlock_create(&mut self, ptr: usize, len: usize, flags: u32) -> Result<usize> {
         if flags != 0 {
             return if flags == 1 && ptr == 0 && len == 0 {
-                Ok(3)
+                Ok(6)
             } else {
                 Err(EINVAL)
             };
@@ -149,14 +168,20 @@ impl Kernel<'_> {
         let t = &self.tasks[self.current];
         let mut bytes = [0; PAGE];
         t.space.read(ptr, &mut bytes[..len])?;
-        if bytes[8..len].iter().any(|&b| b != 0) {
+        if len > 24 && bytes[24..len].iter().any(|&b| b != 0) {
             return Err(E2BIG);
         }
-        let handled = u64::from_le_bytes(bytes.as_chunks::<8>().0[0]);
-        if handled == 0 {
+        let words = bytes.as_chunks::<8>().0;
+        let handled = u64::from_le_bytes(words[0]);
+        let net = u64::from_le_bytes(words[1]);
+        let scoped = u64::from_le_bytes(words[2]);
+        if handled | net | scoped == 0 {
             return Err(ENOMSG);
         }
-        if handled & !VALID != 0 {
+        if handled & !u64::from(VALID) != 0
+            || net & !ports::VALID_NET != 0
+            || scoped & !u64::from(ABSTRACT_UNIX | SIGNAL_SCOPE) != 0
+        {
             return Err(EINVAL);
         }
         let fd = self.free_fd()?;
@@ -164,6 +189,8 @@ impl Kernel<'_> {
         let slot = self.landlock_slot()?;
         self.files.rules.0[slot] = Set {
             handled: handled as u16,
+            net: net as u16,
+            scoped: scoped as u8,
             ..Set::default()
         };
         self.files.table[index] = File {
@@ -229,10 +256,11 @@ impl Kernel<'_> {
                     return Err(EINVAL);
                 }
                 let slot = self.landlock_set(a)?;
-                if b as u32 != 1 {
-                    return Err(EINVAL);
+                match b as u32 {
+                    1 => self.landlock_add(slot, c),
+                    2 => self.landlock_add_port(slot, c),
+                    _ => Err(EINVAL),
                 }
-                self.landlock_add(slot, c)
             }
             LANDLOCK_RESTRICT_SELF => {
                 let task = &self.tasks[self.current];
@@ -269,8 +297,12 @@ impl Kernel<'_> {
             return Ok(missing);
         }
         for slot in slots(pending) {
-            // REFER is denied by default even when omitted from handled_access_fs.
-            missing[slot] = (self.files.rules.0[slot].handled | REFER) & rights;
+            // Filesystem layers implicitly deny REFER. A network-only
+            // layer has no effect on paths or changes to the mount tree.
+            let handled = self.files.rules.0[slot].handled;
+            if handled != 0 {
+                missing[slot] = (handled | REFER) & rights;
+            }
             if missing[slot] == 0 {
                 pending &= !(1u64 << slot);
             }
@@ -318,8 +350,36 @@ impl Kernel<'_> {
         Ok(())
     }
 
+    // Each install creates a unique immutable layer. The target must
+    // share every ancestor layer which scoped this particular action.
+    fn landlock_scoped(&self, target: u64, scope: u8) -> bool {
+        slots(self.tasks[self.current].landlock & !target)
+            .any(|i| self.files.rules.0[i].scoped & scope != 0)
+    }
+
+    pub(crate) fn landlock_signal(&self, target: &crate::process::Task) -> bool {
+        self.tasks[self.current].tgid == target.tgid
+            || !self.landlock_scoped(target.landlock, SIGNAL_SCOPE)
+    }
+
+    pub(crate) fn landlock_unix_peer(&self, peer: rustnet::Handle) -> Result<()> {
+        if !self.landlock_scoped(0, ABSTRACT_UNIX) {
+            return Ok(());
+        }
+        let receiver = self
+            .files
+            .table
+            .iter()
+            .position(|f| f.refs != 0 && f.kind == Kind::Socket(crate::net::Socket::Unix(peer)))
+            .ok_or(ECONNREFUSED)?;
+        if self.landlock_scoped(self.files.unix_domains[receiver], ABSTRACT_UNIX) {
+            return Err(EPERM);
+        }
+        Ok(())
+    }
+
     pub(crate) fn landlock_mount(&self) -> Result<()> {
-        if self.tasks[self.current].landlock != 0 {
+        if slots(self.tasks[self.current].landlock).any(|i| self.files.rules.0[i].handled != 0) {
             Err(EPERM)
         } else {
             Ok(())
@@ -328,41 +388,6 @@ impl Kernel<'_> {
     pub(crate) fn landlock_exec(&self, node: u16, name: &Name) -> Result<()> {
         self.landlock_access(node, Some(linked_parent(name)), EXEC | READ_FILE)
     }
-    // The authority to ftruncate is fixed at open time. A later layer
-    // affects path-based operations and newly opened descriptions only.
-    pub(super) fn landlock_open(
-        &self,
-        node: u16,
-        name: &Name,
-        flags: usize,
-        new: bool,
-    ) -> Result<bool> {
-        if self.tasks[self.current].landlock == 0 || flags & O_PATH != 0 || memfd(node) {
-            return Ok(true);
-        }
-        if self.fs.is_dir(node)? {
-            self.landlock_access(node, None, READ_DIR)?;
-            return Ok(false);
-        }
-        let parent = if new {
-            name.parent
-        } else {
-            linked_parent(name)
-        };
-        let mut required = open_rights(flags);
-        if !new && flags & TRUNC != 0 {
-            required |= RESIZE;
-        }
-        let denied = self
-            .landlock_denied(node, Some(parent), required | RESIZE)?
-            .into_iter()
-            .fold(0, |a, b| a | b);
-        if denied & required != 0 {
-            return Err(EACCES);
-        }
-        Ok(denied & RESIZE == 0)
-    }
-
     pub(super) fn landlock_resize(&self, node: u16, name: &Name) -> Result<()> {
         self.landlock_access(node, Some(linked_parent(name)), RESIZE)
     }
@@ -382,10 +407,10 @@ impl Kernel<'_> {
         if src == dst {
             return Ok(());
         }
-        let old = self.landlock_denied(src, None, VALID as u16)?;
-        let new = self.landlock_denied(dst, None, VALID as u16)?;
+        let old = self.landlock_denied(src, None, VALID)?;
+        let new = self.landlock_denied(dst, None, VALID)?;
         let scope = if self.fs.is_dir(node)? {
-            VALID as u16
+            VALID
         } else {
             FILE_RIGHTS
         };

@@ -337,6 +337,7 @@ pub fn run() -> Result<()> {
         fanotifycheck,
         landlockcheck,
         iopriocheck,
+        perfcheck,
         nativecheck,
     );
     print!("ok  kernel checks complete\n");

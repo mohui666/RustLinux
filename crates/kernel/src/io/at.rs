@@ -21,7 +21,7 @@ const STATX_MNT_ID: u32 = 0x1000;
 const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
 const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
 const NOCTTY: usize = 0o400;
-const LARGEFILE: usize = 0o100000;
+pub(super) const LARGEFILE: usize = 0o100000;
 const SYNC_FLAGS: usize = 0o4010000;
 const PATH_FLAGS: usize = O_PATH | DIRECTORY | CLOEXEC | NOFOLLOW;
 const TMPFILE_BIT: usize = TMPFILE & !DIRECTORY;
@@ -282,6 +282,7 @@ impl Kernel<'_> {
             Kind::Socket(_) => write!(out, "socket:[{}]", index + 1),
             Kind::FsContext(_) => out.write_str("anon_inode:[fscontext]"),
             Kind::Ruleset(_) => out.write_str("anon_inode:[landlock-ruleset]"),
+            Kind::Secret(_) => out.write_str("/secretmem (deleted)"),
             Kind::Event => self.files.events.proc_event_link(index, out),
             Kind::Console => {
                 let tty = self.resolve("/dev/tty0")?;

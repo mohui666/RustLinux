@@ -7,11 +7,13 @@ mod fanotify;
 mod fdinfo;
 pub(crate) mod inotify;
 mod mqueue;
+mod perf;
 mod pidfd;
 mod ready;
 mod uring;
 use super::*;
 use epoll::Interests;
+pub(crate) use perf::Stats as PerfStats;
 use ready::{IN, OUT};
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
@@ -26,6 +28,7 @@ enum Event {
     Inotify(usize),
     Uring(usize),
     Queue(usize),
+    Perf(usize),
     Pid(usize, Option<i32>),
     Signal { mask: u64 },
     Epoll { cursor: usize },
@@ -39,6 +42,7 @@ pub(super) struct Events {
     fans: fanotify::Fans,
     monitors: inotify::Monitors,
     queues: mqueue::Queues,
+    perf: perf::Counters,
 }
 
 impl Events {
@@ -51,6 +55,7 @@ impl Events {
             fans: fanotify::Fans::new(),
             monitors: inotify::Monitors::new(),
             queues: mqueue::Queues::new(),
+            perf: perf::Counters::new(),
         }
     }
     fn proc_name(&self, index: usize) -> Option<&'static str> {
@@ -61,6 +66,7 @@ impl Events {
             Event::Inotify(_) => "inotify",
             Event::Uring(_) => "[io_uring]",
             Event::Queue(_) => return None,
+            Event::Perf(_) => "[perf_event]",
             Event::Pid(..) => "[pidfd]",
             Event::Signal { .. } => "[signalfd]",
             Event::Epoll { .. } => "[eventpoll]",
@@ -135,6 +141,7 @@ impl Kernel<'_> {
     pub fn event_call(&mut self, op: usize, args: [usize; 6]) -> Result<usize> {
         let [a, b, c, d, ..] = args;
         match op {
+            PERF_EVENT_OPEN => self.perf_open(args),
             PIDFD_OPEN | PIDFD_GETFD | PIDFD_SEND_SIGNAL => self.pidfd_call(op, args),
             MQ_OPEN | MQ_UNLINK | MQ_TIMEDSEND | MQ_TIMEDRECEIVE | MQ_NOTIFY | MQ_GETSETATTR => {
                 self.mq_call(op, args)
@@ -305,6 +312,9 @@ impl Kernel<'_> {
         count: usize,
         op: usize,
     ) -> Result<usize> {
+        if let Some(Event::Perf(slot)) = self.files.events.objects[index] {
+            return self.perf_read(slot, addr, count, op);
+        }
         if let Some(Event::Queue(slot)) = self.files.events.objects[index] {
             return self.mq_status(slot, index, addr, count, op);
         }
@@ -413,6 +423,7 @@ impl Kernel<'_> {
             Event::Inotify(slot) => Ok(self.files.events.monitors.ready(slot)),
             Event::Uring(slot) => Ok(self.files.events.uring.ready(slot)),
             Event::Queue(slot) => Ok(self.files.events.queues.ready(slot)),
+            Event::Perf(slot) => Ok(self.files.events.perf.ready(slot)),
             Event::Pid(pid, _) => Ok(self.pidfd_ready(pid)),
         }
     }

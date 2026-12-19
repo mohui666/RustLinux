@@ -245,10 +245,18 @@ fn startup_data(process: usize) -> Result<()> {
             9 if (USER_BASE..USER_END).contains(&value) => found |= 2,
             17 if value == HZ => found |= 4,
             31 if (USER_BASE..USER_END).contains(&value) => found |= 8,
+            33 if value.is_multiple_of(PAGE) && (USER_BASE + PAGE..USER_END).contains(&value) => {
+                // SAFETY: AT_SYSINFO_EHDR is the immutable ELF header
+                // installed by the loader in this process at exec.
+                let hdr = unsafe { core::slice::from_raw_parts(value as *const u8, 20) };
+                check!(&hdr[..6] == b"\x7fELF\x02\x01" && hdr[16..] == [3, 0, 62, 0]);
+                check!(syscall(MPROTECT, value - PAGE, 2 * PAGE, 3) == EPERM);
+                found |= 16;
+            }
             _ => {}
         }
     }
-    check!(found == 15);
+    check!(found == 31);
     // Execute this inode again with a replacement argv and environment.
     let pid = fork()?;
     if pid == 0 {
@@ -337,6 +345,9 @@ fn proc_files(dir: usize, file: usize, ino: u64) -> Result<()> {
     let total = first + read(maps, &mut out[first..])?;
     let text = core::str::from_utf8(&out[..total]).map_err(|_| EIO)?;
     check!(first == 13 && text.contains("[stack]") && text.contains("r-xp"));
+    for (name, perm) in [("[vvar]", "r--p"), ("[vdso]", "r-xp")] {
+        check!(text.lines().any(|s| s.ends_with(name) && s.contains(perm)));
+    }
     check!(text.as_bytes().windows(exe.len()).any(|s| s == exe));
     check!(text.contains("---p"));
     let mapped = text

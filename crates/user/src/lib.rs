@@ -213,6 +213,7 @@ static ENV: core::sync::atomic::AtomicPtr<*const u8> =
 /// # Safety
 /// The supplied vector and each entry must be null-terminated, immutable
 /// and live until exec or exit, as guaranteed by the initial ELF stack.
+// SAFETY: the startup code supplies the kernel-owned layout described above.
 pub unsafe fn set_env(ptr: *const *const u8) {
     ENV.store(ptr.cast_mut(), core::sync::atomic::Ordering::Release);
 }

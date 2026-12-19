@@ -29,6 +29,7 @@ mod nativecheck;
 mod netcheck;
 mod numacheck;
 mod pathcheck;
+mod perfcheck;
 mod pidfdcheck;
 mod prctlcheck;
 mod processvmcheck;

@@ -33,9 +33,11 @@ impl Space {
         }
         Ok(())
     }
-    fn populate(&mut self, mem: &mut Memory, fs: &Vfs<'_>, idx: usize) -> Result<()> {
+    fn populate(&mut self, mem: &mut Memory, fs: &Vfs<'_>, idx: usize, limit: u64) -> Result<()> {
         let p = self.pte(idx);
-        if p & ZERO != 0 {
+        if secret::marked(p) && p & VALID == 0 {
+            self.set_pte(idx, mem.populate_secret(p, limit)?);
+        } else if p & ZERO != 0 {
             self.populate_zero(mem, idx)?;
         } else if p & SWAPPED != 0 {
             self.page_in(mem, idx * PAGE, fs, 0, None)?;
@@ -83,13 +85,14 @@ impl Kernel<'_> {
                 self.can_lock(0, 0..0)?;
             }
         }
+        let limit = self.tasks[i].limits[8][0];
         let space = &mut self.tasks[i].space;
         if unlock || now {
             if !unlock && !lazy {
                 for (base, pt) in space.leaves() {
                     for j in 0..512 {
                         if entry(pt, j) != 0 {
-                            space.populate(&mut self.mem, &self.fs, base + j)?;
+                            space.populate(&mut self.mem, &self.fs, base + j, limit)?;
                         }
                     }
                 }
@@ -130,6 +133,13 @@ impl Kernel<'_> {
         let space = &self.tasks[i].space;
         for j in range {
             let p = space.pte(j);
+            if secret::marked(p) && p & VALID != 0 {
+                // Drop this PTE's translation. The shared object still
+                // holds its backing and the same page can fault back in.
+                let (slot, offset) = self.mem.secret_backing(p);
+                let flags = p & !(ADDR | VALID | ACCESSED | (1 << 6));
+                space.set_pte(j, flags | secret::placeholder(slot, offset));
+            }
             if p & (SHARED | ZERO) != 0 {
                 continue;
             }
@@ -152,6 +162,7 @@ impl Kernel<'_> {
         Ok(())
     }
     fn advise(&mut self, range: Range<usize>, advice: usize) -> Result<()> {
+        let limit = self.tasks[self.current].limits[8][0];
         let space = &mut self.tasks[self.current].space;
         match advice {
             0..=2 => Ok(()),
@@ -163,7 +174,7 @@ impl Kernel<'_> {
                     if advice == 22 && p & USER == 0 || advice == 23 && p & (WRITE | COW) == 0 {
                         return Err(EINVAL);
                     }
-                    space.populate(&mut self.mem, &self.fs, j)?;
+                    space.populate(&mut self.mem, &self.fs, j, limit)?;
                     if advice == 23 && p & COW != 0 {
                         space.cow(&mut self.mem, j * PAGE)?;
                     }
@@ -208,6 +219,7 @@ impl Kernel<'_> {
         if matches!(op, MLOCKALL | MUNLOCKALL) {
             return self.lock_all(addr, op == MUNLOCKALL);
         }
+        let limit = self.tasks[i].limits[8][0];
         let lock = matches!(op, MLOCK | MLOCK2 | MUNLOCK);
         if !lock && !addr.is_multiple_of(PAGE)
             || op == MSYNC && (flags & !7 != 0 || flags & 5 == 5)
@@ -267,7 +279,9 @@ impl Kernel<'_> {
                     self.can_lock(range.len(), range.clone())?;
                     if op != MLOCK2 || flags & 1 == 0 {
                         for j in range.clone() {
-                            self.tasks[i].space.populate(&mut self.mem, &self.fs, j)?;
+                            self.tasks[i]
+                                .space
+                                .populate(&mut self.mem, &self.fs, j, limit)?;
                         }
                     }
                 }

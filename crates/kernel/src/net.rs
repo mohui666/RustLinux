@@ -265,6 +265,19 @@ impl Kernel<'_> {
         let mut raw = [0; 110];
         self.tasks[self.current].space.read(p, &mut raw[..n])?;
         match u16::from_le_bytes([raw[0], raw[1]]) as usize {
+            // Linux accepts AF_UNSPEC as an IPv4 wildcard bind only.
+            0 if bind && matches!(s, Socket::Inet(_)) => {
+                if n < 16 {
+                    return Err(EINVAL);
+                }
+                if raw[4..8] != [0; 4] {
+                    return Err(EAFNOSUPPORT);
+                }
+                Ok(Address::Inet(Endpoint::new(
+                    Ip::new(0, 0, 0, 0),
+                    u16::from_be_bytes([raw[2], raw[3]]),
+                )))
+            }
             AF_INET if n >= 16 => Ok(Address::Inet(Endpoint::new(
                 Ip::new(raw[4], raw[5], raw[6], raw[7]),
                 u16::from_be_bytes([raw[2], raw[3]]),
@@ -273,11 +286,19 @@ impl Kernel<'_> {
                 let Socket::Unix(h) = s else {
                     return Err(EAFNOSUPPORT);
                 };
-                Ok(Address::Unix(self.net.local_address(
-                    h,
-                    &raw[2..n],
-                    bind,
-                )?))
+                if bind {
+                    self.landlock_unix_bind(&raw[2..n])?;
+                }
+                let name = self.net.local_address(h, &raw[2..n], bind)?;
+                if !bind && raw[2] == 0 {
+                    let peer = self.net.names.owner(name).ok_or(ECONNREFUSED)?;
+                    // An established datagram association, like an open
+                    // stream, keeps the access granted when it connected.
+                    if self.net.tracker.datagram_target(h) != Some(peer) {
+                        self.landlock_unix_peer(peer)?;
+                    }
+                }
+                Ok(Address::Unix(name))
             }
             AF_INET => Err(EINVAL),
             _ => Err(EAFNOSUPPORT),
@@ -392,6 +413,13 @@ impl Kernel<'_> {
         let result = match op {
             BIND | CONNECT => {
                 let addr = self.net_addr(s, b, c, op == BIND)?;
+                if self.tasks[i].landlock != 0
+                    && matches!(s, Socket::Inet(_))
+                    && let Address::Inet(peer) = &addr
+                    && self.net.kind(s)? == STREAM
+                {
+                    self.landlock_tcp(peer.port, op == BIND)?;
+                }
                 match (s, addr) {
                     (Socket::Inet(h), Address::Inet(addr)) if op == BIND => {
                         if (1..1024).contains(&addr.port) {

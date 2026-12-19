@@ -18,10 +18,11 @@ impl Kernel<'_> {
         range: Range<usize>,
         advice: usize,
     ) -> Result<()> {
+        let limit = self.tasks[self.current].limits[8][0];
         let space = &mut self.tasks[target].space;
         if advice == WILLNEED {
             for page in range {
-                space.populate(&mut self.mem, &self.fs, page)?;
+                space.populate(&mut self.mem, &self.fs, page, limit)?;
                 let p = space.pte(page);
                 if p & VALID != 0 {
                     space.set_pte(page, p | ACCESSED);

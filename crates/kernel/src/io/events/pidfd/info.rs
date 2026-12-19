@@ -30,6 +30,9 @@ impl Kernel<'_> {
         request: usize,
         addr: usize,
     ) -> Result<usize> {
+        if let Some(Event::Perf(slot)) = self.files.events.objects[index] {
+            return self.perf_ioctl(slot, request, addr);
+        }
         let Some(Event::Pid(pid, status)) = self.files.events.objects[index] else {
             return self.notification_ioctl(index, request, addr);
         };

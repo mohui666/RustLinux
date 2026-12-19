@@ -21,6 +21,7 @@ impl Kernel<'_> {
         self.machine.submicro = (nanos % 1000) as u16;
         self.micros = (nanos / 1000 + 1_000_000 - elapsed % 1_000_000) % 1_000_000;
         self.epoch = seconds.wrapping_sub((elapsed + self.micros) / 1_000_000);
+        self.publish_clock();
         Ok(())
     }
 

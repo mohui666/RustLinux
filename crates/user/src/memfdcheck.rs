@@ -148,6 +148,70 @@ fn mapped() -> Result<()> {
     Ok(())
 }
 
+fn secret(fds: usize) -> Result<()> {
+    check!(syscall(MEMFD_SECRET, 1, 0, 0) == EINVAL);
+    let fd = cvt(syscall(MEMFD_SECRET, CLOEXEC, 0, 0))?;
+    check!(syscall(FCNTL, fd, 1, 0) == 1);
+    check!(
+        target(fds, descriptor(fd, &mut [0; 3])?, &mut [0; MAX_PATH])? == b"/secretmem (deleted)"
+    );
+    cvt(syscall(FTRUNCATE, fd, PAGE * 2, 0))?;
+    check!(
+        syscall(FTRUNCATE, fd, PAGE, 0) == EINVAL
+            && metadata(fd, c"", AT_EMPTY_PATH)?.size == (PAGE * 2) as i64
+    );
+    check!(read(fd, &mut [0]) == Err(EINVAL) && write(fd, b"x") == Err(EINVAL));
+    check!(
+        syscall6(MMAP, [0, PAGE, 3, 2, fd, 0]) == EINVAL
+            && syscall6(MMAP, [0, PAGE, 5, 1, fd, 0]) == EPERM
+    );
+    let map = cvt(syscall6(MMAP, [0, PAGE * 3, 3, 1, fd, 0]))?;
+    check!(syscall(MPROTECT, map, PAGE, 5) == EACCES);
+    let alias = cvt(syscall6(MMAP, [0, PAGE, 3, 1, fd, 0]))?;
+    close(fd)?;
+    // SAFETY: the mapped first page remains live after descriptor close.
+    unsafe { (map as *mut u8).write_volatile(19) };
+    let mut out = [0u8];
+    let local = [out.as_mut_ptr() as usize, 1];
+    let remote = [map, 1];
+    check!(
+        syscall(GETTIMEOFDAY, map, 0, 0) == EFAULT
+            && syscall6(
+                PROCESS_VM_READV,
+                [
+                    syscall(GETPID, 0, 0, 0) as usize,
+                    local.as_ptr() as usize,
+                    1,
+                    remote.as_ptr() as usize,
+                    1,
+                    0
+                ]
+            ) == EFAULT
+    );
+    for page in 1..=2 {
+        let child = fork()?;
+        if child == 0 {
+            if page == 1 && syscall(SETRLIMIT, 8, [0u64; 2].as_ptr() as usize, 0) != 0 {
+                exit(1);
+            }
+            // Only the second store should trigger SIGBUS on quota or EOF.
+            // SAFETY: both addresses are within live writable mappings.
+            unsafe {
+                (alias as *mut u8).write_volatile(31);
+                ((map + page * PAGE) as *mut u8).write_volatile(1);
+            }
+            exit(2);
+        }
+        check!(wait(child, 0)?.1 & 127 == 7);
+    }
+    cvt(syscall(MUNMAP, alias, PAGE, 0))?;
+    cvt(syscall(MADVISE, map, PAGE, 4))?;
+    // SAFETY: refault the first page, still held by the surviving mapping.
+    check!(unsafe { (map as *const u8).read_volatile() } == 31);
+    cvt(syscall(MUNMAP, map, PAGE * 3, 0))?;
+    Ok(())
+}
+
 fn executable() -> Result<()> {
     let fd = create(c"non-exec", NOEXEC)?;
     check!(get(fd)? == MODE && metadata(fd, c"", AT_EMPTY_PATH)?.mode & 0o777 == 0o666);
@@ -177,6 +241,7 @@ pub fn run() -> Result<()> {
     labels(fds)?;
     limits(fds)?;
     mapped()?;
+    secret(fds)?;
     executable()?;
     check!(statfs(witness)? == free);
     close(witness)?;
