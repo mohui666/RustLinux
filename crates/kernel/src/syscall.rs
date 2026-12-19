@@ -122,20 +122,27 @@ impl Kernel<'_> {
             GRAPHICS => self.graphics([a, b, c, d, e]),
             SELECT => self.select([a, b, c, d, e]),
             USELIB => self.uselib(a),
+            TIMER_CREATE | TIMER_SETTIME | TIMER_GETTIME | TIMER_GETOVERRUN | TIMER_DELETE => {
+                self.posix_timer(op, a, b, c, d)
+            }
             SETITIMER | GETITIMER => self.interval(op, a, b, c),
             PRLIMIT64 => self.prlimit(a, b, c, d),
             KILL | TKILL | TGKILL | ALARM | PAUSE | SIGACTION | SIGPROCMASK | SIGPENDING
             | SIGSUSPEND | SIGALTSTACK | SIGTIMEDWAIT | SIGQUEUEINFO | TGSIGQUEUEINFO => {
                 self.signals(op, a, b, c, d)
             }
-            GETDENTS | LCHOWN | GETDENTS64 | OPENAT | MKDIRAT | MKNODAT | FCHOWNAT | NEWFSTATAT
-            | UNLINKAT | RENAMEAT | LINKAT | SYMLINKAT | READLINKAT | FCHMODAT | FACCESSAT
-            | UTIMENSAT | RENAMEAT2 | STATX | OPENAT2 | FACCESSAT2 | FCHMODAT2 => {
-                self.at_call(op, args)
-            }
+            SETXATTR | LSETXATTR | FSETXATTR | GETXATTR | LGETXATTR | FGETXATTR | LISTXATTR
+            | LLISTXATTR | FLISTXATTR | REMOVEXATTR | LREMOVEXATTR | FREMOVEXATTR | SETXATTRAT
+            | GETXATTRAT | LISTXATTRAT | REMOVEXATTRAT | GETDENTS | LCHOWN | GETDENTS64
+            | OPENAT | MKDIRAT | MKNODAT | FCHOWNAT | NEWFSTATAT | UNLINKAT | RENAMEAT | LINKAT
+            | SYMLINKAT | READLINKAT | FCHMODAT | FACCESSAT | UTIMENSAT | RENAMEAT2 | STATX
+            | OPENAT2 | FACCESSAT2 | FCHMODAT2 => self.at_call(op, args),
             POLL | EPOLL_CREATE | EPOLL_WAIT | EPOLL_CTL | PSELECT6 | PPOLL | EPOLL_PWAIT
             | EVENTFD | EVENTFD2 | EPOLL_CREATE1 | EPOLL_PWAIT2 | TIMERFD_CREATE
             | TIMERFD_SETTIME | TIMERFD_GETTIME => self.event_call(op, args),
+            FLOCK => self.flock(a, b),
+            FUTEX | FUTEX_WAITV | FUTEX_WAIT | FUTEX_WAKE | FUTEX_REQUEUE => self.futex(op, args),
+            SET_ROBUST_LIST | GET_ROBUST_LIST => self.robust(op, a, b, c),
             PRCTL => self.prctl(a, b, c, d, e),
             ARCH_PRCTL => self.arch_prctl(a, b),
             SET_TID_ADDRESS => {

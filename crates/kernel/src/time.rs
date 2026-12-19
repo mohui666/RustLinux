@@ -34,6 +34,7 @@ fn encode(ns: u64) -> [u8; 16] {
 
 impl Task {
     pub fn interrupt_wait(&mut self) {
+        self.futex = None;
         if let Some(delay) = &mut self.delay {
             delay.interrupted = true;
         }

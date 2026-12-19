@@ -5,6 +5,7 @@ use crate::{
 };
 use shared::abi::*;
 mod frame;
+mod posix;
 mod queue;
 use frame::AltStack;
 use queue::{Info, Pending};
@@ -42,9 +43,15 @@ impl Kernel<'_> {
     pub fn process_timers(&mut self) {
         for leader in 0..self.tasks.len() {
             let task = &self.tasks[leader];
-            if task.state == State::Free
-                || task.tgid != task.pid
-                || !task.signals.timers.iter().any(|timer| timer.next != 0)
+            if task.state == State::Free || task.tgid != task.pid {
+                continue;
+            }
+            self.expire_timers(leader);
+            if !self.tasks[leader]
+                .signals
+                .timers
+                .iter()
+                .any(|t| t.next != 0)
             {
                 continue;
             }
@@ -189,6 +196,7 @@ pub struct Signals {
     wait: Option<(u64, usize)>,
     alt: AltStack,
     timers: [Interval; 3],
+    posix: posix::PosixTimers,
 }
 impl Default for Signals {
     fn default() -> Self {
@@ -203,6 +211,7 @@ impl Default for Signals {
             wait: None,
             alt: AltStack::default(),
             timers: [Interval::default(); 3],
+            posix: posix::PosixTimers::default(),
         }
     }
 }
@@ -232,6 +241,10 @@ impl Signals {
                 *a = Action::default();
             }
         }
+        self.posix = posix::PosixTimers::default();
+        self.pending.remove_timers(None);
+        self.process.remove_timers(None);
+        self.shared_bits = self.process.bits;
         self.wait = None;
         self.suspended = None;
         self.alt = AltStack::default();

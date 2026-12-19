@@ -51,6 +51,60 @@ fn main() -> io::Result<()> {
     a.write_all(b"ping")?;
     b.read_exact(&mut block)?;
     assert_eq!(&block, b"ping");
-    println!("linux-std ok: argv, environment, clocks, heap, files, directories, Unix sockets");
+    threads()?;
+    println!(
+        "linux-std ok: argv, environment, clocks, heap, files, directories, Unix sockets, threads"
+    );
+    Ok(())
+}
+
+fn threads() -> io::Result<()> {
+    use std::cell::Cell;
+    use std::sync::{Arc, Barrier, Condvar, Mutex};
+    use std::thread;
+    thread_local! {static SLOT:Cell<usize> = const { Cell::new(0) };}
+    let pid = std::process::id();
+    let start = Arc::new(Barrier::new(4));
+    let state = Arc::new((Mutex::new((false, 0usize)), Condvar::new()));
+    let mut workers = Vec::new();
+    for id in 1..=3 {
+        let state = Arc::clone(&state);
+        let start = Arc::clone(&start);
+        workers.push(
+            thread::Builder::new()
+                .name(format!("worker-{id}"))
+                .spawn(move || {
+                    SLOT.set(id);
+                    assert_eq!(std::process::id(), pid);
+                    start.wait();
+                    let (lock, condition) = &*state;
+                    let mut guard = condition
+                        .wait_while(lock.lock().unwrap(), |s| !s.0)
+                        .unwrap();
+                    guard.1 += 1;
+                    condition.notify_all();
+                    drop(guard);
+                    thread::yield_now();
+                    SLOT.get()
+                })?,
+        );
+    }
+    start.wait();
+    assert_eq!(SLOT.get(), 0);
+    let (mutex, cond) = &*state;
+    let mut state = mutex.lock().unwrap();
+    state.0 = true;
+    cond.notify_all();
+    let (state, result) = cond
+        .wait_timeout_while(state, Duration::from_secs(2), |x| x.1 != 3)
+        .unwrap();
+    assert!(!result.timed_out());
+    assert_eq!(state.1, 3);
+    drop(state);
+    let slots = workers
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(slots, [1, 2, 3]);
     Ok(())
 }

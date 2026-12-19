@@ -19,6 +19,7 @@ pub const ROOT: u16 = 0xe001;
 const NET: u16 = 0xe002;
 pub const SELF: u16 = ROOT + 11;
 pub const THREAD_SELF: u16 = ROOT + 12;
+const LOCKS: u16 = ROOT + 13;
 const PROCESS: u16 = 0xe100;
 const TOP: &[(&str, u16)] = &[
     ("net", NET),
@@ -31,6 +32,7 @@ const TOP: &[(&str, u16)] = &[
     ("filesystems", ROOT + 8),
     ("cpuinfo", ROOT + 9),
     ("interrupts", ROOT + 10),
+    ("locks", LOCKS),
 ];
 const NETWORK: &[&str] = &["dev", "tcp", "udp", "arp", "route", "sockstat"];
 const NET_BASE: u16 = ROOT + 32;
@@ -74,6 +76,29 @@ fn label(t: &Task) -> &str {
     core::str::from_utf8(&t.name)
         .unwrap_or("?")
         .trim_end_matches('\0')
+}
+// Lock tables can exceed one page. Copy only the requested byte range
+// while formatting, including reads that start in the middle of a line.
+struct Window<'a> {
+    dst: &'a mut [u8],
+    skip: usize,
+    used: usize,
+}
+impl<'a> Window<'a> {
+    fn new(dst: &'a mut [u8], skip: usize) -> Self {
+        Self { dst, skip, used: 0 }
+    }
+}
+impl Write for Window<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let skip = self.skip.min(s.len());
+        self.skip -= skip;
+        let bytes = &s.as_bytes()[skip..];
+        let count = bytes.len().min(self.dst.len() - self.used);
+        self.dst[self.used..self.used + count].copy_from_slice(&bytes[..count]);
+        self.used += count;
+        Ok(())
+    }
 }
 fn directory_entry(out: &mut [u8; 4096], at: &mut usize, ino: u16, name: &[u8]) -> Result<()> {
     let dst = out.get_mut(*at..*at + ENTRY).ok_or(EIO)?;
@@ -242,6 +267,11 @@ impl Kernel<'_> {
         }
         if is_dir(node) {
             return Err(EISDIR);
+        }
+        if node == LOCKS {
+            let mut out = Window::new(dst, offset);
+            self.proc_locks(None, &mut out).map_err(|_| EIO)?;
+            return Ok(out.used);
         }
         if node >= PROCESS
             && let Some(count) = self.proc_data(node, offset, dst)?

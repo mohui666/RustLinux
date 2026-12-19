@@ -1,4 +1,5 @@
 //! Native x86-64 directory-relative operations and batched directory reads.
+mod xattr;
 use super::*;
 use crate::vfs::{IN_ROOT, Location, Name};
 use shared::fs::LINK_MODE;
@@ -484,7 +485,11 @@ impl Kernel<'_> {
         Ok(0)
     }
 
-    pub fn at_call(&mut self, op: usize, [a, b, c, d, e, _]: [usize; 6]) -> Result<usize> {
+    pub fn at_call(&mut self, op: usize, args: [usize; 6]) -> Result<usize> {
+        if matches!(op,SETXATTR..=FREMOVEXATTR|SETXATTRAT..=REMOVEXATTRAT) {
+            return self.xattr_call(op, args);
+        }
+        let [a, b, c, d, e, _] = args;
         if matches!(op, GETDENTS | GETDENTS64) {
             return self.getdents(op, a as u32 as usize, b, c as u32 as usize);
         }

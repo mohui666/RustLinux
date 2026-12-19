@@ -1,5 +1,6 @@
 //! Single-group ext2 for the kernel and the host image builder. The two
 //! use the same 4 KiB block layout and variable-length directory records.
+mod xattr;
 use crate::abi::*;
 
 pub const BLOCK: usize = 4096;
@@ -31,7 +32,6 @@ const GEOMETRY: &[(usize, usize)] = &[
     (SUPER + 32, BLOCK * 8),
     (SUPER + 36, BLOCK * 8),
     (SUPER + 40, INODES),
-    (SUPER + 76, 0),
     (GROUP, BMAP / BLOCK),
     (GROUP + 4, IMAP / BLOCK),
     (GROUP + 8, TABLE / BLOCK),
@@ -158,6 +158,7 @@ impl<'a> Fs<'a> {
                 return Err(EIO);
             }
         }
+        self.validate_xattrs()?;
         if !self.is_dir(ROOT)?
             || self.lookup(ROOT, ".")? != ROOT
             || self.lookup(ROOT, "..")? != ROOT
@@ -459,7 +460,14 @@ impl<'a> Fs<'a> {
         self.resize(n, 0)
     }
     fn inline_link(&self, off: usize) -> bool {
-        self.u16(off) & 0xf000 == LINK_MODE && self.word(off + 28) == 0 && self.word(off + 4) < 60
+        let attributes = if self.word(off + 104) != 0 {
+            SECTORS as u32
+        } else {
+            0
+        };
+        self.u16(off) & 0xf000 == LINK_MODE
+            && self.word(off + 28) == attributes
+            && self.word(off + 4) < 60
     }
     pub fn resize(&mut self, n: u16, len: usize) -> Result<()> {
         if len > MAX_FILE {
@@ -859,6 +867,7 @@ impl<'a> Fs<'a> {
         Ok(target.map(|t| t.0))
     }
     fn discard(&mut self, n: u16) -> Result<()> {
+        self.drop_xattrs(self.inode(n)?)?;
         if matches!(self.mode(n)? & 0xf000, FILE | DIR | LINK_MODE) {
             self.truncate(n)?;
         }

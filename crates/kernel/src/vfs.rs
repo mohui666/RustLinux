@@ -93,6 +93,18 @@ impl<'a> Vfs<'a> {
         self.writable(n)?;
         self.disks[volume(n)].update(n & MASK, m)
     }
+    pub fn set_xattr(
+        &mut self,
+        n: u16,
+        name: &[u8],
+        value: Option<&[u8]>,
+        flags: usize,
+        now: u32,
+    ) -> Result<()> {
+        self.writable(n)?;
+        self.disks[volume(n)].set_xattr(n & MASK, name, value, flags)?;
+        self.touch(n, now, false)
+    }
     pub fn len(&self, n: u16) -> Result<usize> {
         if procfs::virtual_node(n) {
             return Ok(0);

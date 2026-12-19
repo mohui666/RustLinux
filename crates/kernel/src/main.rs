@@ -11,6 +11,7 @@ mod entropy;
 #[path = "../boot/handoff.rs"]
 mod handoff;
 
+mod futex;
 mod hvc;
 mod info;
 mod input;

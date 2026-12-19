@@ -1,6 +1,7 @@
 mod at;
 mod descriptors;
 mod events;
+mod locks;
 use descriptors::View;
 mod transfer;
 mod vector;
@@ -60,6 +61,7 @@ pub struct Files {
     pub(crate) names: [crate::vfs::Name; FILES],
     table: [File; FILES],
     pipes: [Pipe; PIPES],
+    locks: locks::Locks,
     events: events::Events,
 }
 impl Files {
@@ -70,6 +72,7 @@ impl Files {
             table: [File::default(); FILES],
             pipes: [Pipe::EMPTY; PIPES],
             events: events::Events::new(),
+            locks: locks::Locks::new(),
         };
         files.views[0].users = 1;
         files.views[0].fds[..3].copy_from_slice(&[Some(0), Some(1), Some(1)]);
@@ -207,6 +210,9 @@ impl Kernel<'_> {
         self.files.views[self.tasks[i].files_id].cloexec &= !(1 << fd);
         let file = &mut self.files.table[idx];
         file.refs -= 1;
+        self.files
+            .locks
+            .close(self.tasks[i].files_id, idx, file.kind, file.refs == 0);
         if file.refs == 0 {
             self.files.events.close(idx);
             self.files.names[idx] = crate::vfs::Name::EMPTY;
@@ -584,6 +590,7 @@ impl Kernel<'_> {
         let limit = self.fd_limit();
         let t = &mut self.tasks[self.current];
         match op {
+            5..=7 | 36..=38 => self.record_lock(fd, op, arg),
             0 | 1030 => {
                 if arg >= limit {
                     return Err(EINVAL);

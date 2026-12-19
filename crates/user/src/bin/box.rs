@@ -353,6 +353,8 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
         "ping" if args.len() == 1 => network::ping(args[0])?,
         "tcpecho" if args.len() == 1 => network::echo(args[0])?,
         "tcp" | "udp" => network::request(command, args)?,
+        "kerneltest" if args == ["xattr-create"] => xattrcheck::run()?,
+        "kerneltest" if args == ["xattr-verify"] => xattrcheck::verify()?,
         "kerneltest" => kernelcheck::run()?,
         "mediatest" => kernelcheck::media()?,
         "guitest" => kernelcheck::display()?,
@@ -506,8 +508,12 @@ mod atcheck;
 mod eventcheck;
 #[path = "../execatcheck.rs"]
 mod execatcheck;
+#[path = "../futexcheck.rs"]
+mod futexcheck;
 #[path = "../kernelcheck.rs"]
 mod kernelcheck;
+#[path = "../lockcheck.rs"]
+mod lockcheck;
 #[path = "../nativecheck.rs"]
 mod nativecheck;
 #[path = "../network.rs"]
@@ -518,9 +524,13 @@ mod prctlcheck;
 mod signalcheck;
 #[path = "../threadsignal.rs"]
 mod threadsignal;
+#[path = "../timercheck.rs"]
+mod timercheck;
 #[path = "../transfercheck.rs"]
 mod transfercheck;
 #[path = "../verify.rs"]
 mod verify;
 #[path = "../waitcheck.rs"]
 mod waitcheck;
+#[path = "../xattrcheck.rs"]
+mod xattrcheck;

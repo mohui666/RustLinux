@@ -373,7 +373,7 @@ fn main() -> io::Result<()> {
         for name in ["linux-probe", "linux-pie"] {
             g.verify_output(
                 &format!("{name} alpha beta"),
-                "linux-std ok: argv, environment, clocks, heap, files, directories, Unix sockets\n",
+                "linux-std ok: argv, environment, clocks, heap, files, directories, Unix sockets, threads\n",
             )?;
         }
         println!("ok: unmodified Linux Rust std programs (ET_EXEC, static PIE)");
@@ -425,6 +425,10 @@ fn main() -> io::Result<()> {
             "ok  clone / shared sighand / directed signals / clear_tid\n",
             "ok  execveat / script interpreter / descriptor exec\n",
             "ok  sendfile / splice / tee / vmsplice / copy_file_range\n",
+            "ok  prctl / thread name / no_new_privs\n",
+            "ok  flock / POSIX record locks / OFD locks\n",
+            "ok  futex / waitv / bitsets / requeue / robust exit\n",
+            "ok  POSIX timers / absolute time / overrun\n",
             "ok  native TLS / clocks / vector IO / descriptor flags\n"
         ),
     )?;
@@ -564,10 +568,13 @@ fn main() -> io::Result<()> {
         before.split_whitespace().next() == after.split_whitespace().next(),
         "frame leak",
     )?;
+    g.verify_output("kerneltest xattr-create", "")?;
     g.verify_output("sync", "")?;
     g.shutdown()?;
     println!("ok: 72 successive execs without losing free frames; clean shutdown");
     let mut g = Guest::boot(2)?;
+    g.verify_output("kerneltest xattr-verify", "ok  ext2 user xattr persisted\n")?;
+    println!("ok: ext2 user attributes persisted across reboot");
     local_network(&mut g)?;
     ensure!(
         !g.command("netstat")?.contains("eth0"),

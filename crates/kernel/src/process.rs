@@ -61,6 +61,8 @@ pub struct Task {
     pub parent_death: usize,
     pub creator: usize,
     pub no_new_privs: bool,
+    pub futex: Option<crate::futex::Wait>,
+    pub robust: usize,
     pub clear_tid: usize,
     pub delay: Option<crate::time::Delay>,
     pub batch: Option<crate::net::Batch>,
@@ -113,6 +115,7 @@ pub struct Kernel<'a> {
     pub active: usize,
     pub idle_ticks: usize,
     pub kernel_ticks: usize,
+    pub next_waiter: u64,
     next_pid: usize,
 }
 fn initial_name() -> [u8; 65] {
@@ -159,6 +162,7 @@ pub fn boot() -> Result<()> {
         active: 0,
         idle_ticks: 0,
         kernel_ticks: 0,
+        next_waiter: 1,
         next_pid: 2,
     };
     let init = &mut kernel.tasks[0];
@@ -270,8 +274,11 @@ impl Kernel<'_> {
         self.net.poll(self.ticks);
         self.poll_tty()?;
         self.process_timers();
+        self.futex_timeouts();
         for task in &mut self.tasks {
-            if task.state == State::Io || matches!(task.state,State::Sleep(t) if t<=self.ticks) {
+            if (task.state == State::Io && task.futex.is_none())
+                || matches!(task.state,State::Sleep(t) if t<=self.ticks)
+            {
                 task.state = State::Ready;
             }
         }
@@ -467,6 +474,7 @@ impl Kernel<'_> {
             space.destroy(&mut self.mem);
             return Err(e);
         }
+        self.release_futexes(i);
         self.release_vfork(self.tasks[i].pid);
         self.finish_exec_group(i)?;
         self.detach_actions(i);
@@ -564,17 +572,7 @@ impl Kernel<'_> {
         self.terminate(i, status)
     }
     pub fn terminate(&mut self, i: usize, status: i32) -> Result<()> {
-        let clear = self.tasks[i].clear_tid;
-        if clear != 0
-            && self.tasks[i]
-                .space
-                .write(&mut self.mem, clear, &0i32.to_le_bytes())
-                .is_err()
-        {
-            // clear_child_tid is best-effort. An unmapped address must not
-            // keep the exiting task alive or trigger a second exit.
-            self.tasks[i].clear_tid = 0;
-        }
+        self.release_futexes(i);
         self.release_screen(i);
         self.flush_maps()?;
         if self.tasks[i].pid == 1
@@ -659,15 +657,13 @@ impl Kernel<'_> {
                 .tasks
                 .iter()
                 .any(|t| t.pid == ppid && t.signals.auto_reap());
+        self.notify_exit(ppid, exit_signal, pid, uid, status);
         for other in &mut self.tasks {
             if other.state == State::Free {
                 continue;
             }
             if session == Some(other.session) {
                 other.post(1);
-            }
-            if other.pid == ppid {
-                other.post_exit(exit_signal, pid, uid, status);
             }
             if other.ppid == pid {
                 if other.trace.attached {

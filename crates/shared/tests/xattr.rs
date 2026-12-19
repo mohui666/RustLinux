@@ -1,0 +1,168 @@
+use shared::{abi::*, fs::*};
+
+const SLOT: usize = 104;
+const INODE_BYTES: usize = 128;
+
+fn inode(n: u16) -> usize {
+    TABLE + (usize::from(n) - 1) * INODE_BYTES
+}
+fn word(data: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(data[at..at + 4].try_into().unwrap())
+}
+fn put(data: &mut [u8], at: usize, v: u32) {
+    data[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+#[test]
+fn user_attributes_survive_links_truncate_and_remount() -> Result<()> {
+    let mut disk = vec![0; RAM_SIZE];
+    let mut fs = Fs::format(&mut disk)?;
+    let initial = fs.counts();
+    let f = fs.create(ROOT, "a", FILE | 0o644)?;
+    fs.link(ROOT, "a", "b")?;
+    fs.set_xattr(f, b"user.long", Some(b"binary\0\xff"), 1)?;
+    fs.set_xattr(f, b"user.z", Some(b""), 1)?;
+    fs.set_xattr(f, b"user.a", Some(b"first"), 1)?;
+    fs.set_xattr(f, b"user.a", Some(b"adjusted"), 2)?;
+    assert_eq!(fs.allocated(f)?, 1);
+    fs.write(f, 0, b"contents")?;
+    fs.truncate(f)?;
+    assert_eq!(fs.allocated(f)?, 1);
+    let expected = b"user.a\0user.z\0user.long\0";
+    let mut out = [0; 256];
+    assert_eq!(fs.list_xattrs(f, &mut [])?, expected.len());
+    assert_eq!(fs.list_xattrs(f, &mut out[..3]), Err(ERANGE));
+    assert_eq!(fs.list_xattrs(f, &mut out)?, expected.len());
+    assert_eq!(&out[..expected.len()], expected);
+    assert_eq!(word(&disk, SUPER + 76), 1);
+    assert_eq!(word(&disk, SUPER + 92) & 8, 8);
+    let addr = word(&disk, inode(f) + SLOT) as usize * BLOCK;
+    assert_eq!(word(&disk, addr), 0xea02_0000);
+    assert_eq!(word(&disk, addr + 4), 1);
+    assert_eq!(word(&disk, addr + 8), 1);
+    let mut fs = Fs::mount(&mut disk)?;
+    let alias = fs.lookup(ROOT, "b")?;
+    assert_eq!(fs.get_xattr(alias, b"user.a")?, b"adjusted");
+    assert_eq!(fs.get_xattr(alias, b"user.z")?, b"");
+    assert_eq!(fs.get_xattr(alias, b"user.long")?, b"binary\0\xff");
+    fs.unlink(ROOT, "a", Remove::File)?;
+    fs.reclaim(f)?;
+    assert_eq!(fs.get_xattr(alias, b"user.a")?, b"adjusted");
+    fs.unlink(ROOT, "b", Remove::File)?;
+    fs.reclaim(alias)?;
+    assert_eq!(fs.counts(), initial);
+    Fs::mount(&mut disk)?;
+    Ok(())
+}
+
+#[test]
+fn failed_updates_do_not_change_the_old_block() -> Result<()> {
+    let mut disk = vec![0; RAM_SIZE];
+    let mut fs = Fs::format(&mut disk)?;
+    let f = fs.create(ROOT, "sample", FILE)?;
+    let before = fs.counts();
+    let value = [0x56; BLOCK - 56];
+    fs.set_xattr(f, b"user.a", Some(&value), 1)?;
+    let occupied = fs.counts();
+    assert_eq!(fs.set_xattr(f, b"user.a", Some(b""), 1), Err(EEXIST));
+    assert_eq!(fs.set_xattr(f, b"user.b", Some(b"z"), 2), Err(ENODATA));
+    assert_eq!(fs.set_xattr(f, b"user.a", Some(b"x"), 3), Err(EINVAL));
+    assert_eq!(fs.set_xattr(f, b"user.b", None, 0), Err(ENODATA));
+    assert_eq!(fs.set_xattr(f, b"user.b", Some(b""), 0), Err(ENOSPC));
+    assert_eq!(
+        fs.set_xattr(f, b"user.a", Some(&[0; BLOCK]), 2),
+        Err(ENOSPC)
+    );
+    assert_eq!(
+        fs.set_xattr(f, b"user.a", Some(&[0; BLOCK + 1]), 2),
+        Err(ERANGE)
+    );
+    assert_eq!(fs.set_xattr(f, b"user.", Some(b"x"), 0), Err(EINVAL));
+    assert_eq!(
+        fs.set_xattr(f, b"security.x", Some(b"x"), 0),
+        Err(EOPNOTSUPP)
+    );
+    assert_eq!(fs.get_xattr(f, b"user.a")?, &value);
+    assert_eq!(fs.counts(), occupied);
+    fs.set_xattr(f, b"user.a", None, 0)?;
+    assert_eq!(fs.counts(), before);
+    assert_eq!(fs.get_xattr(f, b"user.a"), Err(ENODATA));
+    Fs::mount(&mut disk)?;
+    Ok(())
+}
+
+#[test]
+fn shared_external_block_is_copied_before_modification() -> Result<()> {
+    let mut disk = vec![0; RAM_SIZE];
+    let mut fs = Fs::format(&mut disk)?;
+    let a = fs.create(ROOT, "a", FILE)?;
+    let b = fs.create(ROOT, "b", FILE)?;
+    let free = fs.counts()[1];
+    fs.set_xattr(a, b"user.tag", Some(b"original"), 0)?;
+    // Linux can deduplicate matching attribute blocks across inodes.
+    let block = word(&disk, inode(a) + SLOT);
+    put(&mut disk, inode(b) + SLOT, block);
+    put(&mut disk, inode(b) + 28, (BLOCK / 512) as u32);
+    put(&mut disk, block as usize * BLOCK + 4, 2);
+    let mut fs = Fs::mount(&mut disk)?;
+    assert_eq!(fs.get_xattr(b, b"user.tag")?, b"original");
+    fs.set_xattr(b, b"user.tag", Some(b"new"), 2)?;
+    assert_eq!(fs.counts()[1], free - 2);
+    let mut fs = Fs::mount(&mut disk)?;
+    assert_eq!(fs.get_xattr(a, b"user.tag")?, b"original");
+    assert_eq!(fs.get_xattr(b, b"user.tag")?, b"new");
+    for n in [a, b] {
+        fs.set_xattr(n, b"user.tag", None, 0)?;
+    }
+    assert_eq!(fs.counts()[1], free);
+    Ok(())
+}
+
+#[test]
+fn malformed_attribute_metadata_fails_mount_without_writes() -> Result<()> {
+    let mut disk = vec![0; RAM_SIZE];
+    let mut fs = Fs::format(&mut disk)?;
+    fs.set_xattr(ROOT, b"user.test", Some(b"data"), 0)?;
+    let block = word(&disk, inode(ROOT) + SLOT) as usize * BLOCK;
+    for (at, bad) in [
+        (block, 0),
+        (block + 4, 2),
+        (block + 8, 3),
+        (block + 32, 0x0020_0104),
+        (block + 36, 8),
+        (block + 40, u32::MAX),
+        (inode(ROOT) + SLOT, 1),
+    ] {
+        let old = word(&disk, at);
+        put(&mut disk, at, bad);
+        let copy = disk.clone();
+        assert!(Fs::mount(&mut disk).is_err());
+        assert_eq!(copy, disk);
+        put(&mut disk, at, old);
+    }
+    Fs::mount(&mut disk)?;
+    Ok(())
+}
+
+#[test]
+fn full_volume_keeps_revision_and_allocation_counts() -> Result<()> {
+    let mut disk = vec![0; RAM_SIZE];
+    let mut fs = Fs::format(&mut disk)?;
+    let file = fs.create(ROOT, "large", FILE)?;
+    let last = fs.create(ROOT, "last", FILE)?;
+    let mut pos = 0;
+    while fs.counts()[1] > 1 {
+        fs.write(file, pos, &[7; BLOCK])?;
+        pos += BLOCK;
+    }
+    fs.write(last, 0, b"x")?;
+    let before = fs.counts();
+    assert_eq!(before[1], 0);
+    assert_eq!(fs.set_xattr(last, b"user.a", Some(b"x"), 0), Err(ENOSPC));
+    assert_eq!(fs.counts(), before);
+    assert_eq!(fs.get_xattr(last, b"user.a"), Err(ENODATA));
+    assert_eq!(word(&disk, SUPER + 76), 0);
+    assert_eq!(word(&disk, SUPER + 92), 0);
+    Fs::mount(&mut disk)?;
+    Ok(())
+}

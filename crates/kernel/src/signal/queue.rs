@@ -9,6 +9,8 @@ pub(super) struct Info {
     pub(super) uid: u32,
     pub(super) value: usize,
     pub(super) fault: bool,
+    pub(super) timer: bool,
+    pub(super) child_time: [usize; 2],
 }
 impl Info {
     pub(super) fn bytes(self, sig: usize) -> [u8; 128] {
@@ -21,6 +23,10 @@ impl Info {
             data[16..20].copy_from_slice(&self.pid.to_le_bytes());
             data[20..24].copy_from_slice(&self.uid.to_le_bytes());
             data[24..32].copy_from_slice(&self.value.to_le_bytes());
+            if sig == CHILD && (1..=6).contains(&self.code) {
+                data[32..40].copy_from_slice(&self.child_time[0].to_le_bytes());
+                data[40..48].copy_from_slice(&self.child_time[1].to_le_bytes());
+            }
         }
         data
     }
@@ -35,6 +41,57 @@ pub(super) struct Pending {
 }
 
 impl Pending {
+    fn charged(&self) -> usize {
+        self.rt[..self.count]
+            .iter()
+            .filter(|(_, info)| !info.timer)
+            .count()
+    }
+    pub(super) fn add_overrun(&mut self, sig: usize, id: u32, count: u64) -> bool {
+        if self.bits & bit(sig) == 0 {
+            return false;
+        }
+        let info = if sig < 32 {
+            &mut self.standard[sig - 1]
+        } else {
+            let Some((_, info)) = self.rt[..self.count]
+                .iter_mut()
+                .find(|(s, info)| *s == sig && info.timer && info.pid == id)
+            else {
+                return false;
+            };
+            info
+        };
+        if !info.timer || info.pid != id {
+            return false;
+        }
+        info.uid = u64::from(info.uid)
+            .saturating_add(count)
+            .min(i32::MAX as u64) as u32;
+        true
+    }
+    pub(super) fn remove_timers(&mut self, id: Option<u32>) {
+        let remove = |info: Info| info.timer && id.is_none_or(|n| n == info.pid);
+        for (index, info) in self.standard.iter().enumerate() {
+            if remove(*info) {
+                self.bits &= !bit(index + 1);
+            }
+        }
+        let mut kept = 0;
+        let mut retained = 0;
+        for index in 0..self.count {
+            let (sig, info) = self.rt[index];
+            if remove(info) {
+                self.bits &= !bit(sig);
+            } else {
+                self.rt[kept] = (sig, info);
+                kept += 1;
+                retained |= bit(sig);
+            }
+        }
+        self.bits |= retained;
+        self.count = kept;
+    }
     pub(super) fn clear(&mut self, sig: usize) {
         self.bits &= !bit(sig);
         if sig >= 32 {
@@ -54,7 +111,7 @@ impl Pending {
                 self.standard[sig - 1] = info;
             }
         } else {
-            if self.count >= QUEUE_LEN || self.count as u64 >= limit {
+            if self.count >= QUEUE_LEN || !info.timer && self.count as u64 >= limit {
                 return Err(EAGAIN);
             }
             self.rt[self.count] = (sig, info);
@@ -103,37 +160,6 @@ impl Task {
             self.wake_for_signal(sig);
         }
     }
-    pub fn post_exit(&mut self, sig: usize, pid: usize, uid: u16, status: i32) {
-        if sig != CHILD {
-            self.post(sig);
-            return;
-        }
-        if self.signals.actions[CHILD - 1].handler == 1 {
-            return;
-        }
-        // Exit codes use the wait-status high byte. A fatal signal lives
-        // in the low seven bits and is delivered unshifted in si_status.
-        let signal = status & 0x7f;
-        let (code, value) = if signal != 0 {
-            (2, signal)
-        } else {
-            (1, status >> 8 & 255)
-        };
-        self.post_child(pid, uid, code, value as usize);
-    }
-    pub(super) fn post_child(&mut self, pid: usize, uid: u16, code: i32, value: usize) {
-        let info = Info {
-            pid: pid as u32,
-            uid: uid.into(),
-            code,
-            value,
-            fault: false,
-        };
-        // SIGCHLD uses a preallocated standard signal slot.
-        if self.enqueue(CHILD, info).is_err() {
-            self.post(CHILD);
-        }
-    }
     pub fn fault_signal(&mut self, sig: usize, addr: usize) {
         if !(1..=31).contains(&sig) {
             return;
@@ -170,7 +196,7 @@ impl Task {
             self.signals.pending.clear(18);
         }
     }
-    fn enqueue(&mut self, sig: usize, info: Info) -> Result<()> {
+    pub(super) fn enqueue(&mut self, sig: usize, info: Info) -> Result<()> {
         if sig == 0 || matches!(self.state, State::Free | State::Zombie(_)) {
             return Ok(());
         }
@@ -206,9 +232,11 @@ impl Task {
         }
         if matches!(self.state, State::Wait(_) | State::Io) && !(19..=22).contains(&sig) {
             let restart = self.signals.actions[sig - 1].flags & RESTART != 0
-                && matches!(
+                && (matches!(
                     self.frame.rax,
-                    READ | WRITE
+                    FLOCK
+                        | READ
+                        | WRITE
                         | READV
                         | WRITEV
                         | ACCEPT
@@ -219,7 +247,7 @@ impl Task {
                         | RECVMSG
                         | WAIT4
                         | WAITID
-                );
+                ) || self.frame.rax == FCNTL && matches!(self.frame.rsi, 7 | 38));
             if !restart {
                 self.tty_wait = None;
                 self.select_until = None;
@@ -248,7 +276,7 @@ impl Kernel<'_> {
             .unwrap_or(i)
     }
 
-    fn publish_pending(&mut self, leader: usize) {
+    pub(super) fn publish_pending(&mut self, leader: usize) {
         let tgid = self.tasks[leader].tgid;
         let bits = self.tasks[leader].signals.process.bits;
         for t in self
@@ -261,13 +289,29 @@ impl Kernel<'_> {
     }
 
     pub(super) fn take_info(&mut self, i: usize, sig: usize) -> Info {
-        if self.tasks[i].signals.pending.bits & bit(sig) != 0 {
-            return self.tasks[i].signals.pending.pop(sig);
-        }
         let leader = self.group_leader(i);
-        let info = self.tasks[leader].signals.process.pop(sig);
-        self.publish_pending(leader);
+        let info = if self.tasks[i].signals.pending.bits & bit(sig) != 0 {
+            self.tasks[i].signals.pending.pop(sig)
+        } else {
+            let info = self.tasks[leader].signals.process.pop(sig);
+            self.publish_pending(leader);
+            info
+        };
+        self.tasks[leader].signals.posix.delivered(info);
         info
+    }
+
+    // A timer reserves one realtime notification when it is created.
+    // Count that reservation once, even while its signal is pending.
+    pub(super) fn queued_resources(&self, uid: u16) -> u64 {
+        self.tasks
+            .iter()
+            .filter(|t| t.alive() && t.id.uid == uid)
+            .map(|task| {
+                let s = &task.signals;
+                (s.pending.charged() + s.process.charged() + s.posix.count()) as u64
+            })
+            .sum()
     }
 
     // A process signal remains on the shared queue until one eligible
@@ -280,12 +324,10 @@ impl Kernel<'_> {
         let mut first_live = None;
         let mut available = None;
         let mut waiting = None;
-        let mut rt_count = self.tasks[leader].signals.process.count;
         for (idx, t) in self.tasks.iter().enumerate() {
             if t.tgid != tgid || matches!(t.state, State::Free | State::Zombie(_)) {
                 continue;
             }
-            rt_count += t.signals.pending.count;
             first_live.get_or_insert(idx);
             if t.signals.wait_mask() & bit(sig) != 0 {
                 waiting.get_or_insert(idx);
@@ -309,26 +351,76 @@ impl Kernel<'_> {
             return Ok(());
         }
         let limit = t.limits[11][0];
-        if sig >= 32 && rt_count as u64 >= limit {
-            return Err(EAGAIN);
-        }
         self.tasks[leader].signals.process.push(sig, info, limit)?;
         self.publish_pending(leader);
         self.tasks[target].wake_for_signal(sig);
         Ok(())
     }
 
+    pub fn notify_exit(&mut self, ppid: usize, sig: usize, pid: usize, uid: u16, status: i32) {
+        // Wait status contains either an exit code in the high byte or
+        // the fatal signal in the low seven bits.
+        let (code, value) = if status & 0x7f == 0 {
+            (1, status >> 8 & 255)
+        } else if status & 0x80 == 0 {
+            (2, status & 0x7f)
+        } else {
+            (3, status & 0x7f)
+        };
+        self.notify_child(ppid, sig, pid, uid, code, value as usize);
+    }
+
+    fn notify_child(
+        &mut self,
+        ppid: usize,
+        sig: usize,
+        pid: usize,
+        uid: u16,
+        code: i32,
+        value: usize,
+    ) {
+        if !(1..=64).contains(&sig) {
+            return;
+        }
+        let Some(parent) = self
+            .tasks
+            .iter()
+            .position(|t| t.pid == ppid && t.state != State::Free)
+        else {
+            return;
+        };
+        let action = self.tasks[parent].signals.actions[sig - 1];
+        if sig == CHILD && (action.handler == 1 || code >= 4 && action.flags & 1 != 0) {
+            return;
+        }
+        let mut info = Info {
+            pid: pid as u32,
+            uid: uid.into(),
+            code,
+            value,
+            ..Info::default()
+        };
+        if let Some(index) = self.tasks.iter().position(|t| t.pid == pid) {
+            let [user, system, ..] = self.group_times(index);
+            info.child_time = [user, system];
+        }
+        self.group_job_control(parent, sig);
+        if self.post_process(parent, sig, info) == Err(EAGAIN) {
+            // A nonstandard realtime clone exit notification still wakes
+            // the parent when its realtime queue is already full.
+            self.tasks[parent].post(sig);
+        }
+    }
+
     fn job_notification(&mut self, subject: usize, code: i32, sig: usize) {
         let t = &self.tasks[subject];
         let (ppid, pid, uid) = (t.ppid, t.pid, t.id.uid);
+        self.notify_child(ppid, CHILD, pid, uid, code, sig);
         for p in self
             .tasks
             .iter_mut()
             .filter(|p| p.tgid == ppid && p.state != State::Free)
         {
-            if p.pid == ppid && p.signals.actions[CHILD - 1].flags & 1 == 0 {
-                p.post_child(pid, uid, code, sig);
-            }
             if matches!(p.state, State::Wait(_)) {
                 p.state = State::Ready;
             }
@@ -352,7 +444,7 @@ impl Kernel<'_> {
         self.job_notification(subject, if traced { 4 } else { 5 }, sig);
     }
 
-    fn group_job_control(&mut self, i: usize, sig: usize) {
+    pub(super) fn group_job_control(&mut self, i: usize, sig: usize) {
         if !matches!(sig, 9 | 18..=22) {
             return;
         }
@@ -414,7 +506,14 @@ impl Kernel<'_> {
         let mut result = Err(ESRCH);
         for i in 0..self.tasks.len() {
             let t = &self.tasks[i];
-            if matches!(t.state, State::Free | State::Zombie(_)) {
+            if t.state == State::Free
+                || matches!(t.state, State::Zombie(_))
+                    && (directed
+                        || !self
+                            .tasks
+                            .iter()
+                            .any(|member| member.tgid == t.tgid && member.alive()))
+            {
                 continue;
             }
             if directed {
@@ -440,6 +539,12 @@ impl Kernel<'_> {
             if !allowed || (t.tgid == 1 && sig == 9) {
                 if result.is_err() {
                     result = Err(EPERM);
+                }
+                continue;
+            }
+            if sig >= 32 && self.queued_resources(t.id.uid) >= t.limits[11][0] {
+                if result.is_err() {
+                    result = Err(EAGAIN);
                 }
                 continue;
             }

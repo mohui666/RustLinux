@@ -306,6 +306,13 @@ pub fn run() -> Result<()> {
     crate::transfercheck::run()?;
     print!("ok  sendfile / splice / tee / vmsplice / copy_file_range\n");
     crate::prctlcheck::run()?;
+    print!("ok  prctl / thread name / no_new_privs\n");
+    crate::lockcheck::run()?;
+    print!("ok  flock / POSIX record locks / OFD locks\n");
+    crate::futexcheck::run()?;
+    print!("ok  futex / waitv / bitsets / requeue / robust exit\n");
+    crate::timercheck::run()?;
+    print!("ok  POSIX timers / absolute time / overrun\n");
     crate::nativecheck::run()?;
     print!("ok  native TLS / clocks / vector IO / descriptor flags\n");
     Ok(())

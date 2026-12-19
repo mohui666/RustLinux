@@ -32,6 +32,7 @@ pub enum Access {
 pub struct Memory {
     cache: mapping::Cache,
     refs: [u16; COUNT],
+    generation: [u32; COUNT],
     pub copies: usize,
     pub swap: crate::swap::Swap,
     free: usize,
@@ -42,6 +43,7 @@ impl Memory {
         Self {
             cache: mapping::Cache::new(),
             refs: [0; COUNT],
+            generation: [0; COUNT],
             copies: 0,
             swap: crate::swap::Swap::new(),
             free: COUNT,
@@ -65,6 +67,7 @@ impl Memory {
             .ok_or(ENOMEM)?;
         self.next = (i + 1) % COUNT;
         self.refs[i] = 1;
+        self.generation[i] = self.generation[i].wrapping_add(1);
         self.free -= 1;
         let p = FIRST + i * PAGE;
         // SAFETY: physical frames start above the kernel BSS and extend to
@@ -315,6 +318,28 @@ impl Space {
         }
         self.set_pte(i, phys | (pte & !(COW | ADDR)) | WRITE | PRIVATE);
         Ok(())
+    }
+    // Shared futex identity is the backing page and word offset. A
+    // generation distinguishes a newly allocated frame at a recycled
+    // physical address. Private keys use this address space, even on COW.
+    pub fn futex_key(&self, mem: &Memory, addr: usize, private: bool) -> Result<(usize, usize)> {
+        if !addr.is_multiple_of(4) {
+            return Err(EINVAL);
+        }
+        let p = self.pte(self.index(addr)?);
+        if p == 0 && self.zero(addr) {
+            return Ok((self.root, addr));
+        }
+        if p & USER == 0 || p & (VALID | SWAPPED) == 0 {
+            return Err(EFAULT);
+        }
+        if !private && p & mapping::SHARED != 0 {
+            let frame = p & ADDR;
+            let generation = mem.generation[(frame - FIRST) / PAGE] as usize;
+            Ok(((generation << 1) | 1, frame + addr % PAGE))
+        } else {
+            Ok((self.root, addr))
+        }
     }
     fn translate(&self, va: usize) -> Result<usize> {
         let pte = self.pte(self.index(va)?);

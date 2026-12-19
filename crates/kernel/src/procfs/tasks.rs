@@ -196,16 +196,15 @@ impl Kernel<'_> {
             }
             8 => self.proc_maps(t, offset, dst),
             index if index >= FD_INFO => {
-                let (pos, flags, node, _) = self.proc_fd_info(i, usize::from(index - FD_INFO))?;
-                let mut text = Text::new();
+                let fd = usize::from(index - FD_INFO);
+                let (pos, flags, node, _) = self.proc_fd_info(i, fd)?;
+                let mut text = Window::new(dst, offset);
                 write!(text, "pos:\t{pos}\nflags:\t0{flags:o}\n").map_err(|_| EIO)?;
                 if let Some(n) = node {
                     writeln!(text, "ino:\t{}", n & 0x1fff).map_err(|_| EIO)?;
                 }
-                let data = text.as_bytes().get(offset..).unwrap_or_default();
-                let size = dst.len().min(data.len());
-                dst[..size].copy_from_slice(&data[..size]);
-                size
+                self.proc_locks(Some((i, fd)), &mut text).map_err(|_| EIO)?;
+                text.used
             }
             _ => return Ok(None),
         };
