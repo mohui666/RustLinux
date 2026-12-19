@@ -133,6 +133,7 @@ native_calls! {
     IOPL = 172,
     IOPERM = 173,
     TIME = 201,
+    GETRANDOM = 318,
 }
 pub const COVERAGE_WORDS: usize = 8;
 const _: () = {

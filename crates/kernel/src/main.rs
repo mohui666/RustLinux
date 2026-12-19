@@ -7,6 +7,7 @@ mod debug;
 mod disk;
 mod display;
 mod elf;
+mod entropy;
 #[path = "../boot/handoff.rs"]
 mod handoff;
 

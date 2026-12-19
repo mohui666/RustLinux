@@ -22,6 +22,8 @@ fi
 root=target/images/root.img
 if [[ ${1:-} == --root ]]; then root=$2; shift 2; fi
 set -- -device virtio-keyboard-pci,disable-legacy=on,addr=8 \
+    -object rng-random,id=entropy,filename=/dev/urandom \
+    -device virtio-rng-pci,rng=entropy,disable-legacy=on,addr=0xe \
     -drive file=$out/boot.img,if=none,id=boot,format=raw,snapshot=on \
     -device virtio-blk-pci,disable-legacy=on,drive=boot,addr=4,bootindex=1 \
     -drive file="$root",if=none,id=root,format=raw \

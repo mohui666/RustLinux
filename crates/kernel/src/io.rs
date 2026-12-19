@@ -312,6 +312,11 @@ impl Kernel<'_> {
                     BLK if d == MEDIA => self.fs.media()?.read_at(f.pos, &mut buf[..len])?,
                     BLK => self.fs.block(d)?.raw_read(f.pos, &mut buf[..len])?,
                     CHAR if d == 0x103 => 0,
+                    CHAR if d == 0x105 => len,
+                    CHAR if matches!(d, 0x108 | 0x109) => self
+                        .entropy
+                        .read(&mut buf[..len], f.flags & NONBLOCK != 0)?,
+
                     CHAR if d == 0x104 => {
                         task.id.root()?;
                         let k = len.min(65536usize.saturating_sub(f.pos));
@@ -380,7 +385,7 @@ impl Kernel<'_> {
                 let size = match self.fs.meta(n)?.mode & 0xf000 {
                     BLK if d == MEDIA => return Err(EROFS),
                     BLK => self.fs.block(d)?.raw_write(f.pos, buf)?,
-                    CHAR if d == 0x103 => buf.len(),
+                    CHAR if matches!(d, 0x103 | 0x105) => buf.len(),
                     CHAR if d == 0x104 => {
                         task.id.root()?;
                         let k = buf.len().min(65536usize.saturating_sub(f.pos));

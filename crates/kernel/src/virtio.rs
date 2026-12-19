@@ -11,6 +11,7 @@ pub const ROOT: u8 = 5;
 pub const SWAP: u8 = 6;
 pub const NET: u8 = 7;
 pub const MEDIA: u8 = 13;
+pub const RNG: u8 = 14;
 pub const QUEUE: usize = 32;
 const AVAIL: usize = QUEUE * 16;
 const USED: usize = 1024;
@@ -82,10 +83,10 @@ impl Transport {
             }
             let header = pci(slot, pos);
             if header & 255 == 9 && (header >> 16) & 255 >= 16 {
-                let kind = (header >> 24) as usize;
-                if matches!(kind, 1 | 2 | 4) {
-                    caps[kind] = capability(slot, pos, kind)?;
-                    if kind == 2 {
+                let cap = (header >> 24) as usize;
+                if matches!(cap, 1 | 2) || (cap == 4 && kind != 4) {
+                    caps[cap] = capability(slot, pos, cap)?;
+                    if cap == 2 {
                         step = pci(slot, pos + 16) as usize;
                     }
                 }
@@ -95,7 +96,12 @@ impl Transport {
         let (common, size) = caps[1];
         let (notify, len) = caps[2];
         let (config, config_len) = caps[4];
-        if size < 56 || len < 2 || config_len < if kind == 1 { 6 } else { 8 } {
+        let required = match kind {
+            1 => 6,
+            4 => 0,
+            _ => 8,
+        };
+        if size < 56 || len < 2 || config_len < required {
             return Err(EIO);
         }
         write(common + 20, 0u8);
@@ -140,12 +146,18 @@ impl Transport {
         read::<u32>(self.config) as usize | ((read::<u32>(self.config + 4) as usize) << 32)
     }
     pub fn queue(&mut self, number: u16, memory: *mut Ring) -> Result<Queue> {
+        self.sized_queue(number, memory, QUEUE)
+    }
+    pub fn sized_queue(&mut self, number: u16, memory: *mut Ring, size: usize) -> Result<Queue> {
+        if !size.is_power_of_two() || size > QUEUE {
+            return Err(EINVAL);
+        }
         let p = self.common;
         write(p + 22, number);
-        if (read::<u16>(p + 24) as usize) < QUEUE || read::<u16>(p + 28) != 0 {
+        if (read::<u16>(p + 24) as usize) < size || read::<u16>(p + 28) != 0 {
             return Err(EIO);
         }
-        write(p + 24, QUEUE as u16);
+        write(p + 24, size as u16);
         let offset = read::<u16>(p + 30) as usize * self.step;
         if offset + 2 > self.len || offset & 1 != 0 {
             return Err(EIO);
@@ -163,6 +175,7 @@ impl Transport {
         }
         write(p + 28, 1u16);
         Ok(Queue {
+            size,
             base,
             number,
             notify: self.notify + offset,
@@ -181,6 +194,7 @@ impl Ring {
     pub const EMPTY: Self = Self([0; 4096]);
 }
 pub struct Queue {
+    size: usize,
     base: usize,
     number: u16,
     notify: usize,
@@ -196,7 +210,7 @@ impl Queue {
         device_writes: bool,
         next: Option<u16>,
     ) {
-        debug_assert!(id < QUEUE);
+        debug_assert!(id < self.size);
         let slot = self.base + 16 * id;
         write(slot, address as u64);
         write(slot + 8, size as u32);
@@ -207,7 +221,7 @@ impl Queue {
         write(slot + 14, next.unwrap_or(0));
     }
     pub fn submit(&mut self, id: usize) {
-        let pos = self.produced as usize % QUEUE;
+        let pos = self.produced as usize % self.size;
         write(self.base + AVAIL + 4 + 2 * pos, id as u16);
         self.produced = self.produced.wrapping_add(1);
         fence(Ordering::Release);
@@ -222,9 +236,9 @@ impl Queue {
             return None;
         }
         fence(Ordering::Acquire);
-        let p = self.base + USED + 4 + (self.consumed as usize % QUEUE) * 8;
+        let p = self.base + USED + 4 + (self.consumed as usize % self.size) * 8;
         self.consumed = self.consumed.wrapping_add(1);
         let id = read::<u32>(p) as usize;
-        (id < QUEUE).then(|| (id, read::<u32>(p + 4) as usize))
+        (id < self.size).then(|| (id, read::<u32>(p + 4) as usize))
     }
 }

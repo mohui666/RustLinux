@@ -7,7 +7,7 @@ RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进�
 1. [构建脚本](../scripts/build.sh) 将 ELF64 内核的可加载内容和字库嵌进 `BOOTX64.EFI`，再用 [mkboot](../crates/tools/src/bin/mkboot.rs) 构造 FAT 格式的 EFI 启动卷。
 2. [UEFI 入口](../crates/kernel/boot/uefi.rs) 读取时间和可选的 [GOP 屏幕参数](https://uefi.org/specs/UEFI/2.10/12_Protocols_Console_Support.html#graphics-output-protocol)，为内核和页池预留物理地址 32 至 76 MiB，随后 128 MiB 作为根盘缓存，使用内存映射键[退出引导服务](https://uefi.org/specs/UEFI/2.10/07_Services_Boot_Services.html#efi-boot-services-exitbootservices)。随后切换页表和内核栈，跳到 `0x2010000`。图形窗口没有运行宿主终端程序。
 3. [内核](../crates/kernel/src/main.rs) 安装异常、陷阱与 TSS，借助 HPET 校准本地 APIC 的 100 Hz 定时器。Q35 提供一颗虚拟 CPU 与 384 MiB 内存。实现依赖固定 PCI 插槽和内存布局，启动脚本是设备配置的权威入口。
-4. [VirtIO PCI](../crates/kernel/src/virtio.rs) 使用现代设备能力和分离式队列，按 [VirtIO 规范](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) 发布描述符并回收已用缓冲区。磁盘、网卡、键盘、指针与宿主控制台共用这层传输。图形显示由固件交接的线性帧缓冲提供。
+4. [VirtIO PCI](../crates/kernel/src/virtio.rs) 使用现代设备能力和分离式队列，按 [VirtIO 规范](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) 发布描述符并回收已用缓冲区。磁盘、网卡、键盘、指针、随机数设备与宿主控制台共用这层传输。[随机数驱动](../crates/kernel/src/entropy.rs) 通过 VirtIO RNG 从 QEMU 获取数据，供 `getrandom`、`/dev/random` 和 `/dev/urandom` 读取。设备超时会返回错误。图形显示由固件交接的线性帧缓冲提供。
 5. [ELF 加载器](../crates/kernel/src/elf.rs) 校验架构和段范围，加载 `/bin/sh` 为 PID 1，返回用户态。Shell、工具和自测都受同一套地址检查约束。
 
 ## 调用与进程

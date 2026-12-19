@@ -350,6 +350,7 @@ fn main() -> io::Result<()> {
     g.verify_output(
         "kerneltest",
         concat!(
+            "ok  VirtIO entropy / getrandom / random devices / zero\n",
             "ok  readdir / rename / truncate / metadata / statfs / fsync\n",
             "ok  uname / domain / sysinfo / syslog / swap / clock / reboot policy\n",
             "ok  interval timer / signal mask / delayed delivery\n",

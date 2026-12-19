@@ -253,7 +253,30 @@ fn cpu() -> Result<()> {
     print!("ok  I/O bitmap / privilege / local descriptors\n");
     Ok(())
 }
+fn entropy() -> Result<()> {
+    let mut a = [0u8; PAGE];
+    let mut b = [0u8; PAGE];
+    let addr = a.as_mut_ptr() as usize;
+    check(call(GETRANDOM, 0, 0, 0)? == 0)?;
+    check(call(GETRANDOM, 0, 1, 0) == Err(EFAULT))?;
+    check(call(GETRANDOM, addr, 1, 6) == Err(EINVAL))?;
+    check(call(GETRANDOM, addr, PAGE, 0)? == PAGE)?;
+    check(a.iter().any(|&v| v != 0))?;
+    for path in ["/dev/urandom", "/dev/random"] {
+        let fd = open(path, RDONLY)?;
+        check(read(fd, &mut b)? == PAGE && b != a)?;
+        close(fd)?;
+        a = b;
+    }
+    let fd = open("/dev/zero", RDWR)?;
+    write(fd, &a)?;
+    check(read(fd, &mut b)? == PAGE && b.iter().all(|&v| v == 0))?;
+    close(fd)?;
+    print!("ok  VirtIO entropy / getrandom / random devices / zero\n");
+    Ok(())
+}
 pub fn run() -> Result<()> {
+    entropy()?;
     file_calls()?;
     machine()?;
     timers()?;

@@ -79,6 +79,7 @@ impl Kernel<'_> {
             GETPRIORITY | SETPRIORITY => self.priority(op, a, b, c),
             SYSLOG => self.syslog(a, b, c),
             SYSINFO => self.sysinfo(a),
+            GETRANDOM => self.getrandom(a, b, c),
             ADJTIMEX => self.adjtimex(a),
             SWAPON | SWAPOFF => self.swap_control(op, a),
             REBOOT => self.reboot(a, b, c),
