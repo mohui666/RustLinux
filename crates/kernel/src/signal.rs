@@ -1,10 +1,74 @@
-//! Linux signal masks and handler frames. i386 libc supplies the
-//! restorer. For native handlers SIGRETURN restores a kernel-saved context.
+//! Linux signal masks and native handler frames. SIGRETURN restores the saved context.
 use crate::{
     arch::Frame,
     process::{Kernel, State, Task},
 };
 use shared::abi::*;
+#[derive(Clone, Copy, Default)]
+struct Interval {
+    next: usize,
+    repeat: usize,
+}
+fn interval_ticks(data: [u8; 8]) -> Result<usize> {
+    let raw = u64::from_le_bytes(data);
+    let us = (raw >> 32) as usize;
+    if (raw as i32) < 0 || us >= 1_000_000 {
+        return Err(EINVAL);
+    }
+    Ok(raw as u32 as usize * HZ + us.div_ceil(1_000_000 / HZ))
+}
+impl Task {
+    fn clocks(&self, now: usize) -> [usize; 3] {
+        [now, self.ticks, self.ticks + self.system_ticks]
+    }
+    pub fn timers(&mut self, now: usize) {
+        for (i, clock) in self.clocks(now).into_iter().enumerate() {
+            let timer = &mut self.signals.timers[i];
+            if timer.next != 0 && timer.next <= clock {
+                timer.next = if timer.repeat == 0 {
+                    0
+                } else {
+                    clock + timer.repeat
+                };
+                self.post([14, 26, 27][i]);
+            }
+        }
+    }
+}
+impl Kernel<'_> {
+    pub fn interval(&mut self, op: usize, index: usize, arg: usize, prev: usize) -> Result<usize> {
+        let t = &mut self.tasks[self.current];
+        let now = *t.clocks(self.ticks).get(index).ok_or(EINVAL)?;
+        let timer = &mut t.signals.timers[index];
+        let output = if op == GETITIMER {
+            if arg == 0 {
+                return Err(EFAULT);
+            }
+            arg
+        } else {
+            prev
+        };
+        let mut entry = Interval::default();
+        if op == SETITIMER && arg != 0 {
+            let mut input = [0; 16];
+            t.space.read(arg, &mut input)?;
+            let words = input.as_chunks::<8>().0;
+            entry.repeat = interval_ticks(words[0])?;
+            let delay = interval_ticks(words[1])?;
+            if delay != 0 {
+                entry.next = now + delay;
+            }
+        }
+        if output != 0 {
+            let old = crate::info::usage(timer.repeat, timer.next.saturating_sub(now));
+            t.space.write(&mut self.mem, output, &old[..16])?;
+        }
+        if op == SETITIMER {
+            *timer = entry;
+        }
+        Ok(0)
+    }
+}
 const NOMASK: u32 = 1 << 30;
 const ONESHOT: u32 = 1 << 31;
 const UNBLOCKABLE: u32 = (1 << 8) | (1 << 18);
@@ -23,7 +87,7 @@ pub struct Signals {
     pub mask: u32,
     pending: u32,
     suspended: Option<u32>,
-    pub alarm: usize,
+    timers: [Interval; 3],
     saved: [(Frame, u32); 4],
     depth: usize,
 }
@@ -35,7 +99,7 @@ impl Signals {
     pub fn fork(&self) -> Self {
         Self {
             pending: 0,
-            alarm: 0,
+            timers: [Interval::default(); 3],
             ..*self
         }
     }
@@ -92,7 +156,7 @@ impl Task {
     }
     pub fn restore(&mut self) -> Result<()> {
         let s = &mut self.signals;
-        if s.depth == 0 || self.space.compat {
+        if s.depth == 0 {
             return Err(EINVAL);
         }
         s.depth -= 1;
@@ -107,13 +171,33 @@ impl Kernel<'_> {
         let s = &mut t.signals;
         match op {
             ALARM => {
-                let left = s.alarm.saturating_sub(self.ticks) / HZ;
-                s.alarm = if a as i32 > 0 {
+                let left = s.timers[0].next.saturating_sub(self.ticks).div_ceil(HZ);
+                s.timers[0].repeat = 0;
+                s.timers[0].next = if a as i32 > 0 {
                     self.ticks + (a as u32 as usize) * HZ
                 } else {
                     0
                 };
                 Ok(left)
+            }
+            SIGPROCMASK => {
+                let mut value = s.mask;
+                if b != 0 {
+                    let mut input = [0; 4];
+                    t.space.read(b, &mut input)?;
+                    let new = u32::from_le_bytes(input) & !UNBLOCKABLE;
+                    value = match a {
+                        0 => value | new,
+                        1 => value & !new,
+                        2 => new,
+                        _ => return Err(EINVAL),
+                    };
+                }
+                if c != 0 {
+                    t.space.write(&mut self.mem, c, &s.mask.to_le_bytes())?;
+                }
+                s.mask = value;
+                Ok(0)
             }
             SIGPENDING => {
                 t.space
@@ -158,7 +242,7 @@ impl Kernel<'_> {
                     };
                     return Ok(old.handler);
                 }
-                let w = if t.space.compat { 4 } else { 8 };
+                let w = 8;
                 let mut bytes = [0u8; 24];
                 let len = w * 2 + 8;
                 let mut action = old;
@@ -233,8 +317,9 @@ impl Kernel<'_> {
         if a.handler == 1 || (sig == CHILD && a.handler == 0) {
             return Ok(());
         }
-        if a.handler == 0 {
-            if (19..=22).contains(&sig) {
+        let trace_stop = t.trace.attached && sig != 9 && !core::mem::take(&mut t.trace.resume);
+        if a.handler == 0 || trace_stop {
+            if trace_stop || (19..=22).contains(&sig) {
                 t.state = State::Stopped(sig);
                 let parent = t.ppid;
                 if let Some(p) = self.tasks.iter_mut().find(|p| p.pid == parent) {
@@ -254,44 +339,15 @@ impl Kernel<'_> {
         }
         let saved_mask = s.suspended.take().unwrap_or(s.mask);
         let f = &mut t.frame;
-        if t.space.compat {
-            if a.handler >= crate::memory::COMPAT_END {
-                return Err(EFAULT);
-            }
-            let mut stack = [0u8; 32];
-            let mut pos = 0;
-            for (j, v) in [
-                a.restorer,
-                sig,
-                saved_mask as usize,
-                f.rax,
-                f.rcx,
-                f.rdx,
-                f.flags,
-                f.rip,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if j == 2 && a.flags & NOMASK != 0 {
-                    continue;
-                }
-                stack[pos..pos + 4].copy_from_slice(&(v as u32).to_le_bytes());
-                pos += 4;
-            }
-            f.rsp = f.rsp.checked_sub(pos).ok_or(EFAULT)?;
-            t.space.write(&mut self.mem, f.rsp, &stack[..pos])?;
-        } else {
-            if !(USER_BASE..USER_END).contains(&a.handler) || s.depth >= s.saved.len() {
-                return Err(EFAULT);
-            }
-            s.saved[s.depth] = (*f, saved_mask);
-            s.depth += 1;
-            f.rsp = (f.rsp.checked_sub(144).ok_or(EFAULT)? & !15) + 8;
-            f.rdi = sig;
-            t.space
-                .write(&mut self.mem, f.rsp, &a.restorer.to_le_bytes())?;
+        if !(USER_BASE..USER_END).contains(&a.handler) || s.depth >= s.saved.len() {
+            return Err(EFAULT);
         }
+        s.saved[s.depth] = (*f, saved_mask);
+        s.depth += 1;
+        f.rsp = (f.rsp.checked_sub(144).ok_or(EFAULT)? & !15) + 8;
+        f.rdi = sig;
+        t.space
+            .write(&mut self.mem, f.rsp, &a.restorer.to_le_bytes())?;
         f.rip = a.handler;
         s.mask |= a.mask;
         Ok(())

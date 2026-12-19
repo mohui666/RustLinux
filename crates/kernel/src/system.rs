@@ -1,8 +1,5 @@
-//! Process credentials, sessions and clock. i386 layouts use 32-bit time_t.
-use crate::{
-    arch::{in8, out8},
-    process::{Kernel, State},
-};
+//! Process credentials, sessions and clock. Time records use explicit field widths.
+use crate::process::{Kernel, State};
 use shared::{abi::*, fs::Meta};
 
 #[derive(Default, Clone, Copy)]
@@ -86,30 +83,21 @@ impl Credentials {
         Ok(0)
     }
 }
-fn cmos(reg: u8) -> u8 {
-    out8(0x70, reg);
-    in8(0x71)
-}
 pub fn rtc() -> usize {
-    let binary = cmos(11) & 4 != 0;
-    let read = |reg| {
-        let v = cmos(reg) as usize;
-        if binary { v } else { v / 16 * 10 + v % 16 }
-    };
+    // SAFETY: the firmware entry populated this immutable handoff page.
+    let clock = unsafe { &*(crate::handoff::HANDOFF as *const crate::handoff::Boot) };
+    let year = usize::from(clock.year);
+    let [sec, min, hour, day, month] = [
+        clock.second,
+        clock.minute,
+        clock.hour,
+        clock.day,
+        clock.month,
+    ]
+    .map(usize::from);
     let leap = |y: usize| {
         usize::from(y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400)))
     };
-    let (sec, min, hour, day, month, y) = loop {
-        if cmos(10) & 128 != 0 {
-            continue;
-        }
-        let sec = read(0);
-        let t = (sec, read(2), read(4), read(7), read(8), read(9));
-        if read(0) == sec {
-            break t;
-        }
-    };
-    let year = if y < 70 { 2000 + y } else { 1900 + y };
     let mut days = day.saturating_sub(1);
     for y in 1970..year {
         days += 365 + leap(y);
@@ -124,7 +112,7 @@ pub fn rtc() -> usize {
 impl Kernel<'_> {
     pub fn now(&self) -> usize {
         self.epoch
-            .wrapping_add((self.ticks * (1_000_000 / HZ) + self.micros) / 1_000_000)
+            .wrapping_add((self.machine.elapsed + self.micros) / 1_000_000)
     }
     pub fn system(&mut self, op: usize, a: usize, b: usize) -> Result<usize> {
         let i = self.current;
@@ -143,6 +131,15 @@ impl Kernel<'_> {
                 id.mask = a as u16 & 0o777;
             }
             GETPGRP => result = t.group,
+            GETPGID => {
+                let target = if a == 0 { t.pid } else { a };
+                result = self
+                    .tasks
+                    .iter()
+                    .find(|p| p.state != State::Free && p.pid == target)
+                    .ok_or(ESRCH)?
+                    .group;
+            }
             SETSID => {
                 if t.leader && id.euid != 0 {
                     return Err(EPERM);
@@ -167,6 +164,9 @@ impl Kernel<'_> {
                 target.group = if b == 0 { pid } else { b };
             }
             NICE => {
+                if (a as i32) < 0 {
+                    id.root()?;
+                }
                 let new = i64::from(t.priority) - i64::from(a as i32);
                 if new > 0 {
                     t.priority = new.min(32767) as u16;
@@ -184,7 +184,8 @@ impl Kernel<'_> {
                 let mut buf = [0; 4];
                 t.space.read(a, &mut buf)?;
                 self.micros = 0;
-                self.epoch = (u32::from_le_bytes(buf) as usize).wrapping_sub(self.ticks / HZ);
+                self.epoch = (u32::from_le_bytes(buf) as usize)
+                    .wrapping_sub(self.machine.elapsed / 1_000_000);
             }
             TIMES => {
                 if a != 0 {
@@ -199,17 +200,33 @@ impl Kernel<'_> {
                 }
                 result = self.ticks;
             }
-            UNAME => {
+            OLDUNAME | UNAME => {
+                let mut data = [0u8; 390];
+                let (name, arch) = ("RustLinux", "x86_64");
+                let fields = [
+                    name.as_bytes(),
+                    &self.hostname[..],
+                    ABI_RELEASE.as_bytes(),
+                    b"#1",
+                    arch.as_bytes(),
+                    &self.domain[..],
+                ];
+                for (chunk, value) in data.as_chunks_mut::<65>().0.iter_mut().zip(fields) {
+                    chunk[..value.len()].copy_from_slice(value);
+                }
+                t.space.write(
+                    &mut self.mem,
+                    a,
+                    &data[..if op == UNAME { 390 } else { 325 }],
+                )?;
+            }
+            OLDOLDUNAME => {
                 let mut data = [0u8; 45];
-                let strings = if t.space.compat {
-                    ["Linux", "", "0", ABI_RELEASE, "i386"]
-                } else {
-                    ["RustLinux", "", ABI_RELEASE, "0.3", "x86_64"]
-                };
+                let strings = ["RustLinux", "", ABI_RELEASE, "#1", "x86_64"];
                 for (slot, s) in data.as_chunks_mut::<9>().0.iter_mut().zip(strings) {
                     slot[..s.len()].copy_from_slice(s.as_bytes());
                 }
-                data[9..18].copy_from_slice(&self.hostname);
+                data[9..17].copy_from_slice(&self.hostname[..8]);
                 t.space.write(&mut self.mem, a, &data)?;
             }
             _ => return Err(ENOSYS),
@@ -221,18 +238,22 @@ impl Kernel<'_> {
 impl Kernel<'_> {
     pub fn accounting(&mut self, op: usize, a: usize, b: usize) -> Result<usize> {
         let now = self.now();
-        let elapsed = self.ticks * (1_000_000 / HZ);
+        let elapsed = self.machine.elapsed;
         let t = &mut self.tasks[self.current];
         let id = &mut t.id;
         match op {
-            SETHOSTNAME => {
+            SETHOSTNAME | SETDOMAINNAME => {
                 id.root()?;
-                if b > 8 {
+                if b > 64 {
                     return Err(EINVAL);
                 }
-                let mut name = [0u8; 9];
+                let mut name = [0u8; 65];
                 t.space.read(a, &mut name[..b])?;
-                self.hostname = name;
+                if op == SETHOSTNAME {
+                    self.hostname = name;
+                } else {
+                    self.domain = name;
+                }
             }
             SETGROUPS => {
                 id.root()?;
@@ -284,12 +305,7 @@ impl Kernel<'_> {
                     -1 => [t.child_ticks, t.child_system],
                     _ => return Err(EINVAL),
                 };
-                let mut data = [0u8; 72];
-                for (slot, ticks) in data.as_chunks_mut::<8>().0.iter_mut().zip(times) {
-                    slot[..4].copy_from_slice(&((ticks / HZ) as u32).to_le_bytes());
-                    slot[4..]
-                        .copy_from_slice(&((ticks % HZ * (1_000_000 / HZ)) as u32).to_le_bytes());
-                }
+                let data = crate::info::usage(times[0], times[1]);
                 t.space.write(&mut self.mem, b, &data)?;
             }
             GETTIMEOFDAY => {

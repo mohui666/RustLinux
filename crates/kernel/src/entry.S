@@ -32,6 +32,8 @@ load_gdt:
     mov gs, ax
     mov ax, 0x28
     ltr ax
+    mov ax, 0x38
+    lldt ax
     ret
 
 # enter(frame): switch to CPL 3. A trap returns here via the saved
@@ -76,10 +78,6 @@ isr_\n:
         # In the idle loop the clock interrupts ring 0, with no active task.
         test byte ptr [rsp+8], 3
         jnz 1f
-        push rax
-        mov al, 0x20
-        out 0x20, al
-        pop rax
         iretq
     1:
     .endif
@@ -136,9 +134,12 @@ kernel_fault:
     and rsp, -16
     call fatal_trap
     ud2
+isr_255:
+    iretq
 .section .rodata
 .global vectors
 vectors:
 .irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,128
     .quad isr_\i
 .endr
+    .quad isr_255

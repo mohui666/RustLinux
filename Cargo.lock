@@ -6,8 +6,27 @@ version = 4
 name = "kernel"
 version = "0.1.0"
 dependencies = [
+ "noto-sans-mono-bitmap",
+ "rustnet",
  "shared",
 ]
+
+[[package]]
+name = "libbaremetal-unifont"
+version = "0.1.0+unifont-17.0.01"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6902ee0dacd225cdb63f5378afbf9e91295bf66f8380c8127d930077182b29cd"
+
+[[package]]
+name = "noto-sans-mono-bitmap"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09b7b72dee69e4110d1b91fb8d497c1b74a54082da5738dff84136142c4f767b"
+
+[[package]]
+name = "rustnet"
+version = "0.1.0"
+source = "git+https://github.com/mohui666/RustNet.git?rev=3f29b03273c23280c7cc4ce04b5875b3cf31b8ba#3f29b03273c23280c7cc4ce04b5875b3cf31b8ba"
 
 [[package]]
 name = "shared"
@@ -17,6 +36,7 @@ version = "0.1.0"
 name = "tools"
 version = "0.1.0"
 dependencies = [
+ "libbaremetal-unifont",
  "shared",
 ]
 

@@ -1,6 +1,7 @@
 #![no_std]
 use core::fmt::{self, Write};
 pub use shared::abi::*;
+pub mod net;
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
@@ -9,12 +10,15 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
 }
 
 pub fn syscall(number: usize, a: usize, b: usize, c: usize) -> isize {
+    syscall5(number, a, b, c, 0, 0)
+}
+pub fn syscall5(number: usize, a: usize, b: usize, c: usize, d: usize, e: usize) -> isize {
     let result: isize;
     // SAFETY: the int 0x80 interrupt gate preserves all registers except
     // RAX. The kernel validates every address and count in user arguments.
     unsafe {
         core::arch::asm!("int 0x80",inlateout("rax") number=>result,
-            in("rdi") a,in("rsi") b,in("rdx") c);
+            in("rdi") a,in("rsi") b,in("rdx") c,in("r10") d,in("r8") e);
     }
     result
 }
@@ -46,8 +50,16 @@ impl Write for Output {
         write(self.0, s.as_bytes()).map_err(|_| fmt::Error)
     }
 }
+pub fn is_terminal(fd: usize) -> bool {
+    let mut size = [0u16; 4];
+    syscall(IOCTL, fd, 0x5413, size.as_mut_ptr() as usize) == 0
+}
 pub fn print_to(fd: usize, args: fmt::Arguments<'_>) {
-    if Output(fd).write_fmt(args).is_err() {
+    let error = fd == 2 && is_terminal(fd);
+    if (error && write(fd, b"\x1b[91m").is_err())
+        || Output(fd).write_fmt(args).is_err()
+        || (error && write(fd, b"\x1b[0m").is_err())
+    {
         exit(1);
     }
 }
@@ -168,6 +180,18 @@ pub fn reason(e: isize) -> &'static str {
         EPIPE => "broken pipe",
         ENAMETOOLONG => "name too long",
         ENOTEMPTY => "directory not empty",
+        ETIMEDOUT => "timed out",
+        ENOBUFS => "socket buffers exhausted",
+        ENETDOWN => "network down",
+        ENETUNREACH => "network unreachable",
+        ENOTSOCK => "not a socket",
+        EADDRINUSE => "address in use",
+        EADDRNOTAVAIL => "address unavailable",
+        EOPNOTSUPP => "operation unsupported",
+        ECONNRESET => "connection reset",
+        ECONNREFUSED => "connection refused",
+        ENOTCONN => "not connected",
+        EMSGSIZE => "message too large",
         _ => "system call failed",
     }
 }

@@ -3,36 +3,25 @@
 use crate::{
     disk,
     process::{Kernel, State},
+    procfs,
 };
 use shared::{abi::*, fs::*};
 
 pub const RAM: u16 = 0x0101;
-pub const FLOPPY: u16 = 0x021c;
-// The archived /etc/rc records /dev/fd1 as its root device.
-pub const ROOT_FD: u16 = 0x021d;
-pub const HD: u16 = 0x0305;
+pub const HD: u16 = 0xfe00;
 const MASK: u16 = 0x1fff;
 static mut RAM_DISK: [u8; SIZE] = [0; SIZE];
-static mut FD_CACHE: [u8; 1440 * BLOCK] = [0; 1440 * BLOCK];
 #[derive(Clone, Copy, Default)]
 struct Mount {
     point: u16,
     readonly: bool,
 }
-// Minix v1 stores only mtime on disk. Cache the other two timestamps
-// separately, as in the 32 resident inodes of early Linux.
-#[derive(Clone, Copy, Default)]
-pub struct Times {
-    inode: u16,
-    pub accessed: u32,
-    pub changed: u32,
-}
 pub struct Vfs<'a> {
+    device: disk::Disk,
     pub root_dev: u16,
-    times: [Times; 32],
-    disks: [Fs<'a>; 3],
-    mounts: [Mount; 3],
-    floppy_ready: bool,
+    proc_point: u16,
+    disks: [Fs<'a>; 2],
+    mounts: [Mount; 2],
 }
 fn volume(n: u16) -> usize {
     usize::from(n >> 13)
@@ -44,58 +33,49 @@ fn index(dev: u16, root: u16) -> Result<usize> {
     match dev {
         d if d == root => Ok(0),
         RAM => Ok(1),
-        FLOPPY | 0x0200 | 0x0208 => Ok(2),
         _ => Err(ENODEV),
     }
 }
 impl<'a> Vfs<'a> {
     pub fn dev(&self, n: u16) -> u16 {
-        [self.root_dev, RAM, FLOPPY][volume(n)]
+        if procfs::virtual_node(n) {
+            return 0x00ff;
+        }
+        [self.root_dev, RAM][volume(n)]
     }
-    pub fn new(root: Fs<'a>, root_dev: u16) -> Result<Self> {
-        // SAFETY: boot constructs one VFS; these disjoint BSS allocations
-        // are exclusively held by its two additional volumes.
-        let (ram, fd) = unsafe {
-            (
-                &mut *core::ptr::addr_of_mut!(RAM_DISK),
-                &mut *core::ptr::addr_of_mut!(FD_CACHE),
-            )
-        };
+    pub fn new(root: Fs<'a>, device: disk::Disk) -> Result<Self> {
+        // SAFETY: only the boot-time VFS owns this kernel-resident RAM volume.
+        let ram = unsafe { &mut *core::ptr::addr_of_mut!(RAM_DISK) };
         Ok(Self {
-            root_dev,
-            times: [Times::default(); 32],
-            disks: [root, Fs::format(ram)?, Fs::format(fd)?],
-            mounts: [Mount::default(); 3],
-            floppy_ready: false,
+            device,
+            root_dev: HD,
+            proc_point: root.lookup(ROOT, "/proc").unwrap_or(0),
+            disks: [root, Fs::format(ram)?],
+            mounts: [Mount::default(); 2],
         })
     }
-    pub fn times(&mut self, n: u16, mtime: u32) -> &mut Times {
-        let slot = self
-            .times
-            .iter()
-            .position(|t| t.inode == n)
-            .unwrap_or(self.times.len() - 1);
-        self.times[..=slot].rotate_right(1);
-        if self.times[0].inode != n {
-            self.times[0] = Times {
-                inode: n,
-                accessed: mtime,
-                changed: mtime,
-            };
+    fn touch(&mut self, n: u16, now: u32, modified: bool) -> Result<()> {
+        let mut meta = self.meta(n)?;
+        meta.changed = now;
+        if modified {
+            meta.time = now;
         }
-        &mut self.times[0]
+        self.update(n, meta)
     }
     pub fn split(&self, n: u16) -> (&Fs<'a>, u16) {
         (&self.disks[volume(n)], n & MASK)
     }
     pub fn writable(&self, n: u16) -> Result<()> {
-        if self.mounts[volume(n)].readonly {
+        if procfs::virtual_node(n) || self.mounts[volume(n)].readonly {
             Err(EROFS)
         } else {
             Ok(())
         }
     }
     pub fn meta(&self, n: u16) -> Result<Meta> {
+        if procfs::virtual_node(n) {
+            return Ok(procfs::meta(n));
+        }
         self.disks[volume(n)].meta(n & MASK)
     }
     pub fn update(&mut self, n: u16, m: Meta) -> Result<()> {
@@ -103,16 +83,29 @@ impl<'a> Vfs<'a> {
         self.disks[volume(n)].update(n & MASK, m)
     }
     pub fn len(&self, n: u16) -> Result<usize> {
+        if procfs::virtual_node(n) {
+            return Ok(0);
+        }
         self.disks[volume(n)].len(n & MASK)
     }
     pub fn is_dir(&self, n: u16) -> Result<bool> {
+        if procfs::virtual_node(n) {
+            return Ok(procfs::is_dir(n));
+        }
         self.disks[volume(n)].is_dir(n & MASK)
+    }
+    pub fn resize(&mut self, n: u16, len: usize) -> Result<()> {
+        self.writable(n)?;
+        self.disks[volume(n)].resize(n & MASK, len)
     }
     pub fn truncate(&mut self, n: u16) -> Result<()> {
         self.writable(n)?;
         self.disks[volume(n)].truncate(n & MASK)
     }
     pub fn read(&self, n: u16, pos: usize, out: &mut [u8]) -> Result<usize> {
+        if procfs::virtual_node(n) {
+            return Err(EINVAL);
+        }
         self.disks[volume(n)].read(n & MASK, pos, out)
     }
     pub fn write(&mut self, n: u16, pos: usize, buf: &[u8]) -> Result<usize> {
@@ -120,33 +113,22 @@ impl<'a> Vfs<'a> {
         self.disks[volume(n)].write(n & MASK, pos, buf)
     }
     pub fn reclaim(&mut self, n: u16) -> Result<()> {
+        if procfs::virtual_node(n) {
+            return Ok(());
+        }
         self.disks[volume(n)].reclaim(n & MASK)
     }
     pub fn setup(&mut self) -> Result<()> {
-        if self.root_dev == HD {
-            disk::setup()?;
-        }
         self.disks[0].validate()?;
         self.disks[1].validate()?;
         Ok(())
     }
     pub fn sync(&mut self) -> Result<()> {
-        if self.root_dev == ROOT_FD {
-            self.disks[0].flush(|i, b| crate::floppy::write_block(1, i, b))?;
-        } else {
-            disk::sync(&mut self.disks[0])?;
-        }
-        if self.floppy_ready {
-            self.disks[2].flush(|i, b| crate::floppy::write_block(0, i, b))?;
-        }
+        self.device.sync(&mut self.disks[0])?;
         Ok(())
     }
     pub fn block(&mut self, device: u16) -> Result<&mut Fs<'a>> {
         let v = index(device, self.root_dev)?;
-        if v == 2 && !self.floppy_ready {
-            self.disks[v].reload(|i, b| crate::floppy::read_track(0, i, b))?;
-            self.floppy_ready = true;
-        }
         Ok(&mut self.disks[v])
     }
     fn up(&self, n: u16) -> u16 {
@@ -163,6 +145,9 @@ impl<'a> Vfs<'a> {
         let base = if name == ".." { self.up(cur) } else { cur };
         let (fs, n) = self.split(base);
         let next = encode(volume(base), fs.lookup(n, name)?);
+        if next == self.proc_point {
+            return Ok(procfs::ROOT);
+        }
         for (v, m) in self.mounts.iter().enumerate().skip(1) {
             if next == m.point {
                 return Ok(encode(v, ROOT));
@@ -211,7 +196,11 @@ impl Kernel<'_> {
             }
             t.id.permit(self.fs.meta(n)?, 1)?;
             let parent = n;
-            n = self.fs.step(n, part, t.root)?;
+            n = if procfs::virtual_node(n) {
+                self.proc_step(n, part)?
+            } else {
+                self.fs.step(n, part, t.root)?
+            };
             if (matches!(last, FinalLink::Follow) || parts.peek().is_some() || path.ends_with('/'))
                 && self.fs.meta(n)?.mode & 0xf000 == LINK_MODE
             {
@@ -238,6 +227,17 @@ impl Kernel<'_> {
             return Ok(1);
         }
         while n != t.root {
+            if procfs::virtual_node(n) {
+                let mut buf = crate::syscall::Text::new();
+                self.proc_name(n, &mut buf)?;
+                let name = buf.as_bytes();
+                let pos = p.checked_sub(1 + name.len()).ok_or(ENAMETOOLONG)?;
+                out[pos] = b'/';
+                out[pos + 1..p].copy_from_slice(name);
+                n = self.proc_step(n, "..")?;
+                p = pos;
+                continue;
+            }
             let child = self.fs.up(n);
             let parent = self.fs.step(n, "..", t.root)?;
             let (fs, d) = self.fs.split(parent);
@@ -278,10 +278,10 @@ impl Kernel<'_> {
         m.gid = id.egid;
         m.time = self.now() as u32;
         m.device = device;
+        m.accessed = m.time;
+        m.changed = m.time;
         self.fs.update(n, m)?;
-        let times = self.fs.times(n, m.time);
-        times.accessed = m.time;
-        times.changed = m.time;
+        self.fs.touch(d, m.time, true)?;
         Ok(n)
     }
     pub fn symlink(&mut self, target: &str, new: &str) -> Result<usize> {
@@ -319,7 +319,61 @@ impl Kernel<'_> {
             return Err(EXDEV);
         }
         self.fs.disks[volume(n)].link_inode(n & MASK, d & MASK, name)?;
-        self.fs.times(n, self.fs.meta(n)?.time).changed = self.now() as u32;
+        let now = self.now() as u32;
+        self.fs.touch(n, now, false)?;
+        self.fs.touch(d, now, true)?;
+        Ok(0)
+    }
+    fn may_replace(&self, d: u16, n: u16) -> Result<()> {
+        let m = self.fs.meta(d)?;
+        let uid = self.tasks[self.current].id.euid;
+        if volume(d) != volume(n) || n & MASK == ROOT {
+            return Err(EBUSY);
+        }
+        if m.mode & 0o1000 != 0 && uid != 0 && uid != m.uid && uid != self.fs.meta(n)?.uid {
+            return Err(EPERM);
+        }
+        Ok(())
+    }
+    pub fn rename(&mut self, old: &str, new: &str) -> Result<usize> {
+        let (src, from) = self.parent(old)?;
+        let (dst, to) = self.parent(new)?;
+        if volume(src) != volume(dst) {
+            return Err(EXDEV);
+        }
+        let n = self.nofollow(old)?;
+        self.may_replace(src, n)?;
+        match self.nofollow(new) {
+            Ok(m) if m == n => return Ok(0),
+            Ok(m) => {
+                self.may_replace(dst, m)?;
+                if self.fs.is_dir(m)?
+                    && self.tasks.iter().any(|t| {
+                        !matches!(t.state, State::Free | State::Zombie(_))
+                            && (t.root == m || t.cwd == m)
+                    })
+                {
+                    return Err(EBUSY);
+                }
+            }
+            Err(ENOENT) => {}
+            Err(e) => return Err(e),
+        }
+        if src != dst && self.fs.is_dir(n)? {
+            self.tasks[self.current].id.permit(self.fs.meta(n)?, 2)?;
+        }
+        let v = volume(src);
+        if let Some(index) = self.fs.disks[v].rename(src & MASK, from, dst & MASK, to)? {
+            let m = encode(v, index);
+            if self.unused(m) {
+                self.fs.reclaim(m)?;
+            }
+        }
+        let now = self.now() as u32;
+        for d in [src, dst] {
+            self.fs.touch(d, now, true)?;
+        }
+        self.fs.touch(n, now, false)?;
         Ok(0)
     }
     pub fn remove(&mut self, path: &str, op: usize) -> Result<()> {
@@ -335,11 +389,7 @@ impl Kernel<'_> {
         {
             return Err(EBUSY);
         }
-        let m = self.fs.meta(d)?;
-        let uid = self.tasks[self.current].id.euid;
-        if m.mode & 0o1000 != 0 && uid != 0 && uid != m.uid && uid != self.fs.meta(n)?.uid {
-            return Err(EPERM);
-        }
+        self.may_replace(d, n)?;
         self.fs.disks[volume(d)].unlink(
             d & MASK,
             name,
@@ -349,6 +399,9 @@ impl Kernel<'_> {
                 Remove::File
             },
         )?;
+        let now = self.now() as u32;
+        self.fs.touch(n, now, false)?;
+        self.fs.touch(d, now, true)?;
         if self.unused(n) {
             self.fs.reclaim(n)?;
         }
@@ -388,19 +441,12 @@ impl Kernel<'_> {
                         || volume(t.exe) == v
                         || volume(t.space.library) == v)
             }) || self.files.volume_busy(v)
+                || self.mem.mapped_volume(v)
             {
                 return Err(EBUSY);
             }
             self.fs.sync()?;
             self.fs.mounts[v] = Mount::default();
-            for t in &mut self.fs.times {
-                if volume(t.inode) == v {
-                    *t = Times::default();
-                }
-            }
-            if v == 2 {
-                self.fs.floppy_ready = false;
-            }
         }
         Ok(0)
     }

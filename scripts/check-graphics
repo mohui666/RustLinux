@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Exercise local keyboard, virtual terminals, and the actual UEFI display."""
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import subprocess
+import tempfile
+import time
+
+os.chdir(Path(__file__).resolve().parents[1])
+PROMPT = b"> \x1b[0m\x1b[s"
+
+
+def expect(vm, marker, timeout=25):
+    data = bytearray()
+    deadline = time.monotonic() + timeout
+    while marker not in data:
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"waiting for {marker!r}, received {data[-600:]!r}")
+        if select.select([vm.stdout], [], [], 0.1)[0]:
+            chunk = os.read(vm.stdout.fileno(), 4096)
+            if not chunk:
+                raise RuntimeError(f"unexpected EOF after {data[-600:]!r}")
+            data.extend(chunk.replace(b"\r", b""))
+    return data
+
+
+def exercise(vm, channel, temp):
+    channel.settimeout(10)
+    replies = channel.makefile("rb")
+    assert "QMP" in json.loads(replies.readline())
+
+    def send(command, **args):
+        payload = {"execute": command, "arguments": args}
+        channel.sendall(json.dumps(payload).encode() + b"\n")
+        while True:
+            reply = json.loads(replies.readline())
+            if "error" in reply:
+                raise RuntimeError(reply["error"])
+            if "return" in reply:
+                return reply["return"]
+
+    def key(name):
+        send("human-monitor-command", **{"command-line": "sendkey " + name + " 32"})
+        time.sleep(0.075)
+
+    def command(line):
+        vm.stdin.write((line + "\n").encode())
+        vm.stdin.flush()
+        return expect(vm, PROMPT)
+
+    def view():
+        time.sleep(0.20)
+        shot = temp / "frame.ppm"
+        send("screendump", filename=str(shot))
+        head, dimensions, colors, pixels = shot.read_bytes().split(b"\n", 3)
+        w, h = map(int, dimensions.split())
+        assert (head, colors) == (b"P6", b"255") and len(pixels) == w * h * 3
+        return w, h, pixels
+
+    def click(x, y, shutdown=False):
+        send("input-send-event", events=[
+            {"type": "abs", "data": {"axis": axis, "value": round(v * 32767 / (size - 1))}}
+            for axis, v, size in (("x", x, width), ("y", y, height))
+        ])
+        for down in ((True,) if shutdown else (True, False)):
+            time.sleep(0.08)
+            send("input-send-event", events=[
+                {"type": "btn", "data": {"button": "left", "down": down}}
+            ])
+
+    send("qmp_capabilities")
+    assert b"x86_64 UEFI" in expect(vm, PROMPT)
+    for code in ("e", "c", "h", "o", "spc", "shift-k", "e", "y", "x", "backspace", "ret"):
+        key(code)
+    assert b"\nKey\n" in expect(vm, PROMPT)
+    command("echo screen-two > /dev/tty2")
+    command("cd /home")
+    width, height, first = view()
+    assert width >= 800 and height >= 600
+    key("alt-f2")
+    assert view()[2] != first
+    key("alt-f1")
+    assert view()[2] == first
+    command("echo 你好 > 工作记录.txt")
+    assert "\n你好\n".encode() in command("cat 工作记录.txt")
+    normal = view()[2]
+    assert normal != first
+    # Locate the actual title-bar dots instead of assuming a specific GOP mode.
+    def control(pixels, color):
+        dots = bytes.fromhex(color) * 9
+        index = pixels.index(dots)
+        assert index % 3 == 0
+        return (index // 3 % width + 4, index // 3 // width + 4)
+
+    click(*control(normal, "28c940"))
+    zoom = view()[2]
+    assert zoom != normal
+    click(*control(zoom, "28c940"))
+    normal = view()[2]
+    click(*control(normal, "febc43"))
+    minimized = view()[2]
+    assert minimized != normal
+    click(width // 2, height // 2)
+    restored = view()[2]
+    close = control(restored, "fe5f58")
+    # The cursor is away from the top rows of terminal output.
+    text = slice(width * (height // 4) * 3, width * (height // 3) * 3)
+    assert restored[text] == normal[text]
+    click(*close)
+    dialog = view()[2]
+    click(width // 2 - 64, height // 2 + 20)
+    assert view()[2] != dialog
+    click(*control(restored, "febc43"))
+    key("e")
+    assert view()[2] != minimized
+    click(*close)
+    key("esc")
+    assert view()[2] != dialog
+    for code in ("c", "h", "o", "spc", "o", "k", "ret"):
+        key(code)
+    assert b"\nok\n" in expect(vm, PROMPT)
+    click(*close)
+    # Power-off runs on button press. The VM may exit before button release.
+    click(width // 2 + 64, height // 2 + 20, shutdown=True)
+    expect(vm, b"sync complete | power off")
+    assert vm.wait(timeout=5) == 0
+    print(f"ok: {width}x{height} GOP, keyboard, VT switch, UTF-8, pointer, zoom, restore, shutdown")
+
+
+def main():
+    env = dict(os.environ, RUSTLINUX_FRAMEBUFFER="1", RUSTLINUX_DISPLAY="none", RUSTLINUX_NET="none")
+    for key in ("RUSTLINUX_FORWARD", "RUSTLINUX_HVC1", "RUSTLINUX_HVC2"):
+        env.pop(key, None)
+    with tempfile.TemporaryDirectory(dir="target") as directory:
+        temp = Path(directory).relative_to(Path.cwd()) if os.path.isabs(directory) else Path(directory)
+        endpoint = str(temp / "qmp")
+        args = ["./scripts/qemu.sh", "-snapshot", "-qmp", "unix:" + endpoint + ",server=on,wait=off"]
+        with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as vm:
+            try:
+                with socket.socket(socket.AF_UNIX) as channel:
+                    deadline = time.monotonic() + 15
+                    while True:
+                        try:
+                            channel.connect(endpoint)
+                            break
+                        except (FileNotFoundError, ConnectionRefusedError):
+                            if vm.poll() is not None or time.monotonic() > deadline:
+                                raise
+                            time.sleep(0.05)
+                    exercise(vm, channel, temp)
+            finally:
+                if vm.poll() is None:
+                    vm.kill()
+
+
+if __name__ == "__main__":
+    main()

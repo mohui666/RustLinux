@@ -1,97 +1,77 @@
-# RustLinux 启动与验证指南
+# 在 QEMU 中使用 RustLinux
 
-[返回首页](../README.md) · [内核与系统调用](kernel.md) · [历史发布](https://github.com/mohui666/RustLinux/releases)
+## 第一次启动
 
-主线只构建一个内核。默认启动 Rust 用户环境，`--legacy` 改用双软盘和历史 i386 用户程序。第一次运行请先[准备构建工具](#构建和验证)。
-
-| 用户环境 | Mac 启动器 | 临时运行 | 保留文件 |
-| --- | --- | --- | --- |
-| 原生 Rust | [RustLinux.command](../scripts/macos/RustLinux.command) | `./run --fresh` | `./run` |
-| 历史 i386 | [Legacy.command](../scripts/macos/Legacy.command) | `./run --legacy --fresh` | `./run --legacy` |
-
-## 原生 Shell
-
-双击 [RustLinux.command](../scripts/macos/RustLinux.command) 或运行 `./run`。看到 `rl:/ $` 后输入
+主线使用 x86-64 UEFI、Q35、现代 VirtIO PCI 和 TCG。宿主机需要 64 位环境，Apple Silicon 可以通过 QEMU 运行相同的客体镜像。请先安装 [rustup](https://rustup.rs/)、Git 和 Make。仓库的 [工具链文件](../rust-toolchain.toml) 会选择 Rust 编译器、裸机和 UEFI 目标。首次构建需要联网获取固定依赖。
 
 ```sh
-help
-echo "hello rust" > /home/note
-cat /home/note | wc
-sleep 10 &
-ps
-mount /dev/fd0 /mnt
-cat /mnt/hello
-umount /dev/fd0
-check
-abitest
-systest
-free
-swaptest
-free
-shutdown
+# macOS
+brew install llvm qemu
+
+# Debian / Ubuntu
+sudo apt-get install build-essential llvm qemu-system-x86 qemu-system-gui ovmf python3
 ```
-
-原生模式用 IDE 根盘及独立的 A 盘，支持 `mount /dev/ram /mnt`。用 `./run --fresh` 试用刚构建的用户程序。镜像构建完成后，两种用户环境都可以用 `--no-build` 跳过构建。
-
-`abitest` 验证进程、信号、权限和文件操作，`systest` 验证资源限制、伪终端、链接和库映射。`swaptest` 写入并读回 1,152 个私有页，可比较前后两次 `free` 的换页计数。
-
-## 历史 Shell
-
-双击 [Legacy.command](../scripts/macos/Legacy.command)。首次启动会下载并校验历史根盘。看到 `#` 后逐行输入
 
 ```sh
-echo RustLinux > /tmp/note
-ln -s note /tmp/link
-ls -l /tmp
-cat /tmp/link
-cat &
-jobs
-fg
+rustup show
+./run --gui --fresh
 ```
 
-最后一步把 cat 调回前台。按 Ctrl-Z 暂停，输入 `fg` 恢复，再按 Ctrl-C 结束。输入 `exit 99` 同步并关机。普通 `exit` 会重新登录。
+macOS 也可以双击 [RustLinux.command](../scripts/macos/RustLinux.command) 使用持久根盘。去掉 `--gui` 时，终端通过 VirtIO Console 与第一个虚拟终端交互。`--no-build` 直接使用最近一次构建的镜像。以 `shutdown` 结束，等待 `sync complete | power off`。
 
-![历史 Shell 中的符号链接和作业控制](jobs.png)
+如果脚本未找到固件，把 `RUSTLINUX_UEFI_CODE`、`RUSTLINUX_UEFI_VARS` 分别设为同一套 x86-64 OVMF 的代码和变量模板路径。Homebrew QEMU 的变量模板是共享的数据文件 `edk2-i386-vars.fd`。启动使用只读代码和临时变量快照。
 
-`./run --legacy --gui` 打开 VGA 窗口。在 Shell 输入 `echo second > /dev/tty2`，再到 VGA 窗口按左 Alt-F2 查看第二屏，左 Alt-F1 返回。默认只有第一屏启动登录 Shell。
+## 图形终端
 
-## 持久盘和历史版本
+![在 QEMU 内运行的图形 Shell](shell.png)
 
-主线第一次持久启动时在 `disks/main/` 创建工作副本。重建内核保留已有磁盘和盘内程序。加 `--fresh` 使用新构建的临时快照，关机后丢弃修改。QEMU 使用 16 MiB 内存和 8 MiB 交换盘快照。
+内核通过 UEFI GOP 帧缓冲直接绘制标题栏、壁纸、文字与光标。标题随工作目录更新，提示符颜色反映上一条命令的结果。界面参考 [Ghostty 的终端配色机制](https://ghostty.org/docs/features/theme) 与 Tokyo Night 色系。无需安装宿主终端主题。
 
-| 文件 | 用途 |
+| 操作 | 作用 |
 | --- | --- |
-| `disks/main/root.img` | 原生 IDE 根盘 |
-| `disks/main/floppy.img` | 原生 A 盘 |
-| `disks/main/legacy.img` | 历史 B 盘 |
-| `target/images/` | 构建镜像、临时测试盘和串口日志 |
-| `target/reference/` | 校验过的下载缓存 |
+| ↑、↓、←、→、Tab | 取回历史、移动插入点、补全命令或路径 |
+| Ctrl+A、Ctrl+E、Ctrl+W、Ctrl+K、Ctrl+U | 到行首、行尾，删除上一词、光标后的文本或前面的输入 |
+| Ctrl+L、`clear`、`history` | 清屏或查看当前会话的命令历史 |
+| Ctrl+C、Ctrl+Z、`bg PID`、`fg PID` | 中止前台程序、暂停和恢复作业 |
+| Alt+F1 至 Alt+F8 | 切换显示页。默认 Shell 在第一页，可用 `echo hello > /dev/tty2` 测试第二页 |
+| 红、黄、绿按钮 | 确认关机、收起、放大或恢复。收起后可点击或按键恢复，关机对话框可按 Esc 取消 |
 
-旧的 `disks/0.11/`、`disks/0.12/` 和 `disks/root.img` 保持原样。主线不自动读取或迁移它们。需要复现旧系统时，使用对应的 [v0.11.0](https://github.com/mohui666/RustLinux/releases/tag/v0.11.0) 或 [v0.12.0](https://github.com/mohui666/RustLinux/releases/tag/v0.12.0) 源码和随附说明。先关机并备份，使用磁盘副本。旧版启动参数已移除。
+英文键盘通过 VirtIO 输入，宿主控制台也可传送 UTF-8。显示支持常用中文及全角标点，虚拟机内没有拼音输入法。输出重定向到文件或管道时，命令会避开终端专用颜色。
 
-## 文件放在哪里
+## 根盘与数据
 
-- [crates](../crates/) 收纳工作区成员。内核和引导代码放在 `kernel/`，用户态放在 `user/`，共用接口放在 `shared/`，镜像与验收工具放在 `tools/`。
-- [scripts](../scripts/) 收纳维护脚本和 [Mac 启动器](../scripts/macos/)。根目录保留 `./run` 和 `Makefile` 两个操作入口。
-- 文档、截图放在 `docs/`。构建产物、临时镜像与日志放在 `target/`，持久盘只放在 `disks/`，两者均不提交。
-- 新增顶层条目前运行 [目录检查](../scripts/check-layout)。如确实需要新入口，在同一次提交中更新 [AGENTS.md](../AGENTS.md) 中的允许列表并说明用途。
+- `./scripts/build.sh` 生成 `target/images/boot.img`、`root.img` 和 `swap.img`。启动卷只保存 UEFI 应用和内嵌负载，ext2 根盘和交换盘分别对应 `/dev/vda` 与 `/dev/vdb`。
+- `./run --fresh` 对模板启用快照，关机后放弃本次写入。默认的 `./run` 首次复制模板至 `disks/main/root.img`，此后复用。更新代码或重建模板不会替换已有持久盘中的用户程序。
+- 请在关机后备份根盘。要使用新模板，可先将原持久盘另存到单独位置，再启动。历史镜像保持原样，对应代码见[历史发布](https://github.com/mohui666/RustLinux/releases)。主线不迁移、格式化或试用旧磁盘。
+- `df` 查看可用空间，`sync` 刷新磁盘。测试使用自己的临时盘。安装了 e2fsprogs 时，可在虚拟机关机后用 `e2fsck -fn target/images/test-root.img` 只读检查回归盘。
+
+## 网络实验
+
+默认 [QEMU 用户网络](https://www.qemu.org/docs/master/system/devices/net.html) 使用静态地址 `10.0.2.15/24`，网关为 `10.0.2.2`。`./run --offline --fresh` 不连接虚拟网卡，仍可使用本地套接字和 IPv4 回环。
+
+```sh
+ifconfig
+ping 10.0.2.2
+nettest
+cat /proc/net/dev
+cat /proc/net/arp
+netstat
+```
+
+在宿主上运行 `RUSTLINUX_FORWARD=hostfwd=tcp:127.0.0.1:19090-:9090 ./run --fresh`，在客体内运行 `tcpecho 9090`。然后从宿主的另一终端执行 `printf 'hello\n' | nc 127.0.0.1 19090`，可看到客体返回的数据。端口只绑定宿主回环地址。
 
 ## 构建和验证
 
-需要 rustup、Clang、LLD、llvm-objcopy、QEMU、Bash、curl、gzip 和 shasum。[工具链清单](../rust-toolchain.toml) 指定 Rust 和裸机编译目标。四个 Cargo 包只依赖本地代码。安装 rustup 后，macOS 可用 `brew install llvm lld qemu` 补齐构建工具。
-
-| 命令 | 核对内容 |
+| 命令 | 验证内容 |
 | --- | --- |
-| `make test` | 主线规则、格式、Clippy、宿主单元测试、三次原生 QEMU 启动与系统调用覆盖 |
-| `make test-legacy` | 历史 i386 登录、管道、软硬链接、脚本、作业控制和重新登录 |
-| `make test-all` | 串行运行以上两组测试 |
+| `make check` | 布局、文档、主线约束、格式、Clippy、共享库与工具测试 |
+| `make smoke` | 三次真实引导，测试用户进程、根盘持久化、系统调用、交换和双向网络 |
+| `make -j1 test-all` | 串行执行上述检查，再用 Python 3 标准库和 QMP 驱动键鼠，比较帧缓冲并验证关机 |
 
-历史环境日志在 `target/images/boot-0.log`，原生启动日志为同目录下的 `boot-1.log` 至 `boot-3.log`。测试使用独立磁盘。系统调用范围与实测差异见[内核对照表](kernel.md)。
+日志在 `target/images/boot-*.log`。验收镜像包含调用覆盖统计，正常启动会重新生成日常使用的镜像。各子系统的限制见[内核设计](kernel.md)。
 
 ## 来源
 
-[下载脚本](../scripts/legacy.sh) 从 Princeton OldLinux 镜像获取历史根盘并核验 SHA-256。[镜像工具](../crates/tools/src/bin/legacy.rs) 只修改工作副本。原版内核和根盘来源见[参考文件](kernel.md#参考文件)。
-
-## 许可证
-
-RustLinux 的原创代码和文档采用 [MIT 许可证](../LICENSE)。历史根盘和第三方程序沿用各自的许可条款。
+- [Linux 1.0 源码档案](https://www.kernel.org/pub/linux/kernel/v1.0/)与[校验值](https://cdn.kernel.org/pub/linux/kernel/v1.0/sha256sums.asc)用于核对接口编号和行为。仓库维护独立的 Rust 实现。
+- [RustNet](https://github.com/mohui666/RustNet) 由内核清单和锁文件固定到特定提交。项目采用 [MIT 许可](../LICENSE)。
+- 拉丁字形来自 [noto-sans-mono-bitmap](https://docs.rs/noto-sans-mono-bitmap/)，见[软件许可](licenses/noto-sans-mono-bitmap.txt)与[字体许可](licenses/noto-sans-mono.txt)。宽字形提取自 [GNU Unifont](https://unifoundry.com/unifont/) 的 libbaremetal-unifont 数据，见[许可](licenses/unifont.txt)。

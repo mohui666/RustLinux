@@ -1,3 +1,4 @@
+PYTHON ?= python3
 export PATH := $(HOME)/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$(PATH)
 
 .PHONY: run build fresh test smoke check
@@ -12,8 +13,10 @@ fresh:
 
 check:
 	./scripts/check-layout
+	./scripts/check-readme
 	./scripts/check-mainline
 	cargo fmt --all -- --check
+	rustfmt --check --edition 2024 crates/kernel/boot/uefi.rs
 	cargo clippy --locked --all-targets -- -D warnings
 	cargo clippy --locked --release --target x86_64-unknown-none -p kernel -p user -- -D warnings
 	cargo test --locked -p shared -p tools
@@ -24,15 +27,6 @@ smoke:
 
 test: check smoke
 
-.PHONY: legacy test-legacy
-legacy:
-	./run --legacy
-
-test-legacy: build
-	./scripts/legacy.sh --prepare
-	cargo run --locked --quiet -p tools --bin smoke -- --legacy
-
 .PHONY: test-all
-test-all:
-	$(MAKE) test
-	$(MAKE) test-legacy
+test-all: test
+	$(PYTHON) scripts/check-graphics

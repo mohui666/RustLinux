@@ -2,7 +2,7 @@ use shared::{abi::*, fs::*};
 use std::{env, fs, process::ExitCode};
 
 fn populate(fs: &mut Fs<'_>, sh: &[u8], commands: &[u8]) -> Result<()> {
-    for dir in ["/bin", "/etc", "/tmp", "/home", "/dev", "/mnt"] {
+    for dir in ["/bin", "/etc", "/tmp", "/home", "/dev", "/mnt", "/proc"] {
         fs.create(ROOT, dir, DIR | 0o755)?;
     }
     for (name, kind, device) in [
@@ -13,8 +13,8 @@ fn populate(fs: &mut Fs<'_>, sh: &[u8], commands: &[u8]) -> Result<()> {
         ("null", CHAR, 0x103),
         ("port", CHAR, 0x104),
         ("ram", BLK, 0x101),
-        ("hdb", BLK, 0x305),
-        ("fd0", BLK, 0x21c),
+        ("vda", BLK, 0xfe00),
+        ("vdb", BLK, 0xfe10),
     ] {
         let n = fs.create(
             ROOT,
@@ -32,10 +32,58 @@ fn populate(fs: &mut Fs<'_>, sh: &[u8], commands: &[u8]) -> Result<()> {
         }
     }
     for name in [
-        "echo", "cat", "ls", "pwd", "mkdir", "rmdir", "rm", "ln", "cp", "touch", "ps", "sleep",
-        "kill", "wc", "uname", "uptime", "free", "sync", "check", "yes", "head", "stat", "mount",
-        "umount", "chmod", "chown", "date", "id", "mknod", "chroot", "env", "abitest", "hostname",
-        "readlink", "systest", "swaptest", "groups",
+        "echo",
+        "cat",
+        "ls",
+        "pwd",
+        "mkdir",
+        "rmdir",
+        "rm",
+        "ln",
+        "cp",
+        "mv",
+        "truncate",
+        "df",
+        "touch",
+        "ps",
+        "sleep",
+        "kill",
+        "wc",
+        "uname",
+        "uptime",
+        "free",
+        "sync",
+        "check",
+        "yes",
+        "head",
+        "stat",
+        "mount",
+        "umount",
+        "chmod",
+        "chown",
+        "date",
+        "id",
+        "mknod",
+        "chroot",
+        "env",
+        "abitest",
+        "hostname",
+        "readlink",
+        "systest",
+        "swaptest",
+        "groups",
+        "netstat",
+        "ifconfig",
+        "ping",
+        "tcp",
+        "udp",
+        "tcpecho",
+        "nettest",
+        "kerneltest",
+        "swapon",
+        "swapoff",
+        "domainname",
+        "dmesg",
     ] {
         fs.link(ROOT, "/bin/box", &format!("/bin/{name}"))?;
     }
@@ -60,19 +108,7 @@ fn run() -> std::io::Result<()> {
     let commands = fs::read(&argv[2])?;
     Fs::format(&mut disk)
         .and_then(|mut f| populate(&mut f, &shell, &commands))
-        .map_err(|e| std::io::Error::other(format!("Minix error {e}")))?;
-    let mut fd = vec![0u8; 1440 * BLOCK];
-    Fs::format(&mut fd)
-        .and_then(|mut volume| {
-            let n = volume.create(ROOT, "hello", FILE | 0o644)?;
-            volume.write(n, 0, b"RustLinux floppy drive A\n")?;
-            Ok(())
-        })
-        .map_err(|e| std::io::Error::other(format!("floppy {e}")))?;
-    fs::write(
-        std::path::Path::new(&argv[3]).with_file_name("floppy.img"),
-        fd,
-    )?;
+        .map_err(|e| std::io::Error::other(format!("ext2 error {e}")))?;
     use std::io::Write;
     let mut swap = fs::File::create(std::path::Path::new(&argv[3]).with_file_name("swap.img"))?;
     let mut map = [0u8; PAGE];

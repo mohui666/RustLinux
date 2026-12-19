@@ -10,3 +10,18 @@ jobs:
       - run: ./scripts/check-layout
       - run: ./scripts/check-readme
       - run: ./scripts/check-mainline
+  kernel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install emulator and image tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends llvm qemu-system-x86 ovmf e2fsprogs
+      - run: rustup show
+      - run: make -j1 test-all
+      - name: Read-only verification of ext2 volumes
+        run: |
+          /usr/sbin/e2fsck -fn target/images/root.img
+          /usr/sbin/e2fsck -fn target/images/test-root.img

@@ -1,138 +1,150 @@
-//! Primary IDE slave, 28-bit LBA, one sector per PIO transaction.
-use crate::arch::{in8, in16, out8, out16};
+//! Modern VirtIO block requests use a descriptor chain for the header,
+//! data (if any), and the completion status. DMA never uses task pointers.
+use crate::virtio::{self, Queue, Ring, Transport};
 use shared::{
     abi::*,
-    fs::{Fs, SIZE},
+    fs::{BLOCK, Fs, SIZE},
 };
 
-const DATA: u16 = 0x1f0;
-use core::sync::atomic::{AtomicUsize, Ordering};
-static START: AtomicUsize = AtomicUsize::new(0);
-static CAPACITY: AtomicUsize = AtomicUsize::new(0);
-const STATUS: u16 = 0x1f7;
+#[repr(C, align(4096))]
+struct Buffers {
+    ring: Ring,
+    data: [u8; PAGE],
+    header: [u64; 2],
+    status: u8,
+}
+impl Buffers {
+    const EMPTY: Self = Self {
+        ring: Ring::EMPTY,
+        data: [0; PAGE],
+        header: [0; 2],
+        status: 0,
+    };
+}
+static mut BUFFERS: [Buffers; 3] = [const { Buffers::EMPTY }; 3];
 static mut IMAGE: [u8; SIZE] = [0; SIZE];
+const FLUSH: u32 = 1 << 9;
 
-enum Phase {
-    Ready,
-    Transfer,
+pub struct Disk {
+    queue: Queue,
+    sectors: usize,
+    ptr: *mut Buffers,
+    failed: bool,
 }
-fn wait(phase: Phase) -> Result<()> {
-    for _ in 0..1_000_000 {
-        let state = in8(STATUS);
-        if state == 0xff || state == 0 {
+impl Disk {
+    pub fn open(slot: u8) -> Result<Self> {
+        let index = match slot {
+            virtio::ROOT => 0,
+            virtio::SWAP => 1,
+            _ => return Err(ENODEV),
+        };
+        let mut transport = Transport::open(slot, 2, FLUSH)?;
+        if transport.features & FLUSH == 0 {
+            return Err(EOPNOTSUPP);
+        }
+        let sectors = transport.sectors();
+        // SAFETY: each block device is opened once during bootstrap and
+        // uses a distinct, pinned set of buffers for its lifetime.
+        let (ptr, ring) = unsafe {
+            let p = core::ptr::addr_of_mut!(BUFFERS)
+                .cast::<Buffers>()
+                .add(index);
+            (p, core::ptr::addr_of_mut!((*p).ring))
+        };
+        let queue = transport.queue(0, ring)?;
+        transport.ready();
+        Ok(Self {
+            queue,
+            sectors,
+            ptr,
+            failed: false,
+        })
+    }
+    fn request(&mut self, op: u32, lba: usize, len: usize) -> Result<()> {
+        if self.failed || len > PAGE || !len.is_multiple_of(512) || lba + len / 512 > self.sectors {
             return Err(EIO);
         }
-        if state & 0x80 != 0 {
-            continue;
+        // SAFETY: static transport buffers belong to this disk. There is
+        // one request at a time, and the prior one completed successfully.
+        let (header, data, status) = unsafe {
+            let b = self.ptr;
+            let h = core::ptr::addr_of_mut!((*b).header);
+            h.write_volatile([op as u64, lba as u64]);
+            let status = core::ptr::addr_of_mut!((*b).status);
+            status.write_volatile(0xff);
+            (
+                h as usize,
+                core::ptr::addr_of_mut!((*b).data) as usize,
+                status,
+            )
+        };
+        self.queue
+            .descriptor(0, header, 16, false, Some(if len == 0 { 2 } else { 1 }));
+        if len != 0 {
+            self.queue.descriptor(1, data, len, op == 0, Some(2));
         }
-        if state & 0x21 != 0 {
-            return Err(EIO);
-        }
-        if matches!(phase, Phase::Ready) || state & 8 != 0 {
-            return Ok(());
-        }
-    }
-    Err(EIO)
-}
-fn command(lba: usize, op: u8) -> Result<()> {
-    out8(0x1f6, 0xf0 | ((lba >> 24) & 15) as u8);
-    for _ in 0..4 {
-        in8(0x3f6);
-    }
-    wait(Phase::Ready)?;
-    out8(0x1f2, 1);
-    out8(0x1f3, lba as u8);
-    out8(0x1f4, (lba >> 8) as u8);
-    out8(0x1f5, (lba >> 16) as u8);
-    out8(STATUS, op);
-    wait(Phase::Transfer)
-}
-fn sector(lba: usize, data: &mut [u8; 512]) -> Result<()> {
-    command(lba, 0x20)?;
-    for word in data.as_chunks_mut::<2>().0 {
-        *word = in16(DATA).to_le_bytes();
-    }
-    Ok(())
-}
-// Discover the emulated drive with IDENTIFY and select either a raw Minix
-// volume or the first Minix primary partition in its DOS partition table.
-fn geometry() -> Result<(usize, usize)> {
-    command(0, 0xec)?;
-    let mut id = [0u16; 256];
-    for x in &mut id {
-        *x = in16(DATA);
-    }
-    let size = id[60] as usize | ((id[61] as usize) << 16);
-    if size < 16 {
-        return Err(EIO);
-    }
-    let mut record = [0; 512];
-    sector(0, &mut record)?;
-    if record[510..] == [0x55, 0xaa] {
-        for part in record[446..510].as_chunks::<16>().0 {
-            if matches!(part[4], 0x80 | 0x81) {
-                let base = u32::from_le_bytes(part[8..12].try_into().map_err(|_| EIO)?) as usize;
-                let count = u32::from_le_bytes(part[12..].try_into().map_err(|_| EIO)?) as usize;
-                if base == 0 || count < 16 || base + count > size {
-                    return Err(EIO);
-                }
-                return Ok((base, count));
+        self.queue.descriptor(2, status as usize, 1, true, None);
+        self.queue.submit(0);
+        self.queue.kick();
+        for _ in 0..2_000_000 {
+            if let Some((id, n)) = self.queue.pop() {
+                // SAFETY: the used ring has returned ownership to the CPU.
+                let ok = unsafe { status.read_volatile() == 0 };
+                return if id == 0 && ok && n == if op == 0 { len + 1 } else { 1 } {
+                    Ok(())
+                } else {
+                    Err(EIO)
+                };
             }
+            core::hint::spin_loop();
         }
+        self.failed = true;
+        Err(ETIMEDOUT)
     }
-    Ok((0, size))
-}
-pub fn setup() -> Result<()> {
-    let (base, count) = geometry()?;
-    if base != START.load(Ordering::Relaxed) {
-        return Err(EIO);
-    }
-    CAPACITY.store(count, Ordering::Relaxed);
-    Ok(())
-}
-pub fn boot_device() -> u16 {
-    // SAFETY: the BIOS stub saves DL outside the IVT/BDA at physical 0x500.
-    if unsafe { (0x500 as *const u8).read_volatile() } < 0x80 {
-        crate::vfs::ROOT_FD
-    } else {
-        crate::vfs::HD
-    }
-}
-pub fn load() -> Result<Fs<'static>> {
-    // SAFETY: called once at boot. Fs obtains exclusive ownership of this BSS
-    // buffer for the lifetime of the kernel. No DMA or IRQ handlers touch it.
-    let img = unsafe { &mut *core::ptr::addr_of_mut!(IMAGE) };
-    if boot_device() == crate::vfs::ROOT_FD {
-        let root = &mut img[..1440 * 1024];
-        for (i, buf) in root.as_chunks_mut::<9216>().0.iter_mut().enumerate() {
-            crate::floppy::read_track(1, i, buf)?;
-        }
-        return Fs::mount(root);
-    }
-    out8(0x3f6, 2);
-    let (base, count) = geometry()?;
-    START.store(base, Ordering::Relaxed);
-    let n = count.min(SIZE / 512);
-    for (lba, bytes) in img.as_chunks_mut::<512>().0.iter_mut().take(n).enumerate() {
-        sector(base + lba, bytes)?;
-    }
-    Fs::mount(&mut img[..n * 512])
-}
-pub fn sync(fs: &mut Fs<'_>) -> Result<()> {
-    fs.flush(|block, bytes| {
-        for (i, sector) in bytes.as_chunks::<512>().0.iter().enumerate() {
-            let lba = block * 2 + i;
-            if lba >= CAPACITY.load(Ordering::Relaxed) {
-                return Err(EIO);
-            }
-            command(START.load(Ordering::Relaxed) + lba, 0x30)?;
-            for word in sector.as_chunks::<2>().0 {
-                out16(DATA, u16::from_le_bytes([word[0], word[1]]));
-            }
-            wait(Phase::Ready)?;
+    pub fn read(&mut self, lba: usize, buf: &mut [u8]) -> Result<()> {
+        self.request(0, lba, buf.len())?;
+        // SAFETY: the completed request filled this bounded private buffer.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                core::ptr::addr_of!((*self.ptr).data).cast(),
+                buf.as_mut_ptr(),
+                buf.len(),
+            );
         }
         Ok(())
-    })?;
-    out8(STATUS, 0xe7);
-    wait(Phase::Ready)
+    }
+    pub fn write(&mut self, lba: usize, buf: &[u8]) -> Result<()> {
+        if self.failed || buf.len() > PAGE {
+            return Err(EIO);
+        }
+        // SAFETY: no current request, and the bounce buffer is at least buf.len().
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                buf.as_ptr(),
+                core::ptr::addr_of_mut!((*self.ptr).data).cast(),
+                buf.len(),
+            );
+        }
+        self.request(1, lba, buf.len())
+    }
+    pub fn load(&mut self, bytes: &mut [u8]) -> Result<()> {
+        if self.sectors != bytes.len() / 512 {
+            return Err(EINVAL);
+        }
+        for (i, chunk) in bytes.chunks_mut(PAGE).enumerate() {
+            self.read(i * (PAGE / 512), chunk)?;
+        }
+        Ok(())
+    }
+    pub fn sync(&mut self, fs: &mut Fs<'_>) -> Result<()> {
+        fs.flush(|block, bytes| self.write(block * (BLOCK / 512), bytes))?;
+        self.request(4, 0, 0)
+    }
+}
+pub fn load() -> Result<(Fs<'static>, Disk)> {
+    let mut disk = Disk::open(virtio::ROOT)?;
+    // SAFETY: boot obtains exclusive ownership once, then transfers it to Fs.
+    let bytes = unsafe { &mut *core::ptr::addr_of_mut!(IMAGE) };
+    disk.load(bytes)?;
+    Ok((Fs::mount(bytes)?, disk))
 }

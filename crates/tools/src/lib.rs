@@ -2,12 +2,11 @@
 use shared::{abi::*, fs::*};
 pub const IMAGES: &str = "target/images";
 
-/// Preserve existing nodes from the archive. Supply the missing virtual
-/// consoles, serial ports and four master/slave pairs on the working disk.
+/// Populate virtual consoles, serial ports and pseudoterminals.
 pub fn terminals(fs: &mut Fs<'_>) -> Result<()> {
     for (prefix, start, count, base) in [
         ("tty", 1, 8, 1),
-        ("ttyS", 0, 2, 64),
+        ("hvc", 1, 2, 64),
         ("ptyp", 0, 4, 128),
         ("ttyp", 0, 4, 192),
     ] {

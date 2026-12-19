@@ -13,7 +13,7 @@
 <g font-family="Menlo,Consolas,monospace" font-weight="bold">
 <text x="112" y="68" font-size="18" fill="#69f8d7" letter-spacing="3">OPERATING SYSTEM</text>
 <text x="59" y="181" font-family="Arial,Helvetica,sans-serif" font-size="92" font-weight="700" fill="#f3f7fe" letter-spacing="-4">Rust<tspan fill="#69f8d7">Linux</tspan></text>
-<text x="65" y="241" fill="#bdcddd" font-size="19" letter-spacing="2" xml:space="preserve">BIOS  /  KERNEL  /  SHELL</text>
+<text x="65" y="241" fill="#bdcddd" font-size="19" letter-spacing="2" xml:space="preserve">UEFI  /  KERNEL  /  SHELL</text>
 </g>
 <path d="M589 81h67l36 18 M1011 219h-67l-36-18" stroke="#109d9e" opacity=".57" fill="none"/><circle cx="589" cy="81" r="2.5" fill="#69f8d7"/><circle cx="1011" cy="219" r="2.5" fill="#69f8d7"/><path d="M575 98h67l36 18 M1025 202h-67l-36-18" stroke="#109d9e" opacity=".57" fill="none"/><circle cx="575" cy="98" r="2.5" fill="#69f8d7"/><circle cx="1025" cy="202" r="2.5" fill="#69f8d7"/><path d="M561 115h67l36 18 M1039 185h-67l-36-18" stroke="#109d9e" opacity=".57" fill="none"/><circle cx="561" cy="115" r="2.5" fill="#69f8d7"/><circle cx="1039" cy="185" r="2.5" fill="#69f8d7"/><path d="M547 132h67l36 18 M1053 168h-67l-36-18" stroke="#109d9e" opacity=".57" fill="none"/><circle cx="547" cy="132" r="2.5" fill="#69f8d7"/><circle cx="1053" cy="168" r="2.5" fill="#69f8d7"/>
 <path d="M800 115v119m-108-88v48m216-48v48M800 40v48" stroke-dasharray="3 6" stroke="#cbfff2"/><g transform="translate(800 196)" stroke="#109d9e" stroke-width="1.6" stroke-linejoin="round">

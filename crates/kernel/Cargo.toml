@@ -10,6 +10,8 @@ workspace = true
 
 [dependencies]
 shared = { path = "../shared" }
+rustnet = { git = "https://github.com/mohui666/RustNet.git", rev = "3f29b03273c23280c7cc4ce04b5875b3cf31b8ba" }
+noto-sans-mono-bitmap = { version = "=0.4.0", default-features = false, features = ["regular", "size_20", "size_24", "unicode-basic-latin"] }
 
 [features]
 trace = []

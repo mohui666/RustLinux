@@ -7,7 +7,7 @@ use crate::{
 };
 use shared::{
     abi::*,
-    fs::{NAME, ROOT},
+    fs::ROOT,
     sched::{Budget, choose},
 };
 
@@ -40,12 +40,15 @@ impl State {
 #[derive(Default)]
 pub struct Task {
     pub id: crate::system::Credentials,
+    pub cpu: crate::debug::Cpu,
+    pub trace: crate::debug::Trace,
     pub session: usize,
     pub leader: bool,
     pub has_tty: bool,
     pub channel: usize,
     pub select_until: Option<usize>,
     pub limits: [[u32; 2]; 6],
+    pub sem_wait: Option<(usize, usize, bool)>,
     pub tty_wait: Option<(usize, usize)>,
     pub priority: u16,
     pub root: u16,
@@ -58,11 +61,12 @@ pub struct Task {
     pub pid: usize,
     pub exe: u16,
     pub ppid: usize,
+    pub exit_signal: usize,
     pub group: usize,
     pub state: State,
     pub counter: u16,
     pub ticks: usize,
-    pub name: [u8; NAME],
+    pub name: [u8; 32],
     pub frame: Frame,
     pub space: Space,
     pub fds: [Option<usize>; FD_COUNT],
@@ -70,49 +74,72 @@ pub struct Task {
 }
 pub struct Kernel<'a> {
     pub fs: crate::vfs::Vfs<'a>,
-    pub hostname: [u8; 9],
+    pub hostname: [u8; 65],
+    pub domain: [u8; 65],
+    pub machine: crate::info::Machine,
     pub timezone: [u8; 8],
     pub micros: usize,
     pub epoch: usize,
     pub setup_done: bool,
-    pub calls: u128,
-    pub nosys: u128,
+    pub calls: [u64; 3],
+    pub nosys: [u64; 3],
+    pub net: crate::net::Network,
+    pub ipc: crate::ipc::Ipc,
+    pub modules: crate::modules::Modules,
     pub mem: Memory,
     pub tasks: [Task; SLOTS],
     pub files: Files,
     pub ticks: usize,
     pub current: usize,
     pub terminals: [crate::tty::Tty; 18],
+    pub keyboard: crate::input::Input,
+    pub pointer: Option<crate::input::Input>,
     pub active: usize,
+    pub idle_ticks: usize,
+    pub kernel_ticks: usize,
     next_pid: usize,
 }
+fn initial_name() -> [u8; 65] {
+    let mut out = [0; 65];
+    out[..6].copy_from_slice(b"(none)");
+    out
+}
 pub fn boot() -> Result<()> {
-    let fs = disk::load()?;
+    let (fs, device) = disk::load()?;
     let mut mem = Memory::new();
     mem.swap.start()?;
-    let legacy = fs.lookup(ROOT, "/etc/rustinit").ok();
-    let executable = legacy.unwrap_or(fs.lookup(ROOT, "/bin/sh")?);
+    let executable = fs.lookup(ROOT, "/bin/sh")?;
     let (space, frame) = elf::image(&fs, executable, &mut mem, &Args::shell())?;
     let mut kernel = Kernel {
-        fs: crate::vfs::Vfs::new(fs, disk::boot_device())?,
-        hostname: *b"(none)\0\0\0",
+        fs: crate::vfs::Vfs::new(fs, device)?,
+        hostname: initial_name(),
+        domain: initial_name(),
+        machine: crate::info::Machine::new(),
         timezone: [0; 8],
         micros: 0,
         epoch: crate::system::rtc(),
         setup_done: false,
-        calls: 0,
-        nosys: 0,
+        calls: [0; 3],
+        nosys: [0; 3],
+        net: crate::net::Network::new()?,
+        ipc: crate::ipc::Ipc::default(),
+        modules: crate::modules::Modules::new(),
         mem,
         tasks: core::array::from_fn(|_| Task::default()),
         files: Files::new(),
         ticks: 0,
         current: 0,
         terminals: core::array::from_fn(crate::tty::Tty::new),
+        keyboard: crate::input::Input::keyboard()?,
+        pointer: crate::input::Input::pointer()?,
         active: 0,
+        idle_ticks: 0,
+        kernel_ticks: 0,
         next_pid: 2,
     };
     let init = &mut kernel.tasks[0];
     init.pid = 1;
+    init.exit_signal = 17;
     init.limits = [[0x7fffffff; 2]; 6];
     init.exe = executable;
     init.priority = PRIORITY;
@@ -120,9 +147,6 @@ pub fn boot() -> Result<()> {
     init.has_tty = true;
     init.id.mask = 0o022;
     init.session = 1;
-    if space.compat || legacy.is_some() {
-        kernel.terminals[0].cooked();
-    }
     init.group = 1;
     init.name[..2].copy_from_slice(b"sh");
     init.counter = PRIORITY;
@@ -131,17 +155,26 @@ pub fn boot() -> Result<()> {
     init.fds[..3].copy_from_slice(&[Some(0), Some(1), Some(1)]);
     init.space = space;
     init.frame = frame;
-    kernel.terminals[0].output(b"RustLinux | x86_64 | 16 MiB | 100 Hz\n");
-    if legacy.is_some() {
-        init.name[..4].copy_from_slice(b"init");
-        kernel.terminals[0].output(b"root: Minix v1 on fd1 | init: /etc/rustinit | i386 a.out\n");
-    } else {
-        kernel.terminals[0].output(b"root: Minix v1 on hdb | init: /bin/sh (pid 1, ring 3)\n");
-    }
+    kernel.terminals[0].output(b"RustLinux | x86_64 UEFI | 16 MiB arena | 100 Hz\n");
+    kernel.terminals[0].output(b"root: ext2 on vda | init: /bin/sh (pid 1, ring 3)\n");
+    use core::fmt::Write;
+    let _ = writeln!(
+        kernel.machine,
+        "<6>RustLinux {ABI_RELEASE} x86_64  APIC {HZ} Hz"
+    );
+    let _ = writeln!(
+        kernel.machine,
+        "<6>ext2 root {:04x}, swap vdb",
+        kernel.fs.root_dev
+    );
+    let _ = kernel.net.report(&mut kernel.machine);
     kernel.run()
 }
 
 impl Kernel<'_> {
+    pub fn last_pid(&self) -> usize {
+        self.next_pid - 1
+    }
     pub fn uselib(&mut self, addr: usize) -> Result<usize> {
         let i = self.current;
         let n = if addr == 0 {
@@ -151,7 +184,7 @@ impl Kernel<'_> {
             let name = self.tasks[i].space.cstr(addr, &mut buf)?;
             let n = self.resolve(name)?;
             let m = self.fs.meta(n)?;
-            if m.mode & 0xf000 != shared::fs::FILE {
+            if crate::procfs::virtual_node(n) || m.mode & 0xf000 != shared::fs::FILE {
                 return Err(ENOEXEC);
             }
             self.tasks[i].id.permit(m, 4)?;
@@ -180,6 +213,7 @@ impl Kernel<'_> {
     }
     pub fn unused(&self, n: u16) -> bool {
         !self.files.open(n)
+            && !self.mem.mapped(n)
             && !self
                 .tasks
                 .iter()
@@ -199,11 +233,17 @@ impl Kernel<'_> {
     }
     fn tick(&mut self) -> Result<()> {
         self.ticks += 1;
+        let runnable = self
+            .tasks
+            .iter()
+            .filter(|t| t.state == State::Ready)
+            .count();
+        self.machine.tick(self.ticks, runnable);
+        self.net.poll(self.ticks);
         self.poll_tty()?;
         for task in &mut self.tasks {
-            if task.signals.alarm != 0 && task.signals.alarm <= self.ticks {
-                task.signals.alarm = 0;
-                task.post(14);
+            if !matches!(task.state, State::Free | State::Zombie(_)) {
+                task.timers(self.ticks);
             }
             if task.state == State::Io || matches!(task.state,State::Sleep(t) if t<=self.ticks) {
                 task.state = State::Ready;
@@ -217,6 +257,7 @@ impl Kernel<'_> {
             if t.state != State::Ready || t.counter == 0 {
                 let Some(next) = self.pick() else {
                     arch::idle();
+                    self.idle_ticks += 1;
                     self.tick()?;
                     continue;
                 };
@@ -241,23 +282,35 @@ impl Kernel<'_> {
                 continue;
             }
             let task = &mut self.tasks[i];
-            // A pending PIT interrupt before returning to user mode was
+            // A pending APIC interrupt before returning to user mode was
             // accumulated during kernel work, not during user execution.
-            arch::out8(0x20, 0x0a);
-            let system_tick = arch::in8(0x20) & 1 != 0;
+            let system_tick = crate::timer::pending();
+            arch::activate(&task.cpu);
             task.fpu.run(&mut task.frame, task.space.root());
             match task.frame.vector {
                 32 => {
-                    arch::out8(0x20, 0x20);
+                    crate::timer::ack();
                     task.counter -= 1;
                     if system_tick {
                         task.system_ticks += 1;
+                        self.kernel_ticks += 1;
                     } else {
                         task.ticks += 1;
                     }
                     self.tick()?;
                 }
-                128 => self.dispatch(),
+                128 => {
+                    task.trace.original = task.frame.rax;
+                    self.dispatch();
+                    let t = &mut self.tasks[i];
+                    if t.trace.syscall && t.state == State::Ready {
+                        t.post(5);
+                    }
+                }
+                1 | 3 if task.trace.attached => {
+                    task.frame.flags &= !0x100;
+                    task.post(5);
+                }
                 14 => {
                     if task
                         .space
@@ -298,14 +351,28 @@ impl Kernel<'_> {
             }
         }
     }
-    pub fn fork(&mut self) -> Result<usize> {
+    pub fn fork(&mut self, stack: usize, flags: usize) -> Result<usize> {
+        // Linux uses child ESP first, then COPYVM | exit_signal.
+        if flags & !0x1ff != 0 || flags & 255 > 32 {
+            return Err(EINVAL);
+        }
         let slot = self
             .tasks
             .iter()
             .position(|t| t.state == State::Free)
             .ok_or(EAGAIN)?;
         let parent = &mut self.tasks[self.current];
-        let space = parent.space.fork(&mut self.mem)?;
+        let shared = stack != 0 && stack != parent.frame.rsp && flags & 0x100 == 0;
+        if stack != 0 {
+            parent
+                .space
+                .check_write(&mut self.mem, stack.checked_sub(1).ok_or(EFAULT)?, 1)?;
+        }
+        let space = if shared {
+            parent.space.share(&mut self.mem)
+        } else {
+            parent.space.fork(&mut self.mem)?
+        };
         let pid = self.next_pid;
         self.next_pid += 1;
         for &idx in parent.fds.iter().flatten() {
@@ -315,6 +382,11 @@ impl Kernel<'_> {
             pid,
             exe: parent.exe,
             id: parent.id,
+            cpu: crate::debug::Cpu {
+                ldt: parent.cpu.ldt,
+                ..crate::debug::Cpu::default()
+            },
+            trace: crate::debug::Trace::default(),
             signals: parent.signals.fork(),
             session: parent.session,
             leader: false,
@@ -322,6 +394,7 @@ impl Kernel<'_> {
             cloexec: parent.cloexec,
             has_tty: parent.has_tty,
             channel: parent.channel,
+            sem_wait: None,
             tty_wait: None,
             select_until: None,
             limits: parent.limits,
@@ -331,6 +404,7 @@ impl Kernel<'_> {
             child_system: 0,
             fpu: parent.fpu,
             ppid: parent.pid,
+            exit_signal: flags & 255,
             group: parent.group,
             state: State::Ready,
             counter: parent.priority,
@@ -338,6 +412,8 @@ impl Kernel<'_> {
             name: parent.name,
             frame: Frame {
                 rax: 0,
+                rsp: if stack == 0 { parent.frame.rsp } else { stack },
+                flags: parent.frame.flags & !0x3000,
                 ..parent.frame
             },
             space,
@@ -348,6 +424,7 @@ impl Kernel<'_> {
     }
     pub fn exec(&mut self, path: &str, argv: usize, env: usize) -> Result<usize> {
         let i = self.current;
+        self.flush_maps()?;
         let mut n = self.resolve(path)?;
         let mut args = Args::copy(&self.tasks[i].space, argv, env)?;
         let id = self.tasks[i].id;
@@ -377,16 +454,20 @@ impl Kernel<'_> {
         }
         let t = &mut self.tasks[i];
         t.signals.reset_exec();
+        t.cpu = crate::debug::Cpu::default();
+        if t.trace.attached {
+            t.post(5);
+        }
         if i != 0 && t.leader && t.has_tty {
             self.terminals[t.channel].set_group(t.group);
         }
         let old = t.exe;
         t.exe = n;
         t.fpu = arch::Fpu::default();
-        if m.mode & 0o4000 != 0 {
+        if !t.trace.attached && m.mode & 0o4000 != 0 {
             t.id.euid = m.uid;
         }
-        if m.mode & 0o2000 != 0 {
+        if !t.trace.attached && m.mode & 0o2000 != 0 {
             t.id.egid = m.gid;
         }
         space.library = t.space.library;
@@ -394,20 +475,28 @@ impl Kernel<'_> {
         t.frame = frame;
         t.name.fill(0);
         let name = path.rsplit('/').next().unwrap_or("");
-        let count = name.len().min(NAME);
+        let count = name.floor_char_boundary(t.name.len().min(name.len()));
         t.name[..count].copy_from_slice(&name.as_bytes()[..count]);
+        self.reap_mappings()?;
+        self.ipc.collect(&mut self.mem);
         if old != n && self.unused(old) {
             self.fs.reclaim(old)?;
         }
         Ok(0)
     }
     pub fn terminate(&mut self, i: usize, status: i32) -> Result<()> {
+        self.flush_maps()?;
         if i == 0 {
             self.fs.sync()?;
             if cfg!(feature = "coverage") {
                 arch::log(format_args!(
-                    "syscalls {:018x} {:018x}\n",
-                    self.calls, self.nosys
+                    "syscalls {:016x}{:016x}{:016x} {:016x}{:016x}{:016x}\n",
+                    self.calls[2],
+                    self.calls[1],
+                    self.calls[0],
+                    self.nosys[2],
+                    self.nosys[1],
+                    self.nosys[0]
                 ));
             }
             arch::serial_write(b"sync complete | power off\n");
@@ -422,9 +511,11 @@ impl Kernel<'_> {
         let library = t.space.library;
         core::mem::take(&mut t.space).destroy(&mut self.mem);
         t.state = State::Zombie(status);
-        let (pid, ppid) = (t.pid, t.ppid);
+        let (pid, ppid, exit_signal) = (t.pid, t.ppid, t.exit_signal);
         let session = t.leader.then_some(t.session);
         let old = core::mem::take(&mut t.exe);
+        self.reap_mappings()?;
+        self.ipc.exit(&mut self.mem, pid);
         if self.unused(old) {
             self.fs.reclaim(old)?;
         }
@@ -436,10 +527,17 @@ impl Kernel<'_> {
                 other.post(1);
             }
             if other.pid == ppid {
-                other.post(17);
+                other.post(exit_signal);
             }
             if other.ppid == pid {
+                if other.trace.attached {
+                    other.trace = crate::debug::Trace::default();
+                    if matches!(other.state, State::Stopped(_)) {
+                        other.post(18);
+                    }
+                }
                 other.ppid = 1;
+                other.exit_signal = 17;
             }
             if (other.pid == ppid || other.pid == 1) && matches!(other.state, State::Wait(_)) {
                 other.state = State::Ready;
@@ -447,7 +545,13 @@ impl Kernel<'_> {
         }
         Ok(())
     }
-    pub fn wait(&mut self, wanted: usize, addr: usize, flags: usize) -> Result<usize> {
+    pub fn wait(
+        &mut self,
+        wanted: usize,
+        addr: usize,
+        flags: usize,
+        usage: usize,
+    ) -> Result<usize> {
         let i = self.current;
         let pid = self.tasks[i].pid;
         let mut any = false;
@@ -459,16 +563,26 @@ impl Kernel<'_> {
                 x if x < 0 => child.group == x.unsigned_abs(),
                 _ => child.pid == wanted,
             };
-            if child.ppid != pid || !matches {
+            if child.ppid != pid
+                || !matches
+                || (child.exit_signal != 17) != (flags & 0x80000000 != 0)
+            {
                 continue;
             }
             any = true;
+            let record = crate::info::usage(
+                child.ticks + child.child_ticks,
+                child.system_ticks + child.child_system,
+            );
             if let State::Stopped(sig) = child.state
                 && sig != 0
-                && flags & 2 != 0
+                && (flags & 2 != 0 || child.trace.attached)
             {
                 let id = child.pid;
                 let status = ((sig as u32) << 8) | 0x7f;
+                if usage != 0 {
+                    self.tasks[i].space.write(&mut self.mem, usage, &record)?;
+                }
                 if addr != 0 {
                     self.tasks[i]
                         .space
@@ -479,6 +593,9 @@ impl Kernel<'_> {
             }
             if let State::Zombie(status) = child.state {
                 let id = child.pid;
+                if usage != 0 {
+                    self.tasks[i].space.write(&mut self.mem, usage, &record)?;
+                }
                 if addr != 0 {
                     self.tasks[i]
                         .space

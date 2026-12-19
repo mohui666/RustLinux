@@ -2,7 +2,7 @@ use crate::{
     arch,
     console::Console,
     memory::{Memory, Space},
-    process::{Kernel, State},
+    process::Kernel,
 };
 use shared::abi::*;
 pub struct Tty {
@@ -14,7 +14,6 @@ pub struct Tty {
     channel: usize,
     console: Console,
     stopped: bool,
-    port: u16,
 }
 impl Tty {
     pub fn new(channel: usize) -> Self {
@@ -27,7 +26,6 @@ impl Tty {
             channel,
             console: Console::new(channel),
             stopped: false,
-            port: 0,
         };
         t.attrs[17..34]
             .copy_from_slice(&[3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0]);
@@ -36,9 +34,8 @@ impl Tty {
         t.attrs[8] = 0xbf;
         t.attrs[12] = 1;
         match channel {
-            8 | 9 => t.uart(if channel == 8 { 0x2f8 } else { 0x3e8 }),
             1..=7 => t.cooked(),
-            10..=13 => t.attrs[..16].fill(0),
+            8..=13 => t.attrs[..16].fill(0),
             14..=17 => t.attrs[12] = 3,
             _ => {}
         }
@@ -46,15 +43,6 @@ impl Tty {
     }
     pub fn set_group(&mut self, g: usize) {
         self.pgrp = g;
-    }
-    fn uart(&mut self, port: u16) {
-        let t = self;
-        t.port = port;
-        t.attrs[..16].fill(0);
-        t.attrs[8] = 0xbf;
-        for (reg, v) in [(1, 0), (3, 128), (0, 1), (1, 0), (3, 3), (2, 7), (4, 3)] {
-            arch::out8(port + reg, v);
-        }
     }
     pub fn cooked(&mut self) {
         self.attrs[12] = 0x1b;
@@ -203,22 +191,15 @@ impl Tty {
             return;
         }
         if !self.stopped {
-            if self.port == 0 {
+            if self.channel == 0 {
                 if self.attrs[4] & 5 == 5 {
                     arch::serial_write(buf);
                 } else {
-                    arch::raw_write(buf);
+                    crate::hvc::write(0, buf);
                 }
                 self.console.output(buf);
             } else {
-                for &b in buf {
-                    for _ in 0..10000 {
-                        if arch::in8(self.port + 5) & 0x20 != 0 {
-                            arch::out8(self.port, b);
-                            break;
-                        }
-                    }
-                }
+                crate::hvc::write(self.channel - 7, buf);
             }
         }
     }
@@ -245,17 +226,37 @@ impl Tty {
 }
 impl Kernel<'_> {
     pub fn poll_tty(&mut self) -> Result<()> {
+        while let Some(action) = self
+            .pointer
+            .as_mut()
+            .and_then(crate::input::Input::pointer_event)
+        {
+            match action {
+                crate::display::Action::Redraw => self.terminals[self.active].console.show(),
+                crate::display::Action::PowerOff => self.terminate(0, 0)?,
+            }
+        }
         for tty in &mut self.terminals[8..10] {
             while tty.len < 1024 {
-                let status = arch::in8(tty.port + 5);
-                if status == 0xff || status & 1 == 0 {
+                let Some(b) = crate::hvc::receive(tty.channel - 7) else {
                     break;
-                }
-                tty.push(arch::in8(tty.port));
+                };
+                tty.push(b);
             }
         }
         loop {
-            let key = self.terminals[0].console.key();
+            let key = self.terminals[0].console.key(&mut self.keyboard);
+            if core::mem::take(&mut self.terminals[0].console.redraw) {
+                self.terminals[self.active].console.show();
+            }
+            if core::mem::take(&mut self.terminals[0].console.cad) {
+                if self.machine.cad {
+                    self.reset()?;
+                } else {
+                    self.tasks[0].post(2);
+                }
+                continue;
+            }
             if let Some(page) = self.terminals[0].console.switch.take() {
                 self.terminals[self.active].console.hide();
                 self.active = page;
@@ -267,7 +268,7 @@ impl Kernel<'_> {
             if tty.room() == 0 {
                 break;
             }
-            let Some(mut b) = key.or_else(arch::receive) else {
+            let Some(mut b) = key.or_else(|| crate::hvc::receive(0)) else {
                 break;
             };
             let flags = tty.attrs;
@@ -288,17 +289,8 @@ impl Kernel<'_> {
             if flags[12] & 1 != 0
                 && (b == flags[17] || b == flags[18] || (b == flags[27] && b != 0))
             {
-                let group = if tty.pgrp > 1 {
-                    tty.pgrp
-                } else if let State::Wait(pid) = self.tasks[0].state {
-                    self.tasks
-                        .iter()
-                        .find(|t| t.pid == pid)
-                        .map_or(tty.pgrp, |t| t.group)
-                } else {
-                    tty.pgrp
-                };
-                if group > 1 || self.tasks[0].space.compat {
+                let group = tty.pgrp;
+                if group > 1 {
                     let sig = if b == flags[17] {
                         2
                     } else if b == flags[18] {

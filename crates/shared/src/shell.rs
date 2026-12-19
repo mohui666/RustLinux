@@ -1,5 +1,13 @@
 //! Allocation-free shell grammar. Words borrow a caller-owned, unquoted line.
 use crate::abi::*;
+pub fn columns(c: char) -> usize {
+    if matches!(c as u32,0x3000..=0x9fff | 0xff00..=0xffff) {
+        2
+    } else {
+        1
+    }
+}
+
 pub const LINE: usize = 512;
 pub const STAGES: usize = 8;
 

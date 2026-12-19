@@ -1,4 +1,4 @@
 #!/bin/bash
 set -eu
 cd "$(dirname "$0")/../.."
-exec ./run
+exec ./run --gui

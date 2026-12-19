@@ -1,4 +1,4 @@
-//! Prepare static ELF64 or demand-paged i386 ZMAGIC programs. Commit the
+//! Prepare static ELF64 programs. Commit the
 //! new image only after validating the executable and building its stack.
 use crate::{
     arch::Frame,
@@ -44,7 +44,7 @@ impl Args {
     }
     pub fn copy(space: &Space, argv: usize, env: usize) -> Result<Self> {
         let mut a = Self::empty();
-        let width = if space.compat { 4 } else { 8 };
+        let width = 8;
         for (j, ptr) in [argv, env].into_iter().enumerate() {
             if ptr == 0 {
                 continue;
@@ -94,12 +94,8 @@ impl Args {
         Ok(())
     }
     fn install(&self, space: &mut Space, frame: &mut Frame) -> Result<()> {
-        let top = if space.compat {
-            crate::memory::COMPAT_STACK
-        } else {
-            USER_END
-        };
-        let w = if space.compat { 4 } else { 8 };
+        let top = USER_END;
+        let w = 8;
         let data = (top - self.used) & !15;
         let argv = (data - (self.total + 2) * w) & !15;
         let env = argv + (self.argc + 1) * w;
@@ -111,58 +107,12 @@ impl Args {
                 &p.to_le_bytes()[..w],
             )?;
         }
-        if space.compat {
-            frame.rsp = argv - 12;
-            for (i, val) in [self.argc, argv, env].into_iter().enumerate() {
-                space.initialize(frame.rsp + i * 4, &val.to_le_bytes()[..4])?;
-            }
-        } else {
-            frame.rdi = self.argc;
-            frame.rsi = argv;
-            frame.rdx = env;
-            frame.rsp = argv - 8;
-        }
+        frame.rdi = self.argc;
+        frame.rsi = argv;
+        frame.rdx = env;
+        frame.rsp = argv - 8;
         Ok(())
     }
-}
-fn aout(
-    fs: &Fs<'_>,
-    n: u16,
-    mem: &mut Memory,
-    space: &mut Space,
-    args: &Args,
-    h: &[u8],
-) -> Result<Frame> {
-    use crate::memory::COMPAT_STACK;
-    let word = |i: usize| u32::from_le_bytes([h[i], h[i + 1], h[i + 2], h[i + 3]]) as usize;
-    let (text, data, bss, rip) = (word(4), word(8), word(12), word(20));
-    let end = text + data;
-    if rip >= text
-        || !text.is_multiple_of(PAGE)
-        || end + bss > 0x3000000
-        || word(24) | word(28) != 0
-        || fs.len(n)? < 1024 + end + word(16)
-    {
-        return Err(ENOEXEC);
-    }
-    space.compat = true;
-    space.heap = end.next_multiple_of(PAGE);
-    space.brk = (end + bss).max(space.heap);
-    space.text = text;
-    space.file_end = end;
-    let start = (COMPAT_STACK - args.used - 2 * PAGE) / PAGE * PAGE;
-    for va in (start..COMPAT_STACK).step_by(PAGE) {
-        space.map(mem, va, Access::Data)?;
-    }
-    let mut frame = Frame {
-        rip,
-        cs: 0x3b,
-        ss: 0x43,
-        flags: 0x202,
-        ..Frame::default()
-    };
-    args.install(space, &mut frame)?;
-    Ok(frame)
 }
 fn u64_at(h: &[u8], i: usize) -> Result<usize> {
     Ok(usize::from_le_bytes(
@@ -174,9 +124,6 @@ fn load(fs: &Fs<'_>, n: u16, mem: &mut Memory, space: &mut Space, args: &Args) -
     let mut header = [0u8; 64];
     if fs.read(n, 0, &mut header)? != header.len() {
         return Err(ENOEXEC);
-    }
-    if header[..4] == [0x0b, 1, 0, 0] {
-        return aout(fs, n, mem, space, args, &header);
     }
     if &header[..7] != b"\x7fELF\x02\x01\x01"
         || header[16..20] != [2, 0, 62, 0]

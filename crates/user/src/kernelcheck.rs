@@ -1,0 +1,413 @@
+//! Exercise interfaces from real unprivileged processes under QEMU.
+use core::sync::atomic::{AtomicUsize, Ordering};
+use user::*;
+
+fn check(ok: bool) -> Result<()> {
+    if ok { Ok(()) } else { Err(EIO) }
+}
+fn call(n: usize, a: usize, b: usize, c: usize) -> Result<usize> {
+    cvt(syscall(n, a, b, c))
+}
+fn file_calls() -> Result<()> {
+    let mut fs = [0u32; 16];
+    let mut other = [0u32; 16];
+    let p = fs.as_mut_ptr() as usize;
+    let temp = open("/tmp", RDONLY)?;
+    path_call(STATFS, "/tmp", p)?;
+    call(FSTATFS, temp, other.as_mut_ptr() as usize, 0)?;
+    check(
+        fs == other
+            && fs[0] == u32::from(shared::fs::MAGIC)
+            && fs[9] == 255
+            && fs[3] > 0
+            && fs[6] > 0,
+    )?;
+    call(FCHDIR, temp, 0, 0)?;
+    let mut dir = [0; MAX_PATH];
+    check(getcwd(&mut dir)? == "/tmp")?;
+    let fd = open("staged", CREAT | RDWR | EXCL)?;
+    write(fd, b"persistent")?;
+    call(FCHMOD, fd, 0o640, 0)?;
+    call(FCHOWN, fd, 31, 42)?;
+    call(FTRUNCATE, fd, 4, 0)?;
+    call(FSYNC, fd, 0, 0)?;
+    let mut stat = [0u32; 16];
+    let ptr = stat.as_mut_ptr() as usize;
+    call(FSTAT, fd, ptr, 0)?;
+    check(
+        stat[2] & 0xffff == 0o100640 && stat[3] == 31 | (42 << 16) && stat[5] == 4 && stat[7] == 2,
+    )?;
+    let old = open("final", CREAT | RDWR | EXCL)?;
+    write(old, b"first")?;
+    let name = cstring("final")?;
+    path_call(RENAME, "staged", name.as_ptr() as usize)?;
+    let mut info = [0u32; 16];
+    path_call(STAT, "final", info.as_mut_ptr() as usize)?;
+    check(info[1] == stat[1] && info[5] == 4)?;
+    call(LSEEK, old, 0, 0)?;
+    let mut data = [0; 8];
+    check(read(old, &mut data)? == 5 && &data[..5] == b"first")?;
+    close(old)?;
+    path_call(TRUNCATE, "final", 8)?;
+    call(LSEEK, fd, 0, 0)?;
+    check(read(fd, &mut data)? == 8 && &data == b"pers\0\0\0\0")?;
+    let link = cstring("sym")?;
+    path_call(SYMLINK, "final", link.as_ptr() as usize)?;
+    path_call(LSTAT, "sym", ptr)?;
+    check(stat[2] & 0xf000 == 0o120000)?;
+    let mut entry = [0; 268];
+    let mut seen = false;
+    loop {
+        let n = call(READDIR, temp, entry.as_mut_ptr() as usize, 1)?;
+        if n == 0 {
+            break;
+        }
+        check(n == u16::from_le_bytes([entry[8], entry[9]]) as usize && entry[10 + n] == 0)?;
+        seen |= &entry[10..10 + n] == b"final";
+    }
+    check(seen)?;
+    close(fd)?;
+    close(temp)?;
+    path_call(UNLINK, "sym", 0)?;
+    path_call(UNLINK, "final", 0)?;
+    let mut foreign = [0u8; 64];
+    foreign[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+    foreign[16..20].copy_from_slice(&[2, 0, 3, 0]);
+    let f = open("wrong-arch", WRONLY | CREAT | EXCL)?;
+    write(f, &foreign)?;
+    call(FCHMOD, f, 0o755, 0)?;
+    close(f)?;
+    check(exec("wrong-arch", &["wrong-arch"]) == Err(ENOEXEC))?;
+    path_call(UNLINK, "wrong-arch", 0)?;
+    print!("ok  readdir / rename / truncate / metadata / statfs / fsync\n");
+    Ok(())
+}
+
+fn machine() -> Result<()> {
+    let mut compact = [0u8; 45];
+    call(OLDOLDUNAME, compact.as_mut_ptr() as usize, 0, 0)?;
+    check(&compact[..9] == b"RustLinux")?;
+    let mut uts = [0; 390];
+    let mut old = [0; 325];
+    let name = b"example.test";
+    call(SETDOMAINNAME, name.as_ptr() as usize, name.len(), 0)?;
+    call(UNAME, uts.as_mut_ptr() as usize, 0, 0)?;
+    call(OLDUNAME, old.as_mut_ptr() as usize, 0, 0)?;
+    check(
+        old == uts[..325]
+            && &uts[325..325 + name.len()] == name
+            && &uts[130..133] == ABI_RELEASE.as_bytes(),
+    )?;
+    call(SETDOMAINNAME, b"(none)".as_ptr() as usize, 6, 0)?;
+    let mut sys = [0u32; 16];
+    let p = sys.as_mut_ptr() as usize;
+    call(SYSINFO, p, 0, 0)?;
+    check(sys[4] >= sys[5] && sys[5] > 0 && sys[8] > 0 && sys[10] >= 2)?;
+    path_call(SWAPOFF, "/dev/vdb", 0)?;
+    call(SYSINFO, p, 0, 0)?;
+    check(sys[8] == 0 && sys[9] == 0)?;
+    path_call(SWAPON, "/dev/vdb", 0)?;
+    check(path_call(SWAPON, "/dev/vdb", 0) == Err(EBUSY))?;
+    let mut log = [0; 1024];
+    let n = call(SYSLOG, 3, log.as_mut_ptr() as usize, log.len())?;
+    check(log[..n].windows(12).any(|s| s == b"swap enabled"))?;
+    let mut clock = [0u32; 12];
+    call(ADJTIMEX, clock.as_mut_ptr() as usize, 0, 0)?;
+    check(clock[11] == 1_000_000 / HZ as u32 && clock[10] < 1_000_000)?;
+    check(call(REBOOT, 0, 0, 0) == Err(EINVAL))?;
+    call(REBOOT, 0xfee1dead, 672274793, 0)?;
+    call(REBOOT, 0xfee1dead, 672274793, 0x89abcdef)?;
+    print!("ok  uname / domain / sysinfo / syslog / swap / clock / reboot policy\n");
+    Ok(())
+}
+static SIG: AtomicUsize = AtomicUsize::new(0);
+extern "C" fn receive(n: usize) {
+    SIG.store(n, Ordering::SeqCst);
+}
+extern "C" fn restorer() -> ! {
+    syscall(SIGRETURN, 0, 0, 0);
+    exit(99)
+}
+fn timers() -> Result<()> {
+    let mut old = 0u32;
+    let mask = (1u32 << 8) | (1 << 18) | (1 << 13);
+    let arg = (&raw const mask) as usize;
+    call(SIGPROCMASK, 0, arg, (&raw mut old) as usize)?;
+    check(syscall(SGETMASK, 0, 0, 0) == 1 << 13)?;
+    let action = [
+        receive as *const () as usize,
+        0,
+        restorer as *const () as usize,
+    ];
+    call(SIGACTION, 14, action.as_ptr() as usize, 0)?;
+    let mut timer = [0u32, 50_000, 0, 40_000];
+    let mut value = [0u32; 4];
+    call(SETITIMER, 0, timer.as_ptr() as usize, 0)?;
+    call(GETITIMER, 0, value.as_mut_ptr() as usize, 0)?;
+    check(value[1] == 50_000 && value[3] <= 50_000)?;
+    call(SLEEP, 8, 0, 0)?;
+    check(SIG.load(Ordering::SeqCst) == 0)?;
+    timer.fill(0);
+    call(SETITIMER, 0, timer.as_ptr() as usize, 0)?;
+    call(SIGPROCMASK, 2, (&raw const old) as usize, 0)?;
+    check(SIG.load(Ordering::SeqCst) == 14)?;
+    print!("ok  interval timer / signal mask / delayed delivery\n");
+    Ok(())
+}
+fn process_control() -> Result<()> {
+    let pid = call(GETPID, 0, 0, 0)?;
+    check(call(GETPGID, pid, 0, 0)? == call(GETPGRP, 0, 0, 0)?)?;
+    call(SETPRIORITY, 0, 0, 3)?;
+    check(call(GETPRIORITY, 0, pid, 0)? == 12)?;
+    call(IDLE, 0, 0, 0)?;
+    let child = call(CLONE, 0, 0x111, 0)?;
+    if child == 0 {
+        if call(PTRACE, 0, 0, 0).is_err() {
+            exit(89);
+        }
+        syscall(KILL, syscall(GETPID, 0, 0, 0) as usize, 19, 0);
+        if call(SETSID, 0, 0, 0).is_err() || call(VHANGUP, 0, 0, 0).is_err() {
+            exit(90);
+        }
+        exit(37)
+    }
+    let (id, status) = wait(child, 0)?;
+    check(id == child && status == 0x137f)?;
+    let mut rip = 0u32;
+    cvt(syscall5(PTRACE, 3, child, 48, (&raw mut rip) as usize, 0))?;
+    check((USER_BASE..USER_END).contains(&(rip as usize)))?;
+    cvt(syscall5(PTRACE, 7, child, 0, 0, 0))?;
+    let mut usage = [0xffu8; 72];
+    let mut status = 0i32;
+    let id = cvt(syscall5(
+        WAIT4,
+        child,
+        (&raw mut status) as usize,
+        0,
+        usage.as_mut_ptr() as usize,
+        0,
+    ))?;
+    check(id == child && status == 37 << 8 && usage[71] == 0)?;
+    print!("ok  priority / clone / ptrace / wait4 / vhangup / idle\n");
+    Ok(())
+}
+fn cpu() -> Result<()> {
+    check(call(VM86, 0, 0, 0) == Err(EOPNOTSUPP))?;
+    call(IOPERM, 0x80, 1, 1)?;
+    // SAFETY: guest port 0x80 is the QEMU diagnostic delay port. The
+    // preceding syscall grants this process access to that one port.
+    unsafe {
+        core::arch::asm!("in al, 0x80",out("al") _,options(nostack));
+    }
+    call(IOPERM, 0x80, 1, 0)?;
+    call(IOPL, 1, 0, 0)?;
+    call(IOPL, 0, 0, 0)?;
+    let mut desc = [1u32, USER_BASE as u32, 0xfff, 1];
+    call(MODIFY_LDT, 1, desc.as_ptr() as usize, 16)?;
+    let mut table = [0u64; 2];
+    call(MODIFY_LDT, 0, table.as_mut_ptr() as usize, 16)?;
+    check(table[1] & 0xffff == 0xfff && (table[1] >> 40) & 255 == 0xf2)?;
+    desc[3] = 5;
+    check(syscall(MODIFY_LDT, 1, desc.as_ptr() as usize, 16) == EINVAL)?;
+    desc[1..].fill(0);
+    call(MODIFY_LDT, 1, desc.as_ptr() as usize, 16)?;
+    let child = fork()?;
+    if child == 0 {
+        syscall(SETUID, 13, 0, 0);
+        let denied = syscall(IOPL, 1, 0, 0) == EPERM
+            && syscall(IOPERM, 0x80, 1, 1) == EPERM
+            && syscall(REBOOT, 0xfee1dead, 672274793, 0) == EPERM
+            && syscall(SETDOMAINNAME, 0, 0, 0) == EPERM;
+        exit(usize::from(!denied))
+    }
+    check(wait(child, 0)?.1 == 0)?;
+    print!("ok  I/O bitmap / privilege / local descriptors\n");
+    Ok(())
+}
+pub fn run() -> Result<()> {
+    file_calls()?;
+    machine()?;
+    timers()?;
+    process_control()?;
+    cpu()?;
+    mapping()?;
+    communication()?;
+    modules()
+}
+
+fn mmap(args: [usize; 6]) -> Result<usize> {
+    call(MMAP, args.as_ptr() as usize, 0, 0)
+}
+fn mapping() -> Result<()> {
+    let private = mmap([0, 2 * PAGE, 3, 0x22, usize::MAX, 0])?;
+    let shared = mmap([0, PAGE, 3, 0x21, usize::MAX, 0])?;
+    let fd = open("/tmp/pages", CREAT | RDWR | EXCL)?;
+    write(fd, b"before")?;
+    let file = mmap([0, PAGE, 3, 1, fd, 0])?;
+    let alias = mmap([0, PAGE, 1, 1, fd, 0])?;
+    // SAFETY: mmap returned distinct, page-aligned regions with the requested
+    // access. Values are copied, never exposed as aliased Rust references.
+    unsafe {
+        (private as *mut u32).write_volatile(1);
+        (shared as *mut u32).write_volatile(2);
+        (file as *mut u8).write_volatile(b'B');
+        check((alias as *const u8).read_volatile() == b'B')?;
+    }
+    call(MPROTECT, private, PAGE, 1)?;
+    let pid = fork()?;
+    if pid == 0 {
+        if call(MPROTECT, private, PAGE, 3).is_err() {
+            exit(46);
+        }
+        // SAFETY: child owns a writable private mapping and a shared page.
+        unsafe {
+            (private as *mut u32).write_volatile(7);
+            (shared as *mut u32).write_volatile(8);
+        }
+        exit(0)
+    }
+    check(wait(pid, 0)?.1 == 0)?;
+    // SAFETY: both mappings remain readable in the parent.
+    unsafe {
+        check(
+            (private as *const u32).read_volatile() == 1
+                && (shared as *const u32).read_volatile() == 8,
+        )?;
+    }
+    call(LSEEK, fd, 0, 0)?;
+    check(call(READ, fd, private, 1) == Err(EFAULT))?;
+    let mut text = [0; 6];
+    check(read(fd, &mut text)? == 6 && &text == b"Before")?;
+    call(LSEEK, fd, 0, 0)?;
+    write(fd, b"A")?;
+    // SAFETY: alias has read permission until munmap below.
+    unsafe {
+        check((alias as *const u8).read_volatile() == b'A')?;
+    }
+    close(fd)?;
+    path_call(UNLINK, "/tmp/pages", 0)?;
+    call(MPROTECT, private, PAGE, 0)?;
+    check(call(WRITE, 1, private, 1) == Err(EFAULT))?;
+    for addr in [private, private + PAGE, shared, file, alias] {
+        call(MUNMAP, addr, PAGE, 0)?;
+    }
+    check(call(WRITE, 1, private, 1) == Err(EFAULT))?;
+    print!("ok  mmap / shared file / COW / mprotect / munmap\n");
+    Ok(())
+}
+fn ipc(op: usize, id: usize, b: usize, c: usize, p: usize) -> Result<usize> {
+    cvt(syscall5(IPC, op, id, b, c, p))
+}
+fn communication() -> Result<()> {
+    let sem = ipc(2, 0x1313, 2, 0o1600, 0)?;
+    check(ipc(2, 0x1313, 2, 0o3600, 0) == Err(EEXIST))?;
+    let val = 1u32;
+    ipc(3, sem, 0, 16, (&raw const val) as usize)?;
+    let ops = [0i16, -1, 0, 1, -1, 0o4000];
+    check(ipc(1, sem, 2, 0, ops.as_ptr() as usize) == Err(EAGAIN) && ipc(3, sem, 0, 12, 0)? == 1)?;
+    let mq = ipc(13, 0, 0o600, 0, 0)?;
+    let seg = ipc(23, 0, PAGE + 4, 0o600, 0)?;
+    let mut address = 0u32;
+    ipc(21, seg, 0, (&raw mut address) as usize, 0)?;
+    let mut record = [0u32; 12];
+    ipc(24, seg, 2, 0, record.as_mut_ptr() as usize)?;
+    check(record[4] == (PAGE + 4) as u32 && record[9] & 65535 == 1)?;
+    let page = address as usize + PAGE;
+    // SAFETY: the freshly attached segment includes the first word on page two.
+    unsafe {
+        (page as *mut u32).write_volatile(0xabab);
+    }
+    let mut input = [0u32; 2];
+    let kludge = [input.as_mut_ptr() as u32, 7u32];
+    check(ipc(12, mq, 4, 0o4000, kludge.as_ptr() as usize) == Err(ENOMSG))?;
+    let child = fork()?;
+    if child == 0 {
+        let operations = [0i16, -1, 0o10000];
+        if ipc(1, sem, 1, 0, operations.as_ptr() as usize).is_err() {
+            exit(7);
+        }
+        let secondary = match ipc(21, seg, 0, 0, 0) {
+            Ok(v) => v,
+            Err(_) => exit(8),
+        };
+        // SAFETY: this second attachment covers the same two pages.
+        unsafe {
+            if ((secondary + PAGE) as *const u32).read_volatile() != 0xabab {
+                exit(9);
+            }
+            ((secondary + PAGE) as *mut u32).write_volatile(0xcece);
+        }
+        let packet = [7u32, 0xffee];
+        if ipc(11, mq, 4, 0, packet.as_ptr() as usize).is_err() {
+            exit(10);
+        }
+        exit(0);
+    }
+    check(ipc(12, mq, 2, 0, kludge.as_ptr() as usize) == Err(E2BIG))?;
+    check(ipc(12, mq, 4, 0, kludge.as_ptr() as usize)? == 4 && input == [7, 0xffee])?;
+    check(wait(child, 0)?.1 == 0 && ipc(3, sem, 0, 12, 0)? == 1)?;
+    ipc(24, seg, 0, 0, 0)?;
+    // SAFETY: IPC_RMID defers freeing the segment until this final detach.
+    unsafe {
+        check((page as *const u32).read_volatile() == 0xcece)?;
+    }
+    ipc(22, 0, 0, 0, address as usize)?;
+    check(ipc(21, seg, 0, 0, 0) == Err(EIDRM))?;
+    ipc(3, sem, 0, 0, 0)?;
+    ipc(14, mq, 0, 0, 0)?;
+    let new = ipc(13, 0, 0o600, 0, 0)?;
+    check(mq != new && ipc(14, mq, 0, 0, 0) == Err(EIDRM))?;
+    ipc(14, new, 0, 0, 0)?;
+    print!("ok  atomic semop / SEM_UNDO / message queue / shared memory\n");
+    Ok(())
+}
+
+core::arch::global_asm!(include_str!("probe.S"));
+unsafe extern "C" {
+    static probe_begin: u8;
+    static probe_init: u8;
+    static probe_cleanup: u8;
+    static probe_end: u8;
+}
+fn modules() -> Result<()> {
+    let count = call(GET_KERNEL_SYMS, 0, 0, 0)?;
+    let mut symbols = [0u8; 512];
+    check(count <= symbols.len() / 64)?;
+    call(GET_KERNEL_SYMS, symbols.as_mut_ptr() as usize, 0, 0)?;
+    let entry = symbols
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .find(|b| b[4..].starts_with(b"rustlinux_module_event\0"))
+        .ok_or(ENOENT)?;
+    let start = (&raw const probe_begin) as usize;
+    let len = (&raw const probe_end) as usize - start;
+    let mut image = [0u8; 128];
+    check(len <= image.len())?;
+    // SAFETY: the assembler labels enclose this contiguous read-only blob.
+    image[..len].copy_from_slice(unsafe { core::slice::from_raw_parts(start as *const u8, len) });
+    image[..4].copy_from_slice(&entry[..4]);
+    let name = c"probe".as_ptr() as usize;
+    let base = call(CREATE_MODULE, name, len + 4, 0)?;
+    check(call(CREATE_MODULE, name, len + 4, 0) == Err(EEXIST))?;
+    let routines = [
+        base + 4 + ((&raw const probe_init) as usize - start),
+        base + 4 + ((&raw const probe_cleanup) as usize - start),
+    ];
+    cvt(syscall5(
+        INIT_MODULE,
+        name,
+        image.as_ptr() as usize,
+        len,
+        routines.as_ptr() as usize,
+        0,
+    ))?;
+    call(DELETE_MODULE, name, 0, 0)?;
+    check(call(DELETE_MODULE, name, 0, 0) == Err(ENOENT))?;
+    let mut log = [0u8; 1024];
+    let n = call(SYSLOG, 3, log.as_mut_ptr() as usize, log.len())?;
+    let text = core::str::from_utf8(&log[..n]).map_err(|_| EIO)?;
+    check(text.contains("probe initialized event=71") && text.contains("probe unloaded event=72"))?;
+    print!("ok  module symbols / relocation / init / cleanup\n");
+    Ok(())
+}

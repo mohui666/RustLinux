@@ -3,6 +3,7 @@
 use std::{
     fs,
     io::{self, Read, Write},
+    net::{Ipv4Addr, Shutdown, TcpListener, TcpStream, UdpSocket},
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{self, Receiver},
     thread,
@@ -13,8 +14,20 @@ use shared::abi::{ABI_RELEASE, SYSCALL_COUNT};
 fn out(file: &str) -> String {
     format!("{}/{file}", tools::IMAGES)
 }
-const LOGIN: &str = "# ";
-const PROMPT: &str = " $ ";
+const PROMPT: &str = "> \x1b[0m";
+fn unstyle(text: &str) -> String {
+    let mut output = String::new();
+    let mut s = text;
+    while let Some((prefix, suffix)) = s.split_once("\x1b[") {
+        output.push_str(prefix);
+        s = match suffix.find(|c: char| c.is_ascii_alphabetic()) {
+            Some(i) => &suffix[i + 1..],
+            None => suffix,
+        };
+    }
+    output.push_str(s);
+    output
+}
 const TIMEOUT: Duration = Duration::from_secs(12);
 struct Guest {
     qemu: Child,
@@ -35,19 +48,22 @@ macro_rules! ensure {
 
 impl Guest {
     fn boot(number: usize) -> io::Result<Self> {
+        Self::with_network(number, None)
+    }
+    fn with_network(number: usize, forward: Option<u16>) -> io::Result<Self> {
         let log = fs::File::create(out(&format!("boot-{number}.log")))?;
-        let mut command = if number == 0 {
-            Command::new("./scripts/legacy.sh")
-        } else {
-            let mut cmd = Command::new("./scripts/qemu.sh");
-            cmd.args([
-                "-drive",
-                &format!("file={},if=ide,index=1,format=raw", out("test-root.img")),
-            ]);
-            cmd
-        };
+        let mut command = Command::new("./scripts/qemu.sh");
+        command.arg("--root").arg(out("test-root.img"));
+        command
+            .env_remove("RUSTLINUX_FORWARD")
+            .env("RUSTLINUX_NET", if number == 2 { "none" } else { "user" });
+        if let Some(port) = forward {
+            command.env(
+                "RUSTLINUX_FORWARD",
+                format!("hostfwd=tcp:127.0.0.1:{port}-:9090"),
+            );
+        }
         let mut qemu = command
-            .env("RUSTLINUX_FLOPPY", out("test-fd.img"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -85,17 +101,9 @@ impl Guest {
             output,
             log,
         };
-        if number == 0 {
-            let banner = g.until(LOGIN)?;
-            ensure!(
-                banner.contains(" Ok.") && banner.contains("i386 a.out"),
-                "rc or login missing"
-            )?;
-            return Ok(g);
-        }
         let banner = g.until(PROMPT)?;
         ensure!(
-            banner.contains("init: /bin/sh (pid 1, ring 3)"),
+            banner.contains("root: ext2 on vda | init: /bin/sh (pid 1, ring 3)"),
             "missing init",
         )?;
         Ok(g)
@@ -131,11 +139,11 @@ impl Guest {
     }
     fn command(&mut self, cmd: &str) -> io::Result<String> {
         writeln!(self.input, "{cmd}")?;
-        let reply = self.until(PROMPT)?;
+        let reply = unstyle(&self.until(PROMPT)?);
         let output = reply
             .strip_prefix(cmd)
             .and_then(|s| s.strip_prefix('\n'))
-            .and_then(|s| s.rsplit_once("rl:"))
+            .and_then(|s| s.rsplit_once("\x1b]0;"))
             .map(|(s, _)| s)
             .ok_or_else(|| io::Error::other(format!("bad echo or prompt: {reply:?}")))?;
         Ok(output.to_owned())
@@ -147,9 +155,23 @@ impl Guest {
             format!("{cmd:?}: expected {want:?}, got {output:?}"),
         )
     }
+    fn edit(&mut self, keys: &[u8], want: &str) -> io::Result<()> {
+        self.input.write_all(keys)?;
+        self.input.write_all(b"\n")?;
+        let mut text = self.until(PROMPT)?;
+        if keys.contains(&12) {
+            text = self.until(PROMPT)?;
+        }
+        let rendered = unstyle(&text);
+        let response = rendered.split_once("\x1b]0;").map_or("", |p| p.0);
+        ensure!(
+            response.ends_with(&format!("\n{want}\n")),
+            format!("editing: {response:?}")
+        )
+    }
     fn interrupt(&mut self) -> io::Result<()> {
         writeln!(self.input, "sleep 30")?;
-        self.until("sleep 30\n")?;
+        self.until("30\x1b[0m\n")?;
         thread::sleep(Duration::from_millis(100));
         self.input.write_all(&[3])?;
         let out = self.until(PROMPT)?;
@@ -183,94 +205,143 @@ impl Drop for Guest {
         }
     }
 }
-fn legacy() -> io::Result<()> {
-    let mut g = Guest::boot(0)?;
-    let checks = &[
-        ("ls /bin", "mkswap"),
-        ("cat /etc/rc | grep update", "/etc/update &"),
-        ("echo linux-main > /tmp/sample", ""),
-        ("ln -s sample /tmp/sym", ""),
-        ("ls -l /tmp", "sym -> sample"),
-        ("cat /tmp/sym", "linux-main"),
-        ("rm /tmp/sym", ""),
-        ("sed s/linux/Rust/ /tmp/sample", "Rust-main"),
-        ("cp /tmp/sample /tmp/copy", ""),
-        ("ln /tmp/copy /tmp/hard", ""),
-        ("cat /tmp/hard", "linux-main"),
-        (r"echo '#'\!'/bin/sh' > /tmp/script", ""),
-        ("echo 'echo script-ok' >> /tmp/script", ""),
-        ("chmod 755 /tmp/script", ""),
-        ("/tmp/script", "script-ok"),
-        ("cat &", "[1]"),
-        ("jobs", "Stopped"),
-    ];
-    for &(cmd, want) in checks {
-        writeln!(g.input, "{cmd}")?;
-        let output = g.until(LOGIN)?;
-        if cmd == "cat &" {
-            thread::sleep(Duration::from_millis(120));
+fn local_network(g: &mut Guest) -> io::Result<()> {
+    g.verify_output(
+        "nettest",
+        concat!(
+            "socketpair dup select peek shutdown ok\n",
+            "udp loopback sockopt nonblock ok\n",
+            "tcp listen accept read write eof ok\n"
+        ),
+    )?;
+    let reply = g.command("ping 127.0.0.1")?;
+    ensure!(reply.starts_with("16 bytes from 127.0.0.1: "), reply)
+}
+fn network(g: &mut Guest, port: u16) -> io::Result<()> {
+    local_network(g)?;
+    let report = g.command("ifconfig")?;
+    ensure!(
+        report.contains("eth0  10.0.2.15/24") && report.contains("virtio-net 52:54:00:12:34:56"),
+        report
+    )?;
+    let reply = g.command("ping 10.0.2.2")?;
+    ensure!(reply.starts_with("16 bytes from 10.0.2.2: "), reply)?;
+    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    udp.set_read_timeout(Some(TIMEOUT))?;
+    writeln!(
+        g.input,
+        "udp 10.0.2.2 {} guest-udp",
+        udp.local_addr()?.port()
+    )?;
+    let mut packet = [0; 32];
+    let (len, addr) = udp.recv_from(&mut packet)?;
+    ensure!(&packet[..len] == b"guest-udp", "udp bytes")?;
+    udp.send_to(b"host-udp", addr)?;
+    let reply = g.until(PROMPT)?;
+    ensure!(reply.contains("\nhost-udp\n"), reply)?;
+    let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    tcp.set_nonblocking(true)?;
+    writeln!(
+        g.input,
+        "tcp 10.0.2.2 {} guest-tcp",
+        tcp.local_addr()?.port()
+    )?;
+    let deadline = Instant::now() + TIMEOUT;
+    let mut stream = loop {
+        match tcp.accept() {
+            Ok((s, _)) => break s,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10))
+            }
+            Err(e) => return Err(e),
         }
-        let body = output
-            .split_once('\n')
-            .ok_or_else(|| io::Error::other("missing echo"))?
-            .1;
-        ensure!(body.contains(want) && !body.contains("ENOSYS"), output)?;
-    }
-    writeln!(g.input, "fg")?;
-    g.until("cat\n")?;
-    writeln!(g.input, "job-control")?;
-    g.until("job-control\njob-control\n")?;
-    g.input.write_all(&[26])?;
-    let stop = g.until(LOGIN)?;
-    ensure!(stop.contains("Stopped"), stop)?;
-    writeln!(g.input, "fg")?;
-    g.until("cat\n")?;
-    g.input.write_all(&[3])?;
-    g.until(LOGIN)?;
-    writeln!(g.input, "exit")?;
-    ensure!(g.until(LOGIN)?.contains("restarting"), "no respawn")?;
-    writeln!(g.input, "exit 99")?;
-    g.finish()?;
-    println!("ok: i386 login, links, shebang, pipelines, jobs, fg, Ctrl-Z, Ctrl-C and respawn");
+    };
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
+    stream.read_exact(&mut packet[..9])?;
+    ensure!(&packet[..9] == b"guest-tcp", "tcp bytes")?;
+    stream.write_all(b"host-tcp")?;
+    stream.shutdown(Shutdown::Write)?;
+    let reply = g.until(PROMPT)?;
+    ensure!(reply.contains("\nhost-tcp\n"), reply)?;
+
+    writeln!(g.input, "tcpecho 9090")?;
+    g.until("listening on 9090\n")?;
+    let mut peer = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
+    peer.set_read_timeout(Some(TIMEOUT))?;
+    peer.set_write_timeout(Some(TIMEOUT))?;
+    let data: Vec<u8> = (0..32771u32).map(|i| i.wrapping_mul(37) as u8).collect();
+    peer.write_all(&data)?;
+    peer.shutdown(Shutdown::Write)?;
+    let mut received = Vec::new();
+    peer.take(32772).read_to_end(&mut received)?;
+    ensure!(
+        received == data,
+        format!("tcp byte mismatch: {} bytes", received.len())
+    )?;
+    let reply = g.until(PROMPT)?;
+    ensure!(reply.contains("echoed 32771 bytes"), reply)?;
+    let report = g.command("netstat")?;
+    ensure!(report.contains("arp   10.0.2.2"), report)?;
+    println!("ok: UNIX, UDP, TCP, loopback, VirtIO, ARP, ICMP, host-to-guest and guest-to-host");
     Ok(())
 }
 fn coverage() -> io::Result<()> {
-    let mut success = 0u128;
-    let mut stubs = 0u128;
+    let mut success = [false; SYSCALL_COUNT];
+    let mut stubs = [false; SYSCALL_COUNT];
     for boot in 1..=3 {
         let log = fs::read_to_string(out(&format!("boot-{boot}.log")))?;
         for pair in log.lines().filter_map(|s| s.strip_prefix("syscalls ")) {
             let (a, b) = pair
                 .split_once(' ')
                 .ok_or_else(|| io::Error::other("missing coverage mask"))?;
-            success |= u128::from_str_radix(a, 16).map_err(io::Error::other)?;
-            stubs |= u128::from_str_radix(b, 16).map_err(io::Error::other)?;
+            for (bits, field) in [(&mut success, a), (&mut stubs, b)] {
+                ensure!(field.len() == 48 && field.is_ascii(), "malformed coverage")?;
+                for (index, word) in field.as_bytes().rchunks(16).enumerate() {
+                    let value = u64::from_str_radix(
+                        std::str::from_utf8(word).map_err(io::Error::other)?,
+                        16,
+                    )
+                    .map_err(io::Error::other)?;
+                    for (bit, slot) in bits.iter_mut().skip(index * 64).take(64).enumerate() {
+                        *slot |= value & (1 << bit) != 0;
+                    }
+                }
+            }
         }
     }
-    let expected = [17, 26, 31, 32, 35, 38, 44, 51, 52, 53, 56, 58, 62]
-        .iter()
-        .fold(0u128, |n, i| n | (1u128 << i));
-    let total = SYSCALL_COUNT;
-    let missing: Vec<_> = (0..total)
-        .filter(|i| (success | stubs) & (1u128 << i) == 0)
+    let expected = [17, 31, 32, 35, 44, 51, 52, 53, 56, 58, 62, 98, 131, 134];
+    // kerneltest checks that VM86 rejects the unsupported CPU mode.
+    // It must never count towards successfully executed interfaces.
+    let excluded = shared::abi::VM86;
+    let missing: Vec<_> = (0..SYSCALL_COUNT)
+        .filter(|&i| i != excluded && !success[i] && !stubs[i])
+        .collect();
+    let unexpected: Vec<_> = (0..SYSCALL_COUNT)
+        .filter(|&i| {
+            success[i] == (expected.contains(&i) || i == excluded)
+                || stubs[i] != expected.contains(&i)
+        })
         .collect();
     println!(
-        "{} dispatched with success or interrupted pause; {} ENOSYS; missing {missing:?}",
-        success.count_ones(),
-        stubs.count_ones()
+        "{} succeeded or interrupted pause, {} ENOSYS, 1 unsupported CPU mode, missing {missing:?}, mismatch {unexpected:?}",
+        success.iter().filter(|&&v| v).count(),
+        stubs.iter().filter(|&&v| v).count()
     );
-    ensure!(
-        stubs == expected && success == (1u128 << total) - 1 - expected,
-        "syscall coverage mismatch"
-    )
+    ensure!(unexpected.is_empty(), "syscall coverage mismatch")
 }
 fn main() -> io::Result<()> {
-    fs::copy(out("floppy.img"), out("test-fd.img"))?;
-    if std::env::args().any(|s| s == "--legacy") {
-        return legacy();
-    }
     fs::copy(out("root.img"), out("test-root.img"))?;
-    let mut g = Guest::boot(1)?;
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+        .local_addr()?
+        .port();
+    let mut g = Guest::with_network(1, Some(port))?;
+    network(&mut g, port)?;
+    if std::env::args().any(|s| s == "--network") {
+        return g.shutdown();
+    }
+
     g.verify_output(
         "check",
         concat!(
@@ -286,9 +357,66 @@ fn main() -> io::Result<()> {
             "ok  signal return / mask / alarm / pause\n",
             "ok  credentials / permissions / process group / times\n",
             "ok  fcntl / fstat / double indirect / termios\n",
-            "ok  13 historical ENOSYS entries\n"
+            "ok  14 historical ENOSYS entries\n"
         ),
     )?;
+    g.verify_output(
+        "kerneltest",
+        concat!(
+            "ok  readdir / rename / truncate / metadata / statfs / fsync\n",
+            "ok  uname / domain / sysinfo / syslog / swap / clock / reboot policy\n",
+            "ok  interval timer / signal mask / delayed delivery\n",
+            "ok  priority / clone / ptrace / wait4 / vhangup / idle\n",
+            "ok  I/O bitmap / privilege / local descriptors\n",
+            "ok  mmap / shared file / COW / mprotect / munmap\n",
+            "ok  atomic semop / SEM_UNDO / message queue / shared memory\n",
+            "ok  module symbols / relocation / init / cleanup\n"
+        ),
+    )?;
+    g.verify_output(
+        "cat /proc/version",
+        &format!("RustLinux {ABI_RELEASE} x86_64\n"),
+    )?;
+    g.verify_output("cat /proc/filesystems", "ext2\nnodev\tproc\n")?;
+    g.verify_output("cat /proc/modules", "")?;
+    let shell = g.command("cat /proc/1/status")?;
+    ensure!(
+        shell.contains("Name:\tsh\n") && shell.contains("Pid:\t1\n"),
+        shell
+    )?;
+    let this = g.command("cat /proc/self/status")?;
+    ensure!(
+        this.contains("Name:\tcat\n") && this.contains("PPid:\t1\n"),
+        this
+    )?;
+    let mem = g.command("cat /proc/meminfo")?;
+    ensure!(mem.contains("MemFree:") && mem.contains("SwapTotal:"), mem)?;
+    let routes = g.command("cat /proc/net/route")?;
+    ensure!(routes.contains("eth0 0.0.0.0 10.0.2.2"), routes)?;
+    g.verify_output("cd /proc/net", "")?;
+    g.verify_output("pwd", "/proc/net\n")?;
+    g.verify_output("ls", "dev  tcp  udp  arp  route  sockstat\n")?;
+    g.verify_output("cd /", "")?;
+    g.verify_output("echo oops > /proc/version", "echo: read-only filesystem\n")?;
+    println!("ok: procfs process, memory, module, network and read-only checks");
+    g.edit(b"ec\talpha", "alpha")?;
+    g.edit(b"echo ac\x1b[Db", "abc")?;
+    g.edit(b"\x1b[A\x1b[D\x1b[3~!", "ab!")?;
+    g.edit(b"echo one two\x17three", "one three")?;
+    g.edit(b"echo keep\x01\x05 input", "keep input")?;
+    g.edit(b"echo cleared\x0c", "cleared")?;
+    g.edit(
+        b"cat /et\tmo\t",
+        &format!("RustLinux {ABI_RELEASE}  |  x86_64  |  type help to begin"),
+    )?;
+    g.edit(
+        format!("echo {}", "a".repeat(180)).as_bytes(),
+        &"a".repeat(180),
+    )?;
+    g.verify_output("ls /proc/net > /tmp/list", "")?;
+    g.verify_output("wc /tmp/list", "1 6 36\n")?;
+    g.verify_output("rm /tmp/list", "")?;
+    println!("ok: history, line editing, completion, redraw and plain-text redirect");
     g.verify_output("umask", "022\n")?;
     g.verify_output("uname", &format!("RustLinux {ABI_RELEASE} x86_64\n"))?;
     g.verify_output("hostname rust12", "")?;
@@ -331,10 +459,6 @@ fn main() -> io::Result<()> {
     g.verify_output("cat /mnt/a", "ram\n")?;
     g.verify_output("touch /mnt/b", "touch: read-only filesystem\n")?;
     g.verify_output("umount /dev/ram", "")?;
-    g.verify_output("mount /dev/fd0 /mnt", "")?;
-    g.verify_output("cat /mnt/hello", "RustLinux floppy drive A\n")?;
-    g.verify_output("echo disk > /mnt/proof", "")?;
-    g.verify_output("umount /dev/fd0", "")?;
     g.verify_output("cd /home", "")?;
     g.verify_output("mkdir demo", "")?;
     g.verify_output("cd demo", "")?;
@@ -353,11 +477,13 @@ fn main() -> io::Result<()> {
     g.verify_output("no-such-cmd", "no-such-cmd: not found\n")?;
     g.verify_output("cat missing", "cat: not found\n")?;
     g.verify_output("echo 'broken", "sh: invalid argument\n")?;
-    g.verify_output("touch 123456789012345", "touch: name too long\n")?;
+    g.verify_output("echo payload > temporary", "")?;
+    g.verify_output("mv temporary '笔记草稿 RustLinux.txt'", "")?;
+    g.verify_output("cat '笔记草稿 RustLinux.txt'", "payload\n")?;
     println!("ok: directories, quoting, redirection, hard links, file errors");
-    // Cross the 4096-byte pipe and the seventh direct zone on disk.
-    g.verify_output("yes abcdefg | head -n 1500 > long", "")?;
-    g.verify_output("cat long | cat | wc", "1500 1500 12000\n")?;
+    // Cross the 4096-byte pipe and the direct block boundary on disk.
+    g.verify_output("yes abcdefg | head -n 1600 > long", "")?;
+    g.verify_output("cat long | cat | wc", "1600 1600 12800\n")?;
     g.verify_output("cat long | head -n 1", "abcdefg\n")?;
     let sleep = g.command("sleep 60 &")?;
     let pid = sleep
@@ -387,18 +513,27 @@ fn main() -> io::Result<()> {
     g.shutdown()?;
     println!("ok: 72 successive execs without losing free frames; clean shutdown");
     let mut g = Guest::boot(2)?;
+    local_network(&mut g)?;
+    ensure!(
+        !g.command("netstat")?.contains("eth0"),
+        "offline adapter present"
+    )?;
+    g.verify_output("cat '/home/笔记草稿 RustLinux.txt'", "payload\n")?;
+    g.verify_output("rm '/home/笔记草稿 RustLinux.txt'", "")?;
+    let routes = g.command("cat /proc/net/route")?;
+    ensure!(
+        !routes.contains("eth0") && routes.contains("lo 127."),
+        routes
+    )?;
     g.verify_output("readlink /home/banner", "/etc/motd\n")?;
     g.verify_output(
         "cat /home/banner",
         &format!("RustLinux {ABI_RELEASE}  |  x86_64  |  type help to begin\n"),
     )?;
     g.verify_output("rm /home/banner", "")?;
-    g.verify_output("mount /dev/fd0 /mnt", "")?;
-    g.verify_output("cat /mnt/proof", "disk\n")?;
-    g.verify_output("umount /dev/fd0", "")?;
-    g.verify_output("cat /home/long", &"abcdefg\n".repeat(1500))?;
+    g.verify_output("cat /home/long", &"abcdefg\n".repeat(1600))?;
     g.verify_output("cat /home/demo/copy", "hello world\nagain\n")?;
-    g.verify_output("wc /home/long", "1500 1500 12000\n")?;
+    g.verify_output("wc /home/long", "1600 1600 12800\n")?;
     g.verify_output("rm /home/demo/copy /home/demo/hard", "")?;
     g.verify_output("rmdir /home/demo", "")?;
     g.verify_output("echo shorter > /home/long", "")?;

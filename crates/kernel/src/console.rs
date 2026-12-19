@@ -1,12 +1,16 @@
-//! VGA 80x25 terminal and translated PS/2 set-1 keyboard.
-use crate::arch::{in8, out8};
-const COL: usize = 80;
-const ROW: usize = 25;
-const SIZE: usize = COL * ROW;
+//! ANSI terminal and VirtIO keyboard input.
+pub const COL: usize = 80;
+pub const ROW: usize = 25;
+pub const SIZE: usize = COL * ROW;
 pub struct Console {
     page: usize,
+    cells: [u32; SIZE],
+    utf8: [u8; 4],
+    pending: usize,
     visible: bool,
     alt: bool,
+    pub cad: bool,
+    pub redraw: bool,
     pub switch: Option<usize>,
     x: usize,
     y: usize,
@@ -15,6 +19,9 @@ pub struct Console {
     bottom: usize,
     reverse: bool,
     esc: u8,
+    title: [u8; 48],
+    osc: [u8; 50],
+    osc_len: usize,
     args: [usize; 8],
     arg: usize,
     saved: (usize, usize),
@@ -25,10 +32,15 @@ pub struct Console {
 }
 impl Console {
     pub fn new(page: usize) -> Self {
-        let c = Self {
+        Self {
+            cells: [0x720; SIZE],
+            utf8: [0; 4],
+            pending: 0,
             page,
             visible: page == 0,
             alt: false,
+            cad: false,
+            redraw: false,
             switch: None,
             x: 0,
             y: 0,
@@ -37,6 +49,9 @@ impl Console {
             bottom: ROW,
             reverse: false,
             esc: 0,
+            title: [0; 48],
+            osc: [0; 50],
+            osc_len: 0,
             args: [0; 8],
             arg: 0,
             saved: (0, 0),
@@ -44,23 +59,11 @@ impl Console {
             ctrl: false,
             caps: false,
             extra: [0; 2],
-        };
-        if page < 8 {
-            c.fill(0, SIZE);
         }
-        c
     }
-    fn cell(&self, i: usize) -> *mut u16 {
-        (0xb8000 + 4096 * self.page + 2 * i) as *mut u16
-    }
-    fn fill(&self, start: usize, end: usize) {
-        for i in start..end.min(SIZE) {
-            // SAFETY: indices are clamped to the PC text framebuffer.
-            unsafe {
-                self.cell(i)
-                    .write_volatile((self.attribute() as u16) << 8 | 32);
-            }
-        }
+    fn fill(&mut self, start: usize, end: usize) {
+        let blank = (self.attribute() as u32) << 8 | 32;
+        self.cells[start..end.min(SIZE)].fill(blank);
     }
     fn attribute(&self) -> u8 {
         if self.reverse {
@@ -69,32 +72,16 @@ impl Console {
             self.attr
         }
     }
-    // Move overlapping VGA cells in the direction that preserves the source.
-    fn shift_cells(&self, start: usize, end: usize, distance: isize) {
+    fn shift_cells(&mut self, start: usize, end: usize, distance: isize) {
         if start >= end || end > SIZE {
             return;
         }
         let count = distance.unsigned_abs().min(end - start);
-        for step in 0..end - start - count {
-            let src = if distance > 0 {
-                end - count - 1 - step
-            } else {
-                start + count + step
-            };
-            let dst = if distance > 0 {
-                src + count
-            } else {
-                src - count
-            };
-            // SAFETY: the clipped interval and count bound both VGA indices.
-            unsafe {
-                self.cell(dst)
-                    .write_volatile(self.cell(src).read_volatile());
-            }
-        }
         if distance > 0 {
+            self.cells.copy_within(start..end - count, start + count);
             self.fill(start, start + count);
         } else {
+            self.cells.copy_within(start + count..end, start);
             self.fill(end - count, end);
         }
     }
@@ -181,6 +168,8 @@ impl Console {
                         39 => (self.attr & 0xf8) | 7,
                         49 => self.attr & 15,
                         30..=37 => (self.attr & 0xf8) | color,
+                        90..=97 => (self.attr & 0xf0) | 8 | color,
+                        100..=107 => (self.attr & 15) | ((color | 8) << 4),
                         40..=47 => (self.attr & 15) | (color << 4),
                         _ => self.attr,
                     };
@@ -191,11 +180,61 @@ impl Console {
         self.x = self.x.min(COL - 1);
         self.y = self.y.min(ROW - 1);
     }
+    fn input(&mut self, b: u8) {
+        if b < 128 || b & 0xc0 != 0x80 {
+            self.pending = 0;
+        }
+        self.utf8[self.pending] = b;
+        self.pending += 1;
+        let c = match core::str::from_utf8(&self.utf8[..self.pending]) {
+            Ok(s) => s.chars().next().unwrap_or('?'),
+            Err(e) if e.error_len().is_none() && self.pending < 4 => return,
+            Err(_) => '?',
+        };
+        self.pending = 0;
+        let width = shared::shell::columns(c);
+        if self.x + width > COL {
+            self.newline();
+            self.x = 0;
+        }
+        let style = u32::from(self.attribute()) << 8;
+        let at = self.y * COL + self.x;
+        if width == 2 {
+            let cell = (c as u32) << 16 | style;
+            self.cells[at] = cell;
+            self.cells[at + 1] = cell | 1;
+        } else {
+            self.cells[at] = style
+                | if c.is_ascii() {
+                    c as u32
+                } else {
+                    u32::from(b'?')
+                };
+        }
+        self.x += width;
+    }
     pub fn output(&mut self, buf: &[u8]) {
         for &b in buf {
+            if self.esc == 3 {
+                if b == 7 || b == 27 {
+                    if self.osc_len >= 2 && (&self.osc[..2] == b"0;" || &self.osc[..2] == b"2;") {
+                        self.title.fill(0);
+                        self.title[..self.osc_len - 2].copy_from_slice(&self.osc[2..self.osc_len]);
+                    }
+                    self.esc = u8::from(b == 27);
+                } else if self.osc_len < self.osc.len() && b >= 32 {
+                    self.osc[self.osc_len] = b;
+                    self.osc_len += 1;
+                }
+                continue;
+            }
             if self.esc == 1 {
                 self.esc = 0;
                 match b {
+                    b']' => {
+                        self.esc = 3;
+                        self.osc_len = 0;
+                    }
                     b'[' => {
                         self.esc = 2;
                         self.args.fill(0);
@@ -240,18 +279,7 @@ impl Console {
                     self.newline();
                 }
                 9 => self.x = ((self.x + 8) & !7).min(COL),
-                32..=255 => {
-                    if self.x >= COL {
-                        self.newline();
-                        self.x = 0;
-                    }
-                    // SAFETY: scroll constrains y and the column was wrapped above.
-                    unsafe {
-                        self.cell(self.y * COL + self.x)
-                            .write_volatile((self.attribute() as u16) << 8 | u16::from(b));
-                    }
-                    self.x += 1;
-                }
+                32..=255 => self.input(b),
                 _ => {}
             }
         }
@@ -261,49 +289,53 @@ impl Console {
     }
     pub fn show(&mut self) {
         self.visible = true;
-        out8(0x3d4, 12);
-        out8(0x3d5, (self.page * 8) as u8);
-        out8(0x3d4, 13);
-        out8(0x3d5, 0);
         self.cursor();
     }
     pub fn hide(&mut self) {
         self.visible = false;
     }
     fn cursor(&self) {
-        let p = self.page * 2048 + self.y * COL + self.x.min(79);
-        out8(0x3d4, 14);
-        out8(0x3d5, (p >> 8) as u8);
-        out8(0x3d4, 15);
-        out8(0x3d5, p as u8);
+        crate::display::present(
+            self.page,
+            &self.cells,
+            self.y * COL + self.x.min(COL - 1),
+            &self.title,
+        );
     }
-    pub fn key(&mut self) -> Option<u8> {
+    pub fn key(&mut self, keyboard: &mut crate::input::Input) -> Option<u8> {
         if self.extra[0] != 0 {
             let [a, b] = self.extra;
             self.extra = [b, 0];
             return Some(a);
         }
-        while in8(0x64) & 1 != 0 {
-            let code = in8(0x60);
+        while let Some((code, down)) = keyboard.event() {
+            if down && let Some(consume) = crate::display::uncover() {
+                self.redraw = true;
+                if consume {
+                    return None;
+                }
+            }
             match code {
-                56 => self.alt = true,
-                184 => self.alt = false,
+                56 | 100 => self.alt = down,
+                42 | 54 => self.shift = down,
+                29 | 97 => self.ctrl = down,
+                _ if !down => continue,
+                111 if self.alt && self.ctrl => {
+                    self.cad = true;
+                    return None;
+                }
                 59..=66 if self.alt => {
                     self.switch = Some((code - 59) as usize);
                     return None;
                 }
-                42 | 54 => self.shift = true,
-                170 | 182 => self.shift = false,
-                29 => self.ctrl = true,
-                157 => self.ctrl = false,
                 58 => self.caps = !self.caps,
-                72 | 75 | 77 | 80 => {
+                103 | 105 | 106 | 108 => {
                     self.extra = [
                         b'[',
                         match code {
-                            72 => b'A',
-                            80 => b'B',
-                            75 => b'D',
+                            103 => b'A',
+                            108 => b'B',
+                            105 => b'D',
                             _ => b'C',
                         },
                     ];

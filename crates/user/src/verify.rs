@@ -69,7 +69,7 @@ fn files() -> Result<()> {
     let times = [1234u32, 5678];
     cvt(syscall(UTIME, p, times.as_ptr() as usize, 0))?;
     let mut stat = [0u8; 32];
-    cvt(syscall(FSTAT, fd, stat.as_mut_ptr() as usize, 0))?;
+    cvt(syscall(OLDFSTAT, fd, stat.as_mut_ptr() as usize, 0))?;
     if stat[20..24] != 1234u32.to_le_bytes() || stat[24..28] != 5678u32.to_le_bytes() {
         return Err(EIO);
     }
@@ -86,7 +86,7 @@ fn files() -> Result<()> {
     let pos = 530 * 1024 + 7;
     cvt(syscall(LSEEK, dup, pos, 0))?;
     write(fd, b"pass")?;
-    cvt(syscall(FSTAT, fd, info.as_mut_ptr() as usize, 0))?;
+    cvt(syscall(OLDFSTAT, fd, info.as_mut_ptr() as usize, 0))?;
     if info[16..20] != ((pos + 4) as u32).to_le_bytes() {
         return Err(EIO);
     }
@@ -131,13 +131,14 @@ pub fn process_and_files() -> Result<()> {
     print!("ok  credentials / permissions / process group / times\n");
     files()?;
     for op in [
-        BREAK, PTRACE, STTY, GTTY, FTIME, RENAME, PROF, ACCT, PHYS, LOCK, MPX, ULIMIT, USTAT,
+        BREAK, STTY, GTTY, FTIME, PROF, ACCT, PHYS, LOCK, MPX, ULIMIT, USTAT, PROFIL, QUOTACTL,
+        BDFLUSH,
     ] {
         if syscall(op, 0, 0, 0) != ENOSYS {
             return Err(EINVAL);
         }
     }
-    print!("ok  13 historical ENOSYS entries\n");
+    print!("ok  14 historical ENOSYS entries\n");
     Ok(())
 }
 
@@ -298,7 +299,7 @@ pub fn system_interfaces() -> Result<()> {
     close(fd)?;
     cvt(syscall(SYMLINK, c"libtmp".as_ptr() as usize, link, 0))?;
     let mut stat = [0u8; 32];
-    cvt(syscall(LSTAT, link, stat.as_mut_ptr() as usize, 0))?;
+    cvt(syscall(OLDLSTAT, link, stat.as_mut_ptr() as usize, 0))?;
     let mut name = [0u8; 6];
     let n = cvt(syscall(READLINK, link, name.as_mut_ptr() as usize, 6))?;
     if n != 6 || &name != b"libtmp" || stat[5] & 0xf0 != 0xa0 {

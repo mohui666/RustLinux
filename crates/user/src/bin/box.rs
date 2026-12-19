@@ -1,7 +1,6 @@
 #![no_std]
 #![no_main]
 
-use shared::fs::ENTRY;
 use user::*;
 
 fn number(s: &str) -> Result<usize> {
@@ -61,7 +60,7 @@ fn wc(fd: usize) -> Result<()> {
 }
 fn stat(path: &str) -> Result<(u16, u16, u32)> {
     let mut bytes = [0u8; 8];
-    path_call(STAT, path, bytes.as_mut_ptr() as usize)?;
+    path_call(OLDSTAT, path, bytes.as_mut_ptr() as usize)?;
     Ok((
         u16::from_le_bytes([bytes[0], bytes[1]]),
         u16::from_le_bytes([bytes[2], bytes[3]]),
@@ -74,29 +73,45 @@ fn ls(path: &str) -> Result<()> {
         return Ok(());
     }
     let fd = open(path, RDONLY)?;
-    let mut data = [0; 1024];
+    let mut data = [0; 11 + shared::fs::NAME];
     let mut first = true;
+    let color = is_terminal(1);
     loop {
-        let n = read(fd, &mut data)?;
-        if n == 0 {
+        let len = cvt(syscall(READDIR, fd, data.as_mut_ptr() as usize, 1))?;
+        if len == 0 {
             break;
         }
-        for entry in data[..n].as_chunks::<ENTRY>().0 {
-            if entry[..2] == [0, 0] {
-                continue;
-            }
-            let name = core::str::from_utf8(&entry[2..])
-                .map_err(|_| ENOTDIR)?
-                .trim_end_matches('\0');
-            if matches!(name, "." | "..") {
-                continue;
-            }
-            if !first {
-                print!("  ");
-            }
-            first = false;
-            print!("{name}");
+        let name = core::str::from_utf8(&data[10..10 + len]).map_err(|_| EIO)?;
+        if matches!(name, "." | "..") {
+            continue;
         }
+        if !first {
+            print!("  ");
+        }
+        first = false;
+        let mut full = [0; MAX_PATH];
+        let n = path.len() + 1 + name.len();
+        if color && n < MAX_PATH {
+            full[..path.len()].copy_from_slice(path.as_bytes());
+            full[path.len()] = b'/';
+            full[path.len() + 1..n].copy_from_slice(name.as_bytes());
+            let mut st = [0u32; 16];
+            if syscall(LSTAT, full.as_ptr() as usize, st.as_mut_ptr() as usize, 0) == 0 {
+                let mode = st[2] as u16;
+                let style = match mode & 0xf000 {
+                    shared::fs::DIR => 94,
+                    shared::fs::LINK_MODE => 96,
+                    shared::fs::CHAR | shared::fs::BLK => 93,
+                    _ if mode & 0o111 != 0 => 92,
+                    _ => 0,
+                };
+                if style != 0 {
+                    print!("\x1b[{style}m{name}\x1b[0m");
+                    continue;
+                }
+            }
+        }
+        print!("{name}");
     }
     print!("\n");
     close(fd)
@@ -172,17 +187,39 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
             write(1, &buf[..len])?;
             print!("\n");
         }
-        "hostname" if args.len() <= 1 => {
+        "dmesg" => {
+            let mut buf = [0; 4096];
+            let n = cvt(syscall(SYSLOG, 3, buf.as_mut_ptr() as usize, buf.len()))?;
+            write(1, &buf[..n])?;
+        }
+        "swapon" | "swapoff" if args.len() == 1 => {
+            path_call(
+                if command == "swapon" { SWAPON } else { SWAPOFF },
+                args[0],
+                0,
+            )?;
+        }
+        "hostname" | "domainname" if args.len() <= 1 => {
+            let domain = command == "domainname";
             if let Some(name) = args.first() {
-                cvt(syscall(SETHOSTNAME, name.as_ptr() as usize, name.len(), 0))?;
+                cvt(syscall(
+                    if domain { SETDOMAINNAME } else { SETHOSTNAME },
+                    name.as_ptr() as usize,
+                    name.len(),
+                    0,
+                ))?;
             } else {
-                let mut name = [0; 45];
+                let mut name = [0; 390];
                 cvt(syscall(UNAME, name.as_mut_ptr() as usize, 0, 0))?;
                 print!(
                     "{}\n",
-                    core::str::from_utf8(&name[9..18])
-                        .map_err(|_| EINVAL)?
-                        .trim_end_matches('\0')
+                    core::str::from_utf8(if domain {
+                        &name[325..390]
+                    } else {
+                        &name[65..130]
+                    })
+                    .map_err(|_| EINVAL)?
+                    .trim_end_matches('\0')
                 );
             }
         }
@@ -198,6 +235,25 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
         "ln" if args.len() == 2 => {
             let dest = cstring(args[1])?;
             path_call(LINK, args[0], dest.as_ptr() as usize)?;
+        }
+        "mv" if args.len() == 2 => {
+            let dest = cstring(args[1])?;
+            path_call(RENAME, args[0], dest.as_ptr() as usize)?;
+        }
+        "truncate" if args.len() == 2 => {
+            path_call(TRUNCATE, args[0], number(args[1])?)?;
+        }
+        "df" => {
+            let mut stat = [0u32; 16];
+            path_call(
+                STATFS,
+                args.first().copied().unwrap_or("."),
+                stat.as_mut_ptr() as usize,
+            )?;
+            print!(
+                "{} KiB total, {} KiB free, {} of {} inodes free\n",
+                stat[2], stat[3], stat[6], stat[5]
+            );
         }
         "cp" if args.len() == 2 => {
             let (inode, mode, _) = stat(args[0])?;
@@ -234,9 +290,9 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
             print!("{}  inode {ino}  mode {mode:o}  {size} bytes\n", args[0]);
         }
         "uname" => {
-            let mut name = [0; 45];
+            let mut name = [0; 390];
             cvt(syscall(UNAME, name.as_mut_ptr() as usize, 0, 0))?;
-            let fields = name.as_chunks::<9>().0;
+            let fields = name.as_chunks::<65>().0;
             let field = |i: usize| {
                 core::str::from_utf8(&fields[i])
                     .unwrap_or("?")
@@ -299,6 +355,12 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
             path_call(CHROOT, args[0], 0)?;
             exec(args[1], &args[1..])?;
         }
+        "netstat" | "ifconfig" => report(NETINFO)?,
+        "ping" if args.len() == 1 => network::ping(args[0])?,
+        "tcpecho" if args.len() == 1 => network::echo(args[0])?,
+        "tcp" | "udp" => network::request(command, args)?,
+        "kerneltest" => kernelcheck::run()?,
+        "nettest" => network::verify()?,
         "systest" => verify::system_interfaces()?,
         "swaptest" => verify::swaptest()?,
         "abitest" => verify::process_and_files()?,
@@ -442,5 +504,9 @@ fn check() -> Result<()> {
     Ok(())
 }
 
+#[path = "../kernelcheck.rs"]
+mod kernelcheck;
+#[path = "../network.rs"]
+mod network;
 #[path = "../verify.rs"]
 mod verify;

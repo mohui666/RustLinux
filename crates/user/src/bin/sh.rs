@@ -4,11 +4,13 @@ use shared::shell::{self, Command, LINE, Pipeline, STAGES};
 use user::*;
 
 const HELP: &str = "RustLinux shell\n\
-  cd  help  wait  exit  shutdown  umask\n\
+  cd  help  clear  history  wait  exit  shutdown  umask\n\
   id  date  env  chmod  chown  chroot  mount  umount  mknod  abitest\n\
-  ln -s  readlink  hostname  groups  systest  swaptest  fg PID  bg PID\n\
-  ls  pwd  mkdir  rmdir  touch  stat  cat  cp  ln  rm  sync\n\
+  ln -s  readlink  hostname  domainname  groups  systest  kerneltest  swaptest  fg PID  bg PID\n\
+  ls  pwd  mkdir  rmdir  touch  stat  cat  cp  mv  df  truncate  ln  rm  sync\n\
   echo  wc  head  yes  ps  kill  sleep  uptime  free  uname  check\n\
+  swapon  swapoff  dmesg\n\
+  ifconfig  netstat  ping IP  tcp/udp IP PORT TEXT  tcpecho PORT  nettest\n\
   Pipes |   Redirect < > >>   Background &   Recall Up   Stop Ctrl-C\n\
   Try: echo hello > /home/note\n\
        cat /home/note | wc\n\
@@ -53,6 +55,17 @@ fn child(cmd: &Command<'_>, from: Option<usize>, pipe: Option<[i32; 2]>) -> Resu
     exec(program, &cmd.args[..cmd.count])?;
     Err(ENOEXEC)
 }
+fn foreground(group: usize) -> Result<()> {
+    let value = group as u32;
+    cvt(syscall(IOCTL, 0, 0x5410, (&raw const value) as usize))?;
+    Ok(())
+}
+struct Terminal(usize);
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = foreground(self.0);
+    }
+}
 fn builtin(cmd: &Command<'_>) -> Result<bool> {
     match cmd.args[0] {
         "cd" => {
@@ -73,12 +86,18 @@ fn builtin(cmd: &Command<'_>) -> Result<bool> {
             }
         }
         "help" => print!("{HELP}"),
+        "clear" => print!("\x1b[2J\x1b[H"),
         "fg" | "bg" if cmd.count == 2 => {
             let pid = cmd.args[1].parse::<usize>().map_err(|_| EINVAL)?;
             if pid < 2 || pid > i32::MAX as usize {
                 return Err(EINVAL);
             }
-            cvt(syscall(KILL, pid, 18, 0))?;
+            let group = cvt(syscall(GETPGID, pid, 0, 0))?;
+            let _restore = Terminal(cvt(syscall(GETPGRP, 0, 0, 0))?);
+            if cmd.args[0] == "fg" {
+                foreground(group)?;
+            }
+            cvt(syscall(KILL, group.wrapping_neg(), 18, 0))?;
             if cmd.args[0] == "fg" {
                 let _ = wait(pid, 2)?;
             }
@@ -98,10 +117,12 @@ fn builtin(cmd: &Command<'_>) -> Result<bool> {
     }
     Ok(true)
 }
-fn execute(p: &Pipeline<'_>) -> Result<()> {
+fn execute(p: &Pipeline<'_>) -> Result<bool> {
     if p.count == 1 && builtin(&p.stages[0])? {
-        return Ok(());
+        return Ok(true);
     }
+    let mut success = true;
+    let _restore = Terminal(cvt(syscall(GETPGRP, 0, 0, 0))?);
     let mut pids = [0usize; STAGES];
     let mut from = None;
     for (j, cmd) in p.stages[..p.count].iter().enumerate() {
@@ -119,6 +140,16 @@ fn execute(p: &Pipeline<'_>) -> Result<()> {
         };
         match fork() {
             Ok(0) => {
+                // Parent and child may run in either order after fork.
+                let lead = if j == 0 {
+                    syscall(GETPID, 0, 0, 0) as usize
+                } else {
+                    pids[0]
+                };
+                if syscall(SETPGID, 0, lead, 0) < 0 || (!p.background && foreground(lead).is_err())
+                {
+                    exit(126);
+                }
                 if let Err(e) = child(cmd, from, pipe) {
                     error!("{}: {}\n", cmd.args[0], reason(e));
                 }
@@ -137,6 +168,9 @@ fn execute(p: &Pipeline<'_>) -> Result<()> {
             Ok(pid) => {
                 pids[j] = pid;
                 cvt(syscall(SETPGID, pid, pids[0], 0))?;
+                if j == 0 && !p.background {
+                    foreground(pid)?;
+                }
             }
         }
         if let Some(fd) = from {
@@ -155,6 +189,7 @@ fn execute(p: &Pipeline<'_>) -> Result<()> {
     } else {
         for &pid in &pids[..p.count] {
             let (_, status) = wait(pid, 2)?;
+            success = status == 0;
             if status & 255 == 127 {
                 print!("[{pid}] stopped\n");
                 continue;
@@ -164,81 +199,32 @@ fn execute(p: &Pipeline<'_>) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(success)
 }
-fn erase() {
-    print!("\x08 \x08");
-}
-fn read_line(line: &mut [u8; LINE], prev: &[u8]) -> Result<usize> {
-    let mut len = 0;
-    let mut escape = 0;
-    loop {
-        let mut input = [0];
-        if read(0, &mut input)? == 0 {
-            return Ok(0);
-        }
-        let byte = input[0];
-        if escape == 1 {
-            escape = if byte == b'[' { 2 } else { 0 };
-            continue;
-        }
-        if escape == 2 {
-            escape = 0;
-            if matches!(byte, b'A' | b'B') {
-                for _ in 0..len {
-                    erase();
-                }
-                len = 0;
-                if byte == b'A' {
-                    len = prev.len();
-                    line[..len].copy_from_slice(prev);
-                    write(1, prev)?;
-                }
-            }
-            continue;
-        }
-        match byte {
-            27 => escape = 1,
-            b'\r' | b'\n' => {
-                print!("\n");
-                return Ok(len);
-            }
-            3 => {
-                print!("^C\n");
-                return Ok(0);
-            }
-            4 if len == 0 => {
-                print!("exit\n");
-                line[..4].copy_from_slice(b"exit");
-                return Ok(4);
-            }
-            21 => {
-                for _ in 0..len {
-                    erase();
-                }
-                len = 0;
-            }
-            8 | 127 if len > 0 => {
-                len -= 1;
-                while len > 0 && line[len] & 0xc0 == 0x80 {
-                    len -= 1;
-                }
-                erase();
-            }
-            32..=126 | 128..=255 if len < LINE => {
-                line[len] = byte;
-                len += 1;
-                write(1, &input)?;
-            }
-            _ => {}
-        }
-    }
+#[path = "../editor.rs"]
+mod editor;
+fn prompt(dir: &str, ok: bool) -> usize {
+    let folder = if dir == "/" {
+        "RustLinux"
+    } else {
+        dir.rsplit('/').next().unwrap_or("RustLinux")
+    };
+    let title = &folder[..folder.floor_char_boundary(30.min(folder.len()))];
+    let marker = if ok { 92 } else { 91 };
+    let path = if dir.len() > 38 {
+        &dir[dir.ceil_char_boundary(dir.len() - 34)..]
+    } else {
+        dir
+    };
+    let left = if dir.len() > 38 { "..." } else { "" };
+    print!("\x1b]0;{title}  -  sh\x07\x1b[94m{left}{path}\x1b[0m \x1b[{marker}m> \x1b[0m\x1b[s");
+    76 - path.len() - left.len()
 }
 fn shell(args: &[&str]) -> Result<()> {
     if args.len() > 1 {
         if args[1] == "-c" && args.len() > 2 {
             let mut scratch = [0; LINE];
-            return execute(&shell::parse(args[2].as_bytes(), &mut scratch)?);
+            return execute(&shell::parse(args[2].as_bytes(), &mut scratch)?).map(|_| ());
         }
         let fd = open(args[1], RDONLY)?;
         let mut line = [0; LINE];
@@ -267,29 +253,35 @@ fn shell(args: &[&str]) -> Result<()> {
         cvt(syscall(SETUP, 0, 0, 0))?;
     }
 
-    if let Ok(fd) = open("/etc/motd", RDONLY) {
-        let mut text = [0; 256];
-        let n = read(fd, &mut text)?;
-        write(1, &text[..n])?;
-        close(fd)?;
+    if is_terminal(1) {
+        print!(
+            "\x1b[2J\x1b[H\x1b[95mRustLinux\x1b[0m \x1b[90m{ABI_RELEASE}  /  x86_64\x1b[0m   \x1b[36mhelp\x1b[0m for commands\n\n"
+        );
     }
-    let mut prev = [0u8; LINE];
-    let mut used = 0;
+    let mut ok = true;
+    let mut history = editor::History::new();
     loop {
         while let Ok((1.., _)) = wait(usize::MAX, 1) {}
         let mut path = [0; MAX_PATH];
-        print!("rl:{} $ ", getcwd(&mut path).unwrap_or("?"));
+        let dir = getcwd(&mut path).unwrap_or("?");
         let mut line = [0; LINE];
-        let size = read_line(&mut line, &prev[..used])?;
+        let size = editor::read_line(&mut line, &mut history, dir, ok)?;
         if line[..size].trim_ascii().is_empty() {
             continue;
         }
-        used = size;
-        prev[..used].copy_from_slice(&line[..used]);
-        let mut scratch = [0; LINE];
-        if let Err(e) = shell::parse(&line[..size], &mut scratch).and_then(|p| execute(&p)) {
-            error!("sh: {}\n", reason(e));
+        if line[..size].trim_ascii() == b"history" {
+            history.show()?;
+            ok = true;
+            continue;
         }
+        let mut scratch = [0; LINE];
+        ok = match shell::parse(&line[..size], &mut scratch).and_then(|p| execute(&p)) {
+            Ok(passed) => passed,
+            Err(e) => {
+                error!("sh: {}\n", reason(e));
+                false
+            }
+        };
     }
 }
 #[unsafe(no_mangle)]
