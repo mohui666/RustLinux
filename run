@@ -28,4 +28,8 @@ if [[ $fresh == yes ]]; then
 fi
 mkdir -p "$dir"
 if [[ ! -e $disk ]]; then cp -n "$out/root.img" "$disk"; fi
+if [[ $(wc -c <"$disk") -ne $(wc -c <"$out/root.img") ]]; then
+    echo "Unexpected root volume size. Preserved $disk. Use ./run --fresh for a temporary session." >&2
+    exit 1
+fi
 exec ./scripts/qemu.sh --root "$disk"

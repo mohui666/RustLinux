@@ -11,7 +11,7 @@ pub const RAM: u16 = 0x0101;
 pub const HD: u16 = 0xfe00;
 pub const MEDIA: u16 = 0xfe20;
 const MASK: u16 = 0x1fff;
-static mut RAM_DISK: [u8; SIZE] = [0; SIZE];
+static mut RAM_DISK: [u8; RAM_SIZE] = [0; RAM_SIZE];
 #[derive(Clone, Copy, Default)]
 struct Mount {
     point: u16,

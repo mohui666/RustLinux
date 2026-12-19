@@ -434,7 +434,7 @@ fn main() -> io::Result<()> {
     g.verify_output("rm /tmp/cycle", "")?;
     g.verify_output("ln -s /etc/motd /home/banner", "")?;
     let before = g.command("free")?;
-    g.verify_output("swaptest", "ok  1152 private pages verified\n")?;
+    g.verify_output("swaptest", "ok  8448 private pages verified\n")?;
     let after = g.command("free")?;
     ensure!(
         before.split_whitespace().next() == after.split_whitespace().next(),
@@ -482,8 +482,8 @@ fn main() -> io::Result<()> {
     g.verify_output("cat '笔记草稿 RustLinux.txt'", "payload\n")?;
     println!("ok: directories, quoting, redirection, hard links, file errors");
     // Cross the 4096-byte pipe and the direct block boundary on disk.
-    g.verify_output("yes abcdefg | head -n 1600 > long", "")?;
-    g.verify_output("cat long | cat | wc", "1600 1600 12800\n")?;
+    g.verify_output("yes abcdefg | head -n 6400 > long", "")?;
+    g.verify_output("cat long | cat | wc", "6400 6400 51200\n")?;
     g.verify_output("cat long | head -n 1", "abcdefg\n")?;
     let sleep = g.command("sleep 60 &")?;
     let pid = sleep
@@ -531,9 +531,9 @@ fn main() -> io::Result<()> {
         &format!("RustLinux {ABI_RELEASE}  |  x86_64  |  type help to begin\n"),
     )?;
     g.verify_output("rm /home/banner", "")?;
-    g.verify_output("cat /home/long", &"abcdefg\n".repeat(1600))?;
+    g.verify_output("cat /home/long", &"abcdefg\n".repeat(6400))?;
     g.verify_output("cat /home/demo/copy", "hello world\nagain\n")?;
-    g.verify_output("wc /home/long", "1600 1600 12800\n")?;
+    g.verify_output("wc /home/long", "6400 6400 51200\n")?;
     g.verify_output("rm /home/demo/copy /home/demo/hard", "")?;
     g.verify_output("rmdir /home/demo", "")?;
     g.verify_output("echo shorter > /home/long", "")?;

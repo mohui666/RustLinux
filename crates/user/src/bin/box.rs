@@ -252,7 +252,10 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
             )?;
             print!(
                 "{} KiB total, {} KiB free, {} of {} inodes free\n",
-                stat[2], stat[3], stat[6], stat[5]
+                stat[2] * (stat[1] / 1024),
+                stat[3] * (stat[1] / 1024),
+                stat[6],
+                stat[5]
             );
         }
         "cp" if args.len() == 2 => {

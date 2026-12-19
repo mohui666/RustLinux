@@ -1,34 +1,37 @@
 //! Single-group ext2 for the kernel and the host image builder. The two
-//! use the same 1 KiB block layout and variable-length directory records.
+//! use the same 4 KiB block layout and variable-length directory records.
 use crate::abi::*;
 
-pub const BLOCK: usize = 1024;
-pub const BLOCKS: usize = 2048;
+pub const BLOCK: usize = 4096;
+pub const SUPER: usize = 1024;
+pub const BLOCKS: usize = BLOCK * 8;
+pub const RAM_SIZE: usize = 2 << 20;
+const SECTORS: usize = BLOCK / 512;
 pub const SIZE: usize = BLOCK * BLOCKS;
 pub const ROOT: u16 = 2;
 pub const MAGIC: u16 = 0xef53;
 pub const NAME: usize = 255;
 const DIRECT: usize = 12;
 const FANOUT: usize = BLOCK / 4;
-pub const MAX_FILE: usize = (DIRECT + FANOUT + FANOUT * FANOUT) * BLOCK;
-const INODES: usize = 512;
+pub const MAX_FILE: usize = SIZE;
+const _: () = assert!((DIRECT + FANOUT + FANOUT * FANOUT) * BLOCK >= MAX_FILE);
+const INODES: usize = 4096;
 const RESERVED: usize = 10;
 const INODE_SIZE: usize = 128;
-const GROUP: usize = 2 * BLOCK;
-const BMAP: usize = 3 * BLOCK;
-const IMAP: usize = 4 * BLOCK;
-const TABLE: usize = 5 * BLOCK;
+const GROUP: usize = BLOCK;
+const BMAP: usize = 2 * BLOCK;
+const IMAP: usize = 3 * BLOCK;
+pub const TABLE: usize = 4 * BLOCK;
 const FIRST: usize = (TABLE + INODES * INODE_SIZE) / BLOCK;
 const GEOMETRY: &[(usize, usize)] = &[
-    (BLOCK, INODES),
-    (BLOCK + 4, BLOCKS),
-    (BLOCK + 20, 1),
-    (BLOCK + 24, 0),
-    (BLOCK + 28, 0),
-    (BLOCK + 32, BLOCK * 8),
-    (BLOCK + 36, BLOCK * 8),
-    (BLOCK + 40, INODES),
-    (BLOCK + 76, 0),
+    (SUPER, INODES),
+    (SUPER + 20, 0),
+    (SUPER + 24, 2),
+    (SUPER + 28, 2),
+    (SUPER + 32, BLOCK * 8),
+    (SUPER + 36, BLOCK * 8),
+    (SUPER + 40, INODES),
+    (SUPER + 76, 0),
     (GROUP, BMAP / BLOCK),
     (GROUP + 4, IMAP / BLOCK),
     (GROUP + 8, TABLE / BLOCK),
@@ -62,33 +65,62 @@ pub struct Meta {
 
 pub struct Fs<'a> {
     disk: &'a mut [u8],
-    dirty: [bool; BLOCKS],
+    dirty: [u64; BLOCKS / 64],
+    next_block: usize,
 }
 
+fn valid_size(bytes: usize) -> bool {
+    (RAM_SIZE..=SIZE).contains(&bytes) && bytes.is_multiple_of(BLOCK)
+}
 impl<'a> Fs<'a> {
-    pub fn format(disk: &'a mut [u8]) -> Result<Self> {
+    /// Bootstrap a full-size root from an already zeroed cache. Fetch the
+    /// superblock, group records and allocation map before reading used blocks.
+    pub fn load_root(
+        disk: &'a mut [u8],
+        mut read: impl FnMut(usize, &mut [u8]) -> Result<()>,
+    ) -> Result<Self> {
         if disk.len() != SIZE {
+            return Err(EINVAL);
+        }
+        let (prefix, remaining) = disk.split_at_mut(IMAP);
+        for (n, part) in prefix.chunks_mut(BLOCK).enumerate() {
+            read(n, part)?;
+        }
+        let bitmap = &prefix[BMAP..];
+        for (i, part) in remaining.chunks_mut(BLOCK).enumerate() {
+            let n = IMAP / BLOCK + i;
+            if bitmap[n / 8] & (1 << (n % 8)) != 0 {
+                read(n, part)?;
+            }
+        }
+        Self::mount(disk)
+    }
+    pub fn format(disk: &'a mut [u8]) -> Result<Self> {
+        if !valid_size(disk.len()) {
             return Err(EINVAL);
         }
         disk.fill(0);
         let mut fs = Self {
             disk,
-            dirty: [true; BLOCKS],
+            dirty: [u64::MAX; BLOCKS / 64],
+            next_block: FIRST,
         };
+        let blocks = fs.disk.len() / BLOCK;
+        fs.put32(SUPER + 4, blocks as u32);
         for &(offset, val) in GEOMETRY {
             fs.put32(offset, val as u32);
         }
-        fs.put16(BLOCK + 54, u16::MAX);
-        fs.put16(BLOCK + 56, MAGIC);
-        fs.put16(BLOCK + 58, 1);
-        fs.put16(BLOCK + 60, 1);
-        fs.free_count(BMAP, BLOCKS - FIRST);
+        fs.put16(SUPER + 54, u16::MAX);
+        fs.put16(SUPER + 56, MAGIC);
+        fs.put16(SUPER + 58, 1);
+        fs.put16(SUPER + 60, 1);
+        fs.free_count(BMAP, blocks - FIRST);
         fs.free_count(IMAP, INODES - RESERVED);
         // Each bit is relative to the first block or inode of this group.
-        for (map, begin, end) in [(BMAP, FIRST, BLOCKS), (IMAP, RESERVED + 1, INODES + 1)] {
+        for (map, begin, end) in [(BMAP, FIRST, blocks), (IMAP, RESERVED, INODES)] {
             fs.bytes(map, BLOCK).fill(0xff);
             for i in begin..end {
-                fs.bit(map, i - 1, Bit::Free);
+                fs.bit(map, i, Bit::Free);
             }
         }
         fs.init_inode(ROOT, DIR | 0o755)?;
@@ -98,26 +130,29 @@ impl<'a> Fs<'a> {
     pub fn mount(disk: &'a mut [u8]) -> Result<Self> {
         let fs = Self {
             disk,
-            dirty: [false; BLOCKS],
+            dirty: [0; BLOCKS / 64],
+            next_block: FIRST,
         };
         fs.validate()?;
         Ok(fs)
     }
     pub fn validate(&self) -> Result<()> {
-        if self.disk.len() != SIZE
-            || self.u16(BLOCK + 56) != MAGIC
+        let blocks = self.disk.len() / BLOCK;
+        if !valid_size(self.disk.len())
+            || self.word(SUPER + 4) as usize != blocks
+            || self.u16(SUPER + 56) != MAGIC
             || GEOMETRY.iter().any(|&(i, n)| self.word(i) as usize != n)
-            || self.word(BLOCK + 96) != 0
-            || self.word(BLOCK + 100) != 0
-            || self.u16(BLOCK + 58) != 1
+            || self.word(SUPER + 96) != 0
+            || self.word(SUPER + 100) != 0
+            || self.u16(SUPER + 58) != 1
         {
             return Err(EIO);
         }
-        for (map, begin, end) in [(BMAP, FIRST, BLOCKS), (IMAP, RESERVED + 1, INODES + 1)] {
-            if (1..begin).any(|i| !self.used(map, i - 1)) {
+        for (map, begin, end) in [(BMAP, FIRST, blocks), (IMAP, RESERVED, INODES)] {
+            if (0..begin).any(|i| !self.used(map, i)) || (end..BLOCKS).any(|i| !self.used(map, i)) {
                 return Err(EIO);
             }
-            let free = (begin..end).filter(|i| !self.used(map, i - 1)).count();
+            let free = (begin..end).filter(|&i| !self.used(map, i)).count();
             let (s, g) = Self::count_offsets(map);
             if self.word(s) as usize != free || usize::from(self.u16(g)) != free {
                 return Err(EIO);
@@ -132,18 +167,25 @@ impl<'a> Fs<'a> {
         Ok(())
     }
     pub fn flush(&mut self, mut write_block: impl FnMut(usize, &[u8]) -> Result<()>) -> Result<()> {
-        for (i, dirty) in self.dirty.iter_mut().enumerate() {
-            if *dirty {
-                write_block(i, &self.disk[i * BLOCK..(i + 1) * BLOCK])?;
-                *dirty = false;
+        let blocks = self.disk.len() / BLOCK;
+        for (group, bits) in self.dirty.iter_mut().enumerate() {
+            while *bits != 0 {
+                let i = group * 64 + bits.trailing_zeros() as usize;
+                if i < blocks {
+                    write_block(i, &self.disk[i * BLOCK..(i + 1) * BLOCK])?;
+                }
+                *bits &= *bits - 1;
             }
         }
         Ok(())
     }
 
+    fn mark(&mut self, i: usize) {
+        self.dirty[i / 64] |= 1 << (i % 64);
+    }
     fn bytes(&mut self, start: usize, len: usize) -> &mut [u8] {
         debug_assert!(start % BLOCK + len <= BLOCK);
-        self.dirty[start / BLOCK] = true;
+        self.mark(start / BLOCK);
         &mut self.disk[start..start + len]
     }
     fn u16(&self, i: usize) -> u16 {
@@ -172,9 +214,9 @@ impl<'a> Fs<'a> {
     }
     fn count_offsets(map: usize) -> (usize, usize) {
         if map == IMAP {
-            (BLOCK + 16, GROUP + 14)
+            (SUPER + 16, GROUP + 14)
         } else {
-            (BLOCK + 12, GROUP + 12)
+            (SUPER + 12, GROUP + 12)
         }
     }
     fn free_count(&mut self, map: usize, count: usize) {
@@ -183,26 +225,34 @@ impl<'a> Fs<'a> {
         self.put16(group, count as u16);
     }
     fn allocate(&mut self, map: usize) -> Result<usize> {
-        let range = if map == IMAP {
-            RESERVED + 1..INODES + 1
-        } else {
-            FIRST..BLOCKS
-        };
         let free = self.word(Self::count_offsets(map).0) as usize;
         if free == 0 {
             return Err(ENOSPC);
         }
-        let idx = range
-            .into_iter()
-            .find(|&i| !self.used(map, i - 1))
-            .ok_or(EIO)?;
-        self.bit(map, idx - 1, Bit::Occupied);
+        // Blocks start at zero for ext2 with 4 KiB blocks. Inodes start at one.
+        let bit = if map == IMAP {
+            (RESERVED..INODES)
+                .find(|&i| !self.used(map, i))
+                .ok_or(EIO)?
+        } else {
+            let end = self.disk.len() / BLOCK;
+            let pos = (self.next_block..end)
+                .chain(FIRST..self.next_block)
+                .find(|&i| !self.used(map, i))
+                .ok_or(EIO)?;
+            self.next_block = pos + 1;
+            pos
+        };
+        self.bit(map, bit, Bit::Occupied);
         self.free_count(map, free - 1);
-        Ok(idx)
+        Ok(bit + usize::from(map == IMAP))
     }
     fn release(&mut self, map: usize, idx: usize) {
         let free = self.word(Self::count_offsets(map).0) as usize;
-        self.bit(map, idx - 1, Bit::Free);
+        self.bit(map, idx - usize::from(map == IMAP), Bit::Free);
+        if map == BMAP {
+            self.next_block = self.next_block.min(idx);
+        }
         self.free_count(map, free + 1);
     }
     fn inode(&self, n: u16) -> Result<usize> {
@@ -274,7 +324,7 @@ impl<'a> Fs<'a> {
         if zone == 0 {
             return Ok(0);
         }
-        if !(FIRST..BLOCKS).contains(&zone) || !self.used(BMAP, zone - 1) {
+        if !(FIRST..self.disk.len() / BLOCK).contains(&zone) || !self.used(BMAP, zone) {
             return Err(EIO);
         }
         Ok(zone * BLOCK)
@@ -284,7 +334,10 @@ impl<'a> Fs<'a> {
         if old != 0 {
             return Ok(old);
         }
-        let sectors = self.word(inode + 28).checked_add(2).ok_or(EIO)?;
+        let sectors = self
+            .word(inode + 28)
+            .checked_add(SECTORS as u32)
+            .ok_or(EIO)?;
         let block = self.allocate(BMAP)?;
         self.bytes(block * BLOCK, BLOCK).fill(0);
         self.put32(slot, block as u32);
@@ -294,7 +347,10 @@ impl<'a> Fs<'a> {
     fn free_zone(&mut self, inode: usize, slot: usize) -> Result<()> {
         let zone = self.zone(slot)? / BLOCK;
         if zone != 0 {
-            let sectors = self.word(inode + 28).checked_sub(2).ok_or(EIO)?;
+            let sectors = self
+                .word(inode + 28)
+                .checked_sub(SECTORS as u32)
+                .ok_or(EIO)?;
             self.release(BMAP, zone);
             self.put32(slot, 0);
             self.put32(inode + 28, sectors);
@@ -302,17 +358,19 @@ impl<'a> Fs<'a> {
         Ok(())
     }
     pub fn raw_read(&self, pos: usize, buf: &mut [u8]) -> Result<usize> {
-        let n = buf.len().min((BLOCKS * BLOCK).saturating_sub(pos));
+        let n = buf.len().min(self.disk.len().saturating_sub(pos));
         if n > 0 {
             buf[..n].copy_from_slice(&self.disk[pos..pos + n]);
         }
         Ok(n)
     }
     pub fn raw_write(&mut self, pos: usize, buf: &[u8]) -> Result<usize> {
-        let n = buf.len().min((BLOCKS * BLOCK).saturating_sub(pos));
+        let n = buf.len().min(self.disk.len().saturating_sub(pos));
         if n > 0 {
             self.disk[pos..pos + n].copy_from_slice(&buf[..n]);
-            self.dirty[pos / BLOCK..=(pos + n - 1) / BLOCK].fill(true);
+            for i in pos / BLOCK..=(pos + n - 1) / BLOCK {
+                self.mark(i);
+            }
         }
         Ok(n)
     }
@@ -387,14 +445,14 @@ impl<'a> Fs<'a> {
         self.free_zone(inode, slot)
     }
     pub fn allocated(&self, n: u16) -> Result<usize> {
-        Ok(self.word(self.inode(n)? + 28) as usize / 2)
+        Ok(self.word(self.inode(n)? + 28) as usize / SECTORS)
     }
     pub fn counts(&self) -> [usize; 4] {
         [
-            BLOCKS - FIRST,
-            self.word(BLOCK + 12) as usize,
+            self.disk.len() / BLOCK - FIRST,
+            self.word(SUPER + 12) as usize,
             INODES,
-            self.word(BLOCK + 16) as usize,
+            self.word(SUPER + 16) as usize,
         ]
     }
     pub fn truncate(&mut self, n: u16) -> Result<()> {

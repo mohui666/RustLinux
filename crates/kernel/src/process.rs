@@ -155,7 +155,7 @@ pub fn boot() -> Result<()> {
     init.fds[..3].copy_from_slice(&[Some(0), Some(1), Some(1)]);
     init.space = space;
     init.frame = frame;
-    kernel.terminals[0].output(b"RustLinux | x86_64 UEFI | 16 MiB arena | 100 Hz\n");
+    kernel.terminals[0].output(b"RustLinux | x86_64 UEFI | 32 MiB page pool | 100 Hz\n");
     kernel.terminals[0].output(b"root: ext2 on vda | init: /bin/sh (pid 1, ring 3)\n");
     use core::fmt::Write;
     let _ = writeln!(

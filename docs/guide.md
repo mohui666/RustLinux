@@ -40,7 +40,7 @@ macOS 也可以双击 [RustLinux.command](../scripts/macos/RustLinux.command) �
 
 ## 根盘与数据
 
-- `./scripts/build.sh` 生成 `target/images/boot.img`、`root.img` 和 `swap.img`。启动卷只保存 UEFI 应用和内嵌负载，ext2 根盘和交换盘分别对应 `/dev/vda` 与 `/dev/vdb`。
+- `./scripts/build.sh` 生成 `target/images/boot.img`、`root.img` 和 `swap.img`。启动卷只保存 UEFI 应用和内嵌负载，128 MiB ext2 根盘和 8 MiB 交换盘分别对应 `/dev/vda` 与 `/dev/vdb`。
 - `RUSTLINUX_MEDIA="$PWD/data.img" ./run --fresh` 可另接一块只读数据盘。用 512 字节的整数倍作为介质长度。程序对 `/dev/vdc` 调用 `open`、`lseek`、`read` 可按字节读取，文件格式由用户程序解释。没有挂载数据盘时，打开该节点返回 `ENODEV`。
 - `./run --fresh` 对模板启用快照，关机后放弃本次写入。默认的 `./run` 首次复制模板至 `disks/main/root.img`，此后复用。更新代码或重建模板不会替换已有持久盘中的用户程序。
 - 请在关机后备份根盘。要使用新模板，可先将原持久盘另存到单独位置，再启动。历史镜像保持原样，对应代码见[历史发布](https://github.com/mohui666/RustLinux/releases)。主线不迁移、格式化或试用旧磁盘。

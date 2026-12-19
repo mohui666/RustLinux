@@ -28,7 +28,7 @@ fn schedule_uses_last_slot_and_replenishes_sleepers() {
 
 #[test]
 fn remount_sparse_and_indirect() -> Result<()> {
-    let mut disk = vec![0; SIZE];
+    let mut disk = vec![0; RAM_SIZE];
     let mut fs = Fs::format(&mut disk)?;
     let dir = fs.create(ROOT, "/work", DIR | 0o755)?;
     let file = fs.create(dir, "x", FILE | 0o644)?;
@@ -47,7 +47,7 @@ fn remount_sparse_and_indirect() -> Result<()> {
 
 #[test]
 fn links_directories_and_reuse() -> Result<()> {
-    let mut disk = vec![0; SIZE];
+    let mut disk = vec![0; RAM_SIZE];
     let mut fs = Fs::format(&mut disk)?;
     let a = fs.create(ROOT, "a", DIR)?;
     let b = fs.create(a, "b", DIR)?;
@@ -105,7 +105,7 @@ fn shell_quotes_redirects_and_pipelines() -> Result<()> {
 
 #[test]
 fn rename_preserves_open_inodes_and_reparents_subtrees() -> Result<()> {
-    let mut disk = vec![0; SIZE];
+    let mut disk = vec![0; RAM_SIZE];
     let mut fs = Fs::format(&mut disk)?;
     let a = fs.create(ROOT, "a", DIR)?;
     let b = fs.create(ROOT, "b", DIR)?;
@@ -140,19 +140,20 @@ fn rename_preserves_open_inodes_and_reparents_subtrees() -> Result<()> {
 }
 #[test]
 fn truncate_frees_indirect_zones_and_zeroes_tail() -> Result<()> {
-    let mut disk = vec![0; SIZE];
+    let mut disk = vec![0; RAM_SIZE];
     let mut fs = Fs::format(&mut disk)?;
     let n = fs.create(ROOT, "reserve", FILE)?;
     let initial = fs.counts();
-    for index in [0, 11, 12, 267, 268, 524] {
+    let double = 12 + BLOCK / 4;
+    for index in [0, 11, 12, double - 1, double, double + BLOCK / 4] {
         fs.write(n, index * BLOCK, &[0x71; BLOCK])?;
     }
     assert_eq!(fs.allocated(n)?, 10);
-    fs.resize(n, 268 * BLOCK + 33)?;
+    fs.resize(n, double * BLOCK + 33)?;
     assert_eq!(fs.allocated(n)?, 8);
-    fs.resize(n, 268 * BLOCK + 80)?;
+    fs.resize(n, double * BLOCK + 80)?;
     let mut buf = [0u8; 80];
-    assert_eq!(fs.read(n, 268 * BLOCK, &mut buf)?, 80);
+    assert_eq!(fs.read(n, double * BLOCK, &mut buf)?, 80);
     assert_eq!(buf[..33], [0x71; 33]);
     assert_eq!(buf[33..], [0; 47]);
     fs.resize(n, 12 * BLOCK)?;
@@ -166,7 +167,7 @@ fn truncate_frees_indirect_zones_and_zeroes_tail() -> Result<()> {
 
 #[test]
 fn ext2_long_names_variable_records_and_persistent_times() -> Result<()> {
-    let mut disk = vec![0; SIZE];
+    let mut disk = vec![0; RAM_SIZE];
     let mut fs = Fs::format(&mut disk)?;
     let name = "界".repeat(85);
     let n = fs.create(ROOT, &name, FILE | 0o644)?;
@@ -175,11 +176,11 @@ fn ext2_long_names_variable_records_and_persistent_times() -> Result<()> {
     m.accessed = 1700000200;
     m.changed = 1700000300;
     fs.update(n, m)?;
-    for i in 0..100 {
+    for i in 0..160 {
         fs.create(ROOT, &format!("文档 {i:03} 测试.txt"), FILE)?;
     }
     assert!(fs.len(ROOT)? > BLOCK);
-    for i in (0..100).step_by(2) {
+    for i in (0..160).step_by(2) {
         let f = fs.unlink(ROOT, &format!("文档 {i:03} 测试.txt"), Remove::File)?;
         fs.reclaim(f)?;
     }
@@ -200,7 +201,7 @@ fn ext2_long_names_variable_records_and_persistent_times() -> Result<()> {
         assert_eq!(fs.lookup(ROOT, label)?, ino);
         pos = next;
     }
-    assert_eq!(names.len(), 53);
+    assert_eq!(names.len(), 83);
     assert!(names.contains(new.as_str()));
     assert!(!names.contains("文档 001 测试.txt"));
     Ok(())
@@ -208,20 +209,20 @@ fn ext2_long_names_variable_records_and_persistent_times() -> Result<()> {
 
 #[test]
 fn ext2_rejects_malformed_metadata_and_directory_records() -> Result<()> {
-    let mut disk = vec![0; SIZE];
+    let mut disk = vec![0; RAM_SIZE];
     Fs::format(&mut disk)?;
-    assert_eq!(&disk[BLOCK + 56..BLOCK + 58], &[0x53, 0xef]);
-    let root = 5 * BLOCK + 128;
+    assert_eq!(&disk[SUPER + 56..SUPER + 58], &[0x53, 0xef]);
+    let root = TABLE + 128;
     let start = u32::from_le_bytes(disk[root + 40..root + 44].try_into().unwrap()) as usize * BLOCK;
     for (at, value) in [
         (start + 4, 0u16),
         (start + 4, 13),
-        (start + 4, 1028),
+        (start + 4, BLOCK as u16 + 4),
         (start + 6, 100),
         (root + 40, 1),
-        (BLOCK + 12, 0),
-        (BLOCK + 96, 2),
-        (BLOCK + 56, 0),
+        (SUPER + 12, 0),
+        (SUPER + 96, 2),
+        (SUPER + 56, 0),
     ] {
         let keep = disk[at..at + 2].to_vec();
         disk[at..at + 2].copy_from_slice(&value.to_le_bytes());
@@ -236,7 +237,7 @@ fn ext2_rejects_malformed_metadata_and_directory_records() -> Result<()> {
 
 #[test]
 fn ext2_enospc_unwinds_indirect_blocks_and_directory_creation() -> Result<()> {
-    let mut disk = vec![0; SIZE];
+    let mut disk = vec![0; RAM_SIZE];
     let mut fs = Fs::format(&mut disk)?;
     let n = fs.create(ROOT, "large", FILE)?;
     let m = fs.create(ROOT, "sparse", FILE)?;
@@ -263,7 +264,7 @@ fn ext2_enospc_unwinds_indirect_blocks_and_directory_creation() -> Result<()> {
 
 #[test]
 fn ext2_inline_and_external_symlinks() -> Result<()> {
-    let mut disk = vec![0; SIZE];
+    let mut disk = vec![0; RAM_SIZE];
     let mut fs = Fs::format(&mut disk)?;
     let before = fs.counts();
     for size in [4, 59, 60, 255, 511] {
@@ -278,5 +279,37 @@ fn ext2_inline_and_external_symlinks() -> Result<()> {
         fs.reclaim(n)?;
         assert_eq!(fs.counts(), before);
     }
+    Ok(())
+}
+
+#[test]
+fn root_reads_allocated_blocks_and_preserves_large_files() -> Result<()> {
+    assert_eq!(SIZE, 128 << 20);
+    let mut disk = vec![0; SIZE];
+    let mut fs = Fs::format(&mut disk)?;
+    let file = fs.create(ROOT, "/data", FILE | 0o644)?;
+    let size = (18 << 20) + 78;
+    let bytes: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+    assert_eq!(fs.write(file, 0, &bytes)?, size);
+    let used = BLOCKS - fs.counts()[1];
+    let mut loaded = vec![0; SIZE];
+    let mut reads = 0;
+    let mut fresh = Fs::load_root(&mut loaded, |block, buf| {
+        buf.copy_from_slice(&disk[block * BLOCK..(block + 1) * BLOCK]);
+        reads += 1;
+        Ok(())
+    })?;
+    assert_eq!(reads, used);
+    assert!(reads < BLOCKS / 4);
+    let mut dest = vec![0; size];
+    assert_eq!(fresh.read(file, 0, &mut dest)?, size);
+    assert_eq!(bytes, dest);
+    fresh.write(file, BLOCK - 1, b"ok")?;
+    let mut writes = 0;
+    fresh.flush(|_, _| {
+        writes += 1;
+        Ok(())
+    })?;
+    assert_eq!(writes, 2);
     Ok(())
 }

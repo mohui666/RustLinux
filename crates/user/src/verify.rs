@@ -83,7 +83,7 @@ fn files() -> Result<()> {
         return Err(EBADF);
     }
     let mut info = [0u8; 32];
-    let pos = 530 * 1024 + 7;
+    let pos = 112 * 1024 * 1024 + 7;
     cvt(syscall(LSEEK, dup, pos, 0))?;
     write(fd, b"pass")?;
     cvt(syscall(OLDFSTAT, fd, info.as_mut_ptr() as usize, 0))?;
@@ -149,7 +149,7 @@ fn channel() -> Result<(usize, usize)> {
 }
 pub fn swaptest() -> Result<()> {
     // Three private heaps remain live until the parent has seen all three
-    // ready bytes. 4.5 MiB is larger than the guest's frame pool.
+    // ready bytes. 33 MiB is larger than the guest's frame pool.
     let (ready, notify) = channel()?;
     let (gate, release) = channel()?;
     let mut pids = [0; 3];
@@ -161,7 +161,7 @@ pub fn swaptest() -> Result<()> {
         close(ready)?;
         close(release)?;
         let base = cvt(syscall(BRK, 0, 0, 0))?;
-        let pages = 384;
+        let pages = 2816;
         cvt(syscall(BRK, base + pages * PAGE, 0, 0))?;
         for i in 0..pages {
             // SAFETY: brk reserved each aligned page in this process.
@@ -199,7 +199,7 @@ pub fn swaptest() -> Result<()> {
             return Err(EIO);
         }
     }
-    print!("ok  1152 private pages verified\n");
+    print!("ok  8448 private pages verified\n");
     Ok(())
 }
 pub fn system_interfaces() -> Result<()> {

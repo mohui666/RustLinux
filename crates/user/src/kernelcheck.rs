@@ -46,6 +46,8 @@ fn file_calls() -> Result<()> {
         fs == other
             && fs[0] == u32::from(shared::fs::MAGIC)
             && fs[9] == 255
+            && fs[1] == 4096
+            && fs[2] > 32000
             && fs[3] > 0
             && fs[6] > 0,
     )?;
@@ -62,7 +64,10 @@ fn file_calls() -> Result<()> {
     let ptr = stat.as_mut_ptr() as usize;
     call(FSTAT, fd, ptr, 0)?;
     check(
-        stat[2] & 0xffff == 0o100640 && stat[3] == 31 | (42 << 16) && stat[5] == 4 && stat[7] == 2,
+        stat[2] & 0xffff == 0o100640
+            && stat[3] == 31 | (42 << 16)
+            && stat[5] == 4
+            && stat[7] == (shared::fs::BLOCK / 512) as u32,
     )?;
     let old = open("final", CREAT | RDWR | EXCL)?;
     write(old, b"first")?;

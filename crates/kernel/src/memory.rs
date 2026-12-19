@@ -32,6 +32,7 @@ pub struct Memory {
     pub copies: usize,
     pub swap: crate::swap::Swap,
     free: usize,
+    next: usize,
 }
 impl Memory {
     pub const fn new() -> Self {
@@ -41,6 +42,7 @@ impl Memory {
             copies: 0,
             swap: crate::swap::Swap::new(),
             free: COUNT,
+            next: 0,
         }
     }
     pub fn usage(&self) -> [usize; 3] {
@@ -54,7 +56,11 @@ impl Memory {
         self.free
     }
     fn alloc(&mut self) -> Result<usize> {
-        let i = self.refs.iter().position(|&r| r == 0).ok_or(ENOMEM)?;
+        let i = (self.next..COUNT)
+            .chain(0..self.next)
+            .find(|&i| self.refs[i] == 0)
+            .ok_or(ENOMEM)?;
+        self.next = (i + 1) % COUNT;
         self.refs[i] = 1;
         self.free -= 1;
         let p = FIRST + i * PAGE;

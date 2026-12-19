@@ -22,7 +22,7 @@ impl Buffers {
     };
 }
 static mut BUFFERS: [Buffers; 3] = [const { Buffers::EMPTY }; 3];
-static mut IMAGE: [u8; SIZE] = [0; SIZE];
+const _: () = assert!(crate::handoff::ROOT_END - crate::handoff::LIMIT == SIZE);
 const FLUSH: u32 = 1 << 9;
 const READ_ONLY: u32 = 1 << 5;
 
@@ -178,15 +178,6 @@ impl Disk {
         }
         self.request(1, lba, buf.len())
     }
-    pub fn load(&mut self, bytes: &mut [u8]) -> Result<()> {
-        if self.sectors != bytes.len() / 512 {
-            return Err(EINVAL);
-        }
-        for (i, chunk) in bytes.chunks_mut(PAGE).enumerate() {
-            self.read(i * (PAGE / 512), chunk)?;
-        }
-        Ok(())
-    }
     pub fn sync(&mut self, fs: &mut Fs<'_>) -> Result<()> {
         fs.flush(|block, bytes| self.write(block * (BLOCK / 512), bytes))?;
         self.request(4, 0, 0)
@@ -194,8 +185,16 @@ impl Disk {
 }
 pub fn load() -> Result<(Fs<'static>, Disk)> {
     let mut disk = Disk::open(virtio::ROOT)?;
-    // SAFETY: boot obtains exclusive ownership once, then transfers it to Fs.
-    let bytes = unsafe { &mut *core::ptr::addr_of_mut!(IMAGE) };
-    disk.load(bytes)?;
-    Ok((Fs::mount(bytes)?, disk))
+    if disk.capacity() != SIZE {
+        return Err(EINVAL);
+    }
+    // SAFETY: the UEFI entry reserves this range after the frame pool. It is
+    // identity mapped, initially cleared and exclusively owned by the VFS.
+    let bytes = unsafe {
+        let ptr = crate::handoff::LIMIT as *mut u8;
+        core::ptr::write_bytes(ptr, 0, SIZE);
+        core::slice::from_raw_parts_mut(ptr, SIZE)
+    };
+    let fs = Fs::load_root(bytes, |i, b| disk.read(i * (BLOCK / 512), b))?;
+    Ok((fs, disk))
 }

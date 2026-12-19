@@ -5,8 +5,8 @@ RustLinux 以 [Linux 1.0](https://www.kernel.org/pub/linux/kernel/v1.0/) 的系�
 ## 从固件到命令行
 
 1. [构建脚本](../scripts/build.sh) 将 ELF64 内核的可加载内容和字库嵌进 `BOOTX64.EFI`，再用 [mkboot](../crates/tools/src/bin/mkboot.rs) 构造 FAT 格式的 EFI 启动卷。
-2. [UEFI 入口](../crates/kernel/boot/uefi.rs) 读取时间和可选的 [GOP 屏幕参数](https://uefi.org/specs/UEFI/2.10/12_Protocols_Console_Support.html#graphics-output-protocol)，预留物理地址 32 至 48 MiB，使用内存映射键[退出引导服务](https://uefi.org/specs/UEFI/2.10/07_Services_Boot_Services.html#efi-boot-services-exitbootservices)。随后切换页表和内核栈，跳到 `0x2010000`。图形窗口没有运行宿主终端程序。
-3. [内核](../crates/kernel/src/main.rs) 安装异常、陷阱与 TSS，借助 HPET 校准本地 APIC 的 100 Hz 定时器。Q35 提供一颗虚拟 CPU 与 128 MiB 内存。实现依赖固定 PCI 插槽和内存布局，启动脚本是设备配置的权威入口。
+2. [UEFI 入口](../crates/kernel/boot/uefi.rs) 读取时间和可选的 [GOP 屏幕参数](https://uefi.org/specs/UEFI/2.10/12_Protocols_Console_Support.html#graphics-output-protocol)，为内核和页池预留物理地址 32 至 76 MiB，随后 128 MiB 作为根盘缓存，使用内存映射键[退出引导服务](https://uefi.org/specs/UEFI/2.10/07_Services_Boot_Services.html#efi-boot-services-exitbootservices)。随后切换页表和内核栈，跳到 `0x2010000`。图形窗口没有运行宿主终端程序。
+3. [内核](../crates/kernel/src/main.rs) 安装异常、陷阱与 TSS，借助 HPET 校准本地 APIC 的 100 Hz 定时器。Q35 提供一颗虚拟 CPU 与 384 MiB 内存。实现依赖固定 PCI 插槽和内存布局，启动脚本是设备配置的权威入口。
 4. [VirtIO PCI](../crates/kernel/src/virtio.rs) 使用现代设备能力和分离式队列，按 [VirtIO 规范](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) 发布描述符并回收已用缓冲区。磁盘、网卡、键盘、指针与宿主控制台共用这层传输。图形显示由固件交接的线性帧缓冲提供。
 5. [ELF 加载器](../crates/kernel/src/elf.rs) 校验架构和段范围，加载 `/bin/sh` 为 PID 1，返回用户态。Shell、工具和自测都受同一套地址检查约束。
 
@@ -31,9 +31,9 @@ RustLinux 以 [Linux 1.0](https://www.kernel.org/pub/linux/kernel/v1.0/) 的系�
 
 ## 内存和磁盘
 
-[页表](../crates/kernel/src/memory.rs) 使用 4 KiB 页。每个进程在 `0x40000000` 处拥有 2 MiB 用户地址窗口，顶部保留 48 页栈，物理页池共 4 MiB。fork 共享只读页，第一次私有写入触发复制。[显式映射](../crates/kernel/src/memory/mapping.rs) 支持匿名与文件页、共享和私有映射、保护变更及解除映射。专用交换盘共 8 MiB，第一个槽位保存位图及签名。
+[页表](../crates/kernel/src/memory.rs) 使用 4 KiB 页。每个进程在 `0x40000000` 处拥有 32 MiB 用户地址窗口，顶部保留 48 页栈，物理页池共 32 MiB。fork 共享只读页，第一次私有写入触发复制。[显式映射](../crates/kernel/src/memory/mapping.rs) 支持匿名与文件页、共享和私有映射、保护变更及解除映射。专用交换盘共 8 MiB，第一个槽位保存位图及签名。
 
-[ext2 读写器](../crates/shared/src/fs.rs) 与镜像制作工具共享表示，采用[单块组布局](https://www.nongnu.org/ext2-doc/ext2.html)。根盘固定为 2 MiB、块长 1 KiB、512 个 inode。目录项用变长记录，文件支持直接块、一级和二级间接块、稀疏区间、截断、硬链接及符号链接。名称最多 255 字节，系统路径缓冲区为 512 字节。仅挂载受支持的几何布局。没有日志恢复和多块组支持。
+[ext2 读写器](../crates/shared/src/fs.rs) 与镜像制作工具共享表示，采用[单块组布局](https://www.nongnu.org/ext2-doc/ext2.html)。根盘为 128 MiB，块长 4 KiB，共 4096 个 inode。启动时读取块位图以及已分配的块。写入时用脏位图跟踪变化，刷盘只提交改过的块。目录项用变长记录，文件支持直接块、一级和二级间接块、稀疏区间、截断、硬链接及符号链接。名称最多 255 字节，系统路径缓冲区为 512 字节。仅挂载受支持的几何布局。没有日志恢复和多块组支持。
 
 [procfs](../crates/kernel/src/procfs.rs) 按读取时状态生成只读内容。用 `cat /proc/self/status` 查看调用者，用 `cat /proc/meminfo` 观察内存或交换，用 `ls /proc/net` 查找网络表。
 

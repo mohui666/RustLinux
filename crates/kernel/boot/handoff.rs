@@ -1,6 +1,7 @@
 //! The loader reserves the entire arena before leaving UEFI.
 pub const BASE: usize = 32 << 20;
-pub const LIMIT: usize = 48 << 20;
+pub const LIMIT: usize = 76 << 20;
+pub const ROOT_END: usize = LIMIT + (128 << 20);
 pub const PML4: usize = BASE;
 pub const PDPT: usize = BASE + 0x1000;
 pub const LOW: usize = BASE + 0x2000;
