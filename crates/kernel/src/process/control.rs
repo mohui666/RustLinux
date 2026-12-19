@@ -9,6 +9,8 @@ const GET_DUMPABLE: usize = 3;
 const SET_DUMPABLE: usize = 4;
 const SET_NAME: usize = 15;
 const GET_NAME: usize = 16;
+const SET_CHILD_SUBREAPER: usize = 36;
+const GET_CHILD_SUBREAPER: usize = 37;
 const SET_NO_NEW_PRIVS: usize = 38;
 const GET_NO_NEW_PRIVS: usize = 39;
 const GET_TID_ADDRESS: usize = 40;
@@ -63,6 +65,18 @@ impl Kernel<'_> {
                 let bytes = text.floor_char_boundary(COMM - 1);
                 name[..bytes].copy_from_slice(&t.name[..bytes]);
                 t.space.write(&mut self.mem, arg, &name)?;
+            }
+            SET_CHILD_SUBREAPER => {
+                let group = t.tgid;
+                for member in &mut self.tasks {
+                    if member.tgid == group {
+                        member.subreaper = arg != 0;
+                    }
+                }
+            }
+            GET_CHILD_SUBREAPER => {
+                t.space
+                    .write(&mut self.mem, arg, &u32::from(t.subreaper).to_le_bytes())?;
             }
             SET_NO_NEW_PRIVS if [arg, a, b, c] == [1, 0, 0, 0] => t.no_new_privs = true,
             GET_NO_NEW_PRIVS if [arg, a, b, c] == [0; 4] => return Ok(usize::from(t.no_new_privs)),

@@ -1,6 +1,7 @@
 //! Native event descriptors. All persistent state is indexed by open file
 //! description, not by a process's fd. dup and fork therefore share counters,
 //! timer expirations, and epoll interests until the last reference is closed.
+mod aio;
 mod epoll;
 mod fdinfo;
 pub(crate) mod inotify;
@@ -27,6 +28,7 @@ enum Event {
 }
 
 pub(super) struct Events {
+    aio: aio::Aio,
     objects: [Option<Event>; FILES],
     interests: Interests,
     monitors: inotify::Monitors,
@@ -36,6 +38,7 @@ pub(super) struct Events {
 impl Events {
     pub(super) fn new() -> Self {
         Self {
+            aio: aio::Aio::new(),
             objects: [None; FILES],
             interests: Interests::new(),
             monitors: inotify::Monitors::new(),
@@ -359,9 +362,9 @@ impl Kernel<'_> {
 
     fn event_ready(&self, index: usize) -> Result<u32> {
         match self.files.events.objects[index].ok_or(EBADF)? {
-            Event::Counter { value, .. } => {
-                Ok((u32::from(value != 0) * IN) | (u32::from(value < u64::MAX - 1) * OUT))
-            }
+            Event::Counter { value, .. } => Ok((u32::from(value != 0) * IN)
+                | (u32::from(value < u64::MAX - 1) * OUT)
+                | (u32::from(value == u64::MAX) * ready::ERR)),
             Event::Timer(timer) => Ok(u32::from(timer.pending(timer.now(self)?) != 0) * IN),
             Event::Epoll { .. } => self.epoll_ready(index),
             Event::Signal { mask } => {

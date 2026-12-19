@@ -388,6 +388,22 @@ impl Kernel<'_> {
         Ok(())
     }
 
+    /// PDEATHSIG applies to the process containing the requesting thread.
+    /// The sender is the departing parent, including after reparenting.
+    pub(crate) fn notify_parent_death(&mut self, exiting: usize, recipient: usize, sig: usize) {
+        let leader = self.group_leader(recipient);
+        let parent = &self.tasks[exiting];
+        let info = Info {
+            pid: parent.tgid as u32,
+            uid: parent.id.uid,
+            ..Info::default()
+        };
+        self.group_job_control(leader, sig);
+        if self.post_process(leader, sig, info) == Err(EAGAIN) {
+            self.tasks[recipient].post(sig);
+        }
+    }
+
     pub fn notify_mqueue(&mut self, tgid: usize, sig: usize, value: u64) {
         if !(1..=64).contains(&sig) {
             return;

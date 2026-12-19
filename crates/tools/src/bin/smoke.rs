@@ -318,7 +318,7 @@ fn coverage() -> io::Result<()> {
         format!("untested native syscalls: {missing:?}")
     )?;
     println!(
-        "ok: {} native x86-64 syscall numbers exercised (success or expected EINTR)",
+        "ok: {} native x86-64 syscall numbers exercised (success, expected EINTR or accepted AIO cancellation)",
         NATIVE_CALLS.len()
     );
     Ok(())
@@ -341,12 +341,24 @@ fn prepare_test_disk(
     let disk_error =
         |errno| io::Error::other(format!("test program installation failed ({errno})"));
     let mut volume = Fs::mount(&mut disk).map_err(disk_error)?;
+    let mut dirs = Vec::new();
+    if fixtures.has_python() || gnu.is_some() {
+        dirs.extend(["/usr", "/usr/bin"]);
+    }
+    if fixtures.has_python() {
+        dirs.extend([
+            "/usr/lib",
+            "/usr/lib/python3.12",
+            "/usr/lib/python3.12/lib-dynload",
+        ]);
+    }
     if gnu.is_some() {
-        for dir in ["/lib64", "/lib/x86_64-linux-gnu", "/usr", "/usr/bin"] {
-            match volume.create(ROOT, dir, shared::fs::DIR | 0o755) {
-                Ok(_) | Err(shared::abi::EEXIST) => {}
-                Err(e) => return Err(disk_error(e)),
-            }
+        dirs.extend(["/lib64", "/lib/x86_64-linux-gnu"]);
+    }
+    for dir in dirs {
+        match volume.create(ROOT, dir, shared::fs::DIR | 0o755) {
+            Ok(_) | Err(shared::abi::EEXIST) => {}
+            Err(e) => return Err(disk_error(e)),
         }
     }
     let mut insert = |path: &str, bytes: Vec<u8>| -> io::Result<()> {
@@ -456,6 +468,9 @@ fn main() -> io::Result<()> {
             "ok  pidfd / poll / wait / signal\n",
             "ok  ext2 file handles / generation\n",
             "ok  file cache / range writeback / advice\n",
+            "ok  kernel resource comparison\n",
+            "ok  file attributes / immutable / append-only\n",
+            "ok  native asynchronous I/O\n",
             "ok  native TLS / clocks / vector IO / descriptor flags\n"
         ),
     )?;

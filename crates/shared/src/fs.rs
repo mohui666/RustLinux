@@ -55,8 +55,15 @@ pub const DIR: u16 = 0o040000;
 pub const LINK_MODE: u16 = 0o120000;
 pub const FILE: u16 = 0o100000;
 
+// The flags stored in ext2 i_flags are also the FS_IOC_GETFLAGS values.
+pub const IMMUTABLE: u32 = 0x10;
+pub const APPEND_ONLY: u32 = 0x20;
+pub const NO_DUMP: u32 = 0x40;
+pub const NO_ATIME: u32 = 0x80;
+
 #[derive(Clone, Copy, Default)]
 pub struct Meta {
+    pub flags: u32,
     pub uid: u32,
     pub gid: u32,
     pub mode: u16,
@@ -303,6 +310,7 @@ impl<'a> Fs<'a> {
         let mode = self.u16(o);
         Ok(Meta {
             mode,
+            flags: self.word(o + 32),
             // Linux keeps both high halves in the OS-specific inode tail.
             uid: u32::from(self.u16(o + 2)) | (u32::from(self.u16(o + 120)) << 16),
             gid: u32::from(self.u16(o + 24)) | (u32::from(self.u16(o + 122)) << 16),
@@ -328,6 +336,7 @@ impl<'a> Fs<'a> {
         self.put32(o + 12, m.changed);
         self.put32(o + 16, m.time);
         self.put16(o + 24, m.gid as u16);
+        self.put32(o + 32, m.flags);
         self.put16(o + 120, (m.uid >> 16) as u16);
         self.put16(o + 122, (m.gid >> 16) as u16);
         if matches!(m.mode & 0xf000, CHAR | BLK) {

@@ -16,7 +16,10 @@ use crate::{
 };
 use shared::{
     abi::*,
-    fs::{BLK, BLOCK, CHAR, DIR, FILE, MAX_FILE, Meta, NAME},
+    fs::{
+        APPEND_ONLY, BLK, BLOCK, CHAR, DIR, FILE, IMMUTABLE, MAX_FILE, Meta, NAME, NO_ATIME,
+        NO_DUMP,
+    },
 };
 
 fn clear_setid(meta: &mut Meta) {
@@ -158,7 +161,7 @@ impl Kernel<'_> {
                 return Err(EISDIR);
             }
             if kind == FILE {
-                self.fs.writable(n)?;
+                self.fs.allow_write(n, flags & (APPEND | TRUNC) == APPEND)?;
                 if flags & TRUNC != 0 {
                     self.fs.truncate(n)?;
                     self.mem.refresh(&self.fs, n)?;
@@ -230,14 +233,23 @@ impl Kernel<'_> {
             .and_then(Option::take)
             .ok_or(EBADF)?;
         self.files.views[self.tasks[i].files_id].cloexec &= !(1 << fd);
+        self.put_file(idx, Some(i))?;
+        Ok(0)
+    }
+    // Kernel-owned references have no descriptor table. Drop process
+    // locks and queue notification registrations only for a user close.
+    fn put_file(&mut self, idx: usize, owner: Option<usize>) -> Result<()> {
+        let (table, tgid) = owner
+            .map(|i| (self.tasks[i].files_id, self.tasks[i].tgid))
+            .unwrap_or((usize::MAX, 0));
         let file = &mut self.files.table[idx];
         file.refs -= 1;
         self.files
             .events
-            .close_queue(idx, self.tasks[i].tgid, file.refs == 0, &mut self.mem);
+            .close_queue(idx, tgid, file.refs == 0, &mut self.mem);
         self.files
             .locks
-            .close(self.tasks[i].files_id, idx, file.kind, file.refs == 0);
+            .close(table, idx, file.kind, file.refs == 0);
         if file.refs == 0 {
             let kind = file.kind;
             let mask = if file.flags & 3 == RDONLY {
@@ -261,7 +273,7 @@ impl Kernel<'_> {
                 Kind::Console | Kind::Event => {}
             }
         }
-        Ok(0)
+        Ok(())
     }
     pub fn duplicate(&mut self, old: usize, target: Option<usize>) -> Result<usize> {
         let idx = self.file(old)?;
@@ -348,12 +360,17 @@ impl Kernel<'_> {
         let size = self.fs.read(node, pos, out)?;
         if self.fs.writable(node).is_ok() {
             let mut meta = self.fs.meta(node)?;
-            meta.accessed = stamp;
-            self.fs.update(node, meta)?;
+            if meta.flags & NO_ATIME == 0 {
+                meta.accessed = stamp;
+                self.fs.update(node, meta)?;
+            }
         }
         Ok(size)
     }
-    fn write_disk(&mut self, node: u16, pos: usize, buf: &[u8]) -> Result<usize> {
+    fn write_disk(&mut self, node: u16, pos: usize, buf: &[u8], append: bool) -> Result<usize> {
+        // Flags may have changed since open. A positioned write at EOF
+        // without O_APPEND is not an append-only operation.
+        self.fs.allow_write(node, append)?;
         let stamp = self.now() as u32;
         self.mem.flush_pages(&mut self.fs, Some(node), stamp)?;
         let task = &mut self.tasks[self.current];
@@ -564,12 +581,9 @@ impl Kernel<'_> {
                 self.write_tty(channel, flags, buf)
             }
             Kind::Disk(n) => {
-                let pos = if f.flags & APPEND != 0 {
-                    self.fs.len(n)?
-                } else {
-                    f.pos
-                };
-                let size = self.write_disk(n, pos, buf)?;
+                let append = f.flags & APPEND != 0;
+                let pos = if append { self.fs.len(n)? } else { f.pos };
+                let size = self.write_disk(n, pos, buf, append)?;
                 self.files.table[idx].pos = pos + size;
                 Ok(size)
             }
@@ -658,9 +672,17 @@ impl Kernel<'_> {
             }
             3 => Ok(self.files.table[idx].flags),
             4 => {
-                let flags = &mut self.files.table[idx].flags;
+                let file = &mut self.files.table[idx];
+                let flags = &mut file.flags;
                 if *flags & O_PATH != 0 {
                     return Err(EBADF);
+                }
+                if let Kind::Disk(node) = file.kind
+                    && arg & APPEND == 0
+                    && *flags & 3 != RDONLY
+                    && self.fs.meta(node)?.flags & APPEND_ONLY != 0
+                {
+                    return Err(EPERM);
                 }
                 let mask = APPEND | NONBLOCK;
                 *flags = (*flags & !mask) | (arg & mask);
@@ -671,6 +693,9 @@ impl Kernel<'_> {
     }
     pub fn ioctl(&mut self, fd: usize, req: usize, ptr: usize) -> Result<usize> {
         let idx = self.file(fd)?;
+        if let Kind::Disk(node) = self.files.table[idx].kind {
+            return self.attr_ioctl(idx, node, req, ptr);
+        }
         if let Kind::Socket(s) = self.files.table[idx].kind {
             return self.socket_ioctl(s, req, ptr);
         }
@@ -686,11 +711,11 @@ impl Kernel<'_> {
         let tty = &mut self.terminals[self.files.table[idx].kind.channel()];
         tty.control(&mut self.tasks[self.current].space, &mut self.mem, req, ptr)
     }
-    fn stat_data(&self, n: Option<u16>, fd: usize) -> Result<Stat> {
+    fn stat_data(&self, n: Option<u16>, fd: usize) -> Result<(Stat, Option<u32>)> {
         if n.is_none()
             && let Some(stat) = self.files.events.queue_stat(self.file(fd)?)
         {
-            return Ok(stat);
+            return Ok((stat, None));
         }
         let (n, m, len) = match n.map(Kind::Disk) {
             Some(k) => k,
@@ -719,10 +744,11 @@ impl Kernel<'_> {
             ctime: m.changed.into(),
             ..Stat::default()
         };
-        Ok(stat)
+        let flags = (n != 0 && !procfs::virtual_node(n)).then_some(m.flags);
+        Ok((stat, flags))
     }
     pub fn stat(&mut self, n: Option<u16>, fd: usize, addr: usize) -> Result<usize> {
-        let stat = self.stat_data(n, fd)?;
+        let (stat, _) = self.stat_data(n, fd)?;
         self.tasks[self.current]
             .space
             .write(&mut self.mem, addr, stat.as_bytes())?;
@@ -777,6 +803,7 @@ impl Kernel<'_> {
             DIR => return Err(EISDIR),
             _ => return Err(EINVAL),
         }
+        self.fs.allow_write(n, false)?;
         if len > self.tasks[self.current].limits[1][0] as usize {
             return Err(EFBIG);
         }
@@ -843,6 +870,7 @@ impl Kernel<'_> {
     ) -> Result<usize> {
         let i = self.current;
         let id = self.tasks[i].id;
+        self.fs.allow_write(n, false)?;
         let mut m = self.fs.meta(n)?;
         let mut atime = None;
         match op {

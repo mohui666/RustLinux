@@ -180,10 +180,36 @@ pub fn getcwd(buf: &mut [u8]) -> Result<&str> {
     let n = cvt(syscall(GETCWD, buf.as_mut_ptr() as usize, buf.len(), 0))?;
     core::str::from_utf8(&buf[..n - 1]).map_err(|_| EINVAL)
 }
-static ENV: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-pub fn set_env(ptr: usize) {
-    ENV.store(ptr, core::sync::atomic::Ordering::Relaxed);
+static ENV: core::sync::atomic::AtomicPtr<*const u8> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Register the initial process environment.
+///
+/// # Safety
+/// The supplied vector and each entry must be null-terminated, immutable
+/// and live until exec or exit, as guaranteed by the initial ELF stack.
+pub unsafe fn set_env(ptr: *const *const u8) {
+    ENV.store(ptr.cast_mut(), core::sync::atomic::Ordering::Release);
 }
+
+pub fn environment() -> impl Iterator<Item = &'static [u8]> {
+    let mut ptr = ENV.load(core::sync::atomic::Ordering::Acquire);
+    core::iter::from_fn(move || {
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: set_env registers a permanent, null-terminated vector.
+        let entry = unsafe { *ptr };
+        if entry.is_null() {
+            return None;
+        }
+        // SAFETY: a non-null entry guarantees at least the next sentinel.
+        ptr = unsafe { ptr.add(1) };
+        // SAFETY: the registered strings are immutable and NUL-terminated.
+        Some(unsafe { core::ffi::CStr::from_ptr(entry.cast()) }.to_bytes())
+    })
+}
+
 pub fn exec(path: &str, args: &[&str]) -> Result<usize> {
     if args.len() > MAX_ARGS {
         return Err(E2BIG);
@@ -199,7 +225,7 @@ pub fn exec(path: &str, args: &[&str]) -> Result<usize> {
         EXECVE,
         name.as_ptr() as usize,
         ptrs.as_ptr() as usize,
-        ENV.load(core::sync::atomic::Ordering::Relaxed),
+        ENV.load(core::sync::atomic::Ordering::Acquire) as usize,
     ))
 }
 /// Decode the argument region constructed by the ELF loader.

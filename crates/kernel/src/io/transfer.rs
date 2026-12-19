@@ -208,7 +208,7 @@ impl Kernel<'_> {
         let moved = match b.file.kind {
             Kind::Writer(p) => self.files.pipes[p].append(bytes)?,
             Kind::Disk(n) if procfs::virtual_node(n) => return Err(EROFS),
-            Kind::Disk(n) => self.write_disk(n, b.pos, bytes)?,
+            Kind::Disk(n) => self.write_disk(n, b.pos, bytes, false)?,
             Kind::Device(_, 0x103 | 0x105) => n,
             Kind::Socket(socket) => self.net.stream_write(socket, bytes)?,
             Kind::Console | Kind::Terminal(_, _) => {

@@ -24,6 +24,15 @@ fn replace(fd: usize, to: usize) -> Result<()> {
     }
     Ok(())
 }
+fn search_path() -> impl Iterator<Item = &'static str> {
+    environment()
+        .find_map(|v| v.strip_prefix(b"PATH="))
+        .unwrap_or(b"/bin:/usr/bin")
+        .split(|&c| c == b':')
+        .filter_map(|dir| core::str::from_utf8(dir).ok())
+        .map(|dir| if dir.is_empty() { "." } else { dir })
+}
+
 fn child(cmd: &Command<'_>, from: Option<usize>, pipe: Option<[i32; 2]>) -> Result<()> {
     if let Some(fd) = from {
         replace(fd, 0)?;
@@ -39,21 +48,41 @@ fn child(cmd: &Command<'_>, from: Option<usize>, pipe: Option<[i32; 2]>) -> Resu
         let flags = WRONLY | CREAT | if cmd.append { APPEND } else { TRUNC };
         replace(open(output, flags)?, 1)?;
     }
-    let cmd_name = cmd.args[0];
-    let mut path = [0u8; MAX_PATH];
-    let program = if cmd_name.contains('/') {
-        cmd_name
-    } else {
-        let n = 5 + cmd_name.len();
-        if n >= MAX_PATH {
-            return Err(ENAMETOOLONG);
+    let args = &cmd.args[..cmd.count];
+    let name = args[0];
+    if name.is_empty() {
+        return Err(ENOENT);
+    }
+    if name.contains('/') {
+        return exec(name, args).map(|_| ());
+    }
+    let mut path = [0; MAX_PATH];
+    let mut error = ENOENT;
+    for dir in search_path() {
+        let dir = dir.as_bytes();
+        let start = dir.len() + usize::from(!dir.ends_with(b"/"));
+        let end = start + name.len();
+        if end >= path.len() {
+            if error == ENOENT {
+                error = ENAMETOOLONG;
+            }
+            continue;
         }
-        path[..5].copy_from_slice(b"/bin/");
-        path[5..n].copy_from_slice(cmd_name.as_bytes());
-        core::str::from_utf8(&path[..n]).map_err(|_| EINVAL)?
-    };
-    exec(program, &cmd.args[..cmd.count])?;
-    Err(ENOEXEC)
+        path[..dir.len()].copy_from_slice(dir);
+        if start != dir.len() {
+            path[dir.len()] = b'/';
+        }
+        path[start..end].copy_from_slice(name.as_bytes());
+        let Ok(program) = core::str::from_utf8(&path[..end]) else {
+            continue;
+        };
+        match exec(program, args) {
+            Err(ENOENT | ENOTDIR) => {}
+            Err(EACCES | EISDIR) => error = EACCES,
+            result => return result.map(|_| ()),
+        }
+    }
+    Err(error)
 }
 fn foreground(group: usize) -> Result<()> {
     let value = group as u32;
@@ -117,11 +146,11 @@ fn builtin(cmd: &Command<'_>) -> Result<bool> {
     }
     Ok(true)
 }
-fn execute(p: &Pipeline<'_>) -> Result<bool> {
+fn execute(p: &Pipeline<'_>) -> Result<usize> {
     if p.count == 1 && builtin(&p.stages[0])? {
-        return Ok(true);
+        return Ok(0);
     }
-    let mut success = true;
+    let mut code = 0;
     let _restore = Terminal(cvt(syscall(GETPGRP, 0, 0, 0))?);
     let mut pids = [0usize; STAGES];
     let mut from = None;
@@ -152,6 +181,7 @@ fn execute(p: &Pipeline<'_>) -> Result<bool> {
                 }
                 if let Err(e) = child(cmd, from, pipe) {
                     error!("{}: {}\n", cmd.args[0], reason(e));
+                    exit(if e == ENOENT { 127 } else { 126 });
                 }
                 exit(127);
             }
@@ -189,7 +219,13 @@ fn execute(p: &Pipeline<'_>) -> Result<bool> {
     } else {
         for &pid in &pids[..p.count] {
             let (_, status) = wait(pid, 2)?;
-            success = status == 0;
+            code = if status & 127 == 0 {
+                (status >> 8) as usize & 255
+            } else if status & 255 == 127 {
+                128 + ((status >> 8) as usize & 255)
+            } else {
+                128 + (status as usize & 127)
+            };
             if status & 255 == 127 {
                 print!("[{pid}] stopped\n");
                 continue;
@@ -199,7 +235,7 @@ fn execute(p: &Pipeline<'_>) -> Result<bool> {
             }
         }
     }
-    Ok(success)
+    Ok(code)
 }
 #[path = "../editor.rs"]
 mod editor;
@@ -224,9 +260,9 @@ fn shell(args: &[&str]) -> Result<()> {
     if args.len() > 1 {
         if args[1] == "-c" && args.len() > 2 {
             let mut scratch = [0; LINE];
-            return execute(&shell::parse(args[2].as_bytes(), &mut scratch)?).map(|_| ());
+            exit(execute(&shell::parse(args[2].as_bytes(), &mut scratch)?)?);
         }
-        return script(open(args[1], RDONLY)?);
+        exit(script(open(args[1], RDONLY)?)?);
     }
     if syscall(GETPID, 0, 0, 0) == 1 {
         cvt(syscall(SETUP, 0, 0, 0))?;
@@ -242,10 +278,11 @@ fn shell(args: &[&str]) -> Result<()> {
     }
     interactive()
 }
-fn script(fd: usize) -> Result<()> {
+fn script(fd: usize) -> Result<usize> {
     let result = (|| {
         let mut line = [0; LINE];
         let mut used = 0;
+        let mut code = 0;
         loop {
             let mut byte = [0];
             let n = read(fd, &mut byte)?;
@@ -253,7 +290,7 @@ fn script(fd: usize) -> Result<()> {
                 let raw = line[..used].trim_ascii();
                 if !raw.is_empty() && raw[0] != b'#' {
                     let mut buf = [0; LINE];
-                    execute(&shell::parse(raw, &mut buf)?)?;
+                    code = execute(&shell::parse(raw, &mut buf)?)?;
                 }
                 used = 0;
                 if n == 0 {
@@ -264,9 +301,10 @@ fn script(fd: usize) -> Result<()> {
                 used += 1;
             }
         }
-        Ok(())
+        Ok(code)
     })();
-    result.and(close(fd))
+    let closed = close(fd);
+    result.and_then(|code| closed.map(|_| code))
 }
 fn interactive() -> Result<()> {
     if is_terminal(1) {
@@ -292,7 +330,7 @@ fn interactive() -> Result<()> {
         }
         let mut scratch = [0; LINE];
         ok = match shell::parse(&line[..size], &mut scratch).and_then(|p| execute(&p)) {
-            Ok(passed) => passed,
+            Ok(code) => code == 0,
             Err(e) => {
                 error!("sh: {}\n", reason(e));
                 false
@@ -302,7 +340,8 @@ fn interactive() -> Result<()> {
 }
 user::entry!(start);
 extern "C" fn start(argc: usize, argv: *const *const u8, envp: *const *const u8) -> ! {
-    set_env(envp as usize);
+    // SAFETY: the initial environment stays above the stack until exec or exit.
+    unsafe { set_env(envp) };
     // SAFETY: this is the entry point of the ELF loader.
     let args = match unsafe { arguments(argc, argv) } {
         Ok(v) => v,

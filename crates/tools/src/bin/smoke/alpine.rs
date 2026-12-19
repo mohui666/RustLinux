@@ -15,6 +15,9 @@ impl Fixtures {
     fn has(&self, name: &str) -> bool {
         self.0.as_ref().is_some_and(|dir| dir.join(name).is_file())
     }
+    pub fn has_python(&self) -> bool {
+        self.has("python/python3.12")
+    }
     pub fn install(
         &self,
         mut insert: impl FnMut(&str, Vec<u8>) -> io::Result<()>,
@@ -26,6 +29,38 @@ impl Fixtures {
             ("ld-musl-x86_64.so.1", "/lib/ld-musl-x86_64.so.1"),
         ] {
             insert(dst, fs::read(path.join(src))?)?;
+        }
+        if self.has_python() {
+            let python = path.join("python");
+            for (file, target) in [
+                ("python3.12", "/usr/bin/python3"),
+                ("libpython3.12.so.1.0", "/lib/libpython3.12.so.1.0"),
+                ("python312.zip", "/usr/lib/python312.zip"),
+            ] {
+                insert(target, fs::read(python.join(file))?)?;
+            }
+            insert(
+                "/lib/libsqlite3.so.0",
+                fs::read(path.join("libsqlite3.so.0"))?,
+            )?;
+            for module in [
+                "_json",
+                "math",
+                "select",
+                "_socket",
+                "array",
+                "_datetime",
+                "_sqlite3",
+                "fcntl",
+                "_posixsubprocess",
+            ] {
+                let file = format!("{module}.cpython-312-x86_64-linux-musl.so");
+                insert(
+                    &format!("/usr/lib/python3.12/lib-dynload/{file}"),
+                    fs::read(python.join("extensions").join(&file))?,
+                )?;
+            }
+            insert("/tmp/runtime.py", include_bytes!("runtime.py").to_vec())?;
         }
         if self.has("e2fsck") {
             for name in ["e2fsck", "debugfs"] {
@@ -95,6 +130,14 @@ PRAGMA integrity_check;
         )?;
         g.verify_output("/bin/busybox uname -m", "x86_64\n")?;
         println!("ok: Alpine BusyBox, static PIE and dynamic PIE with musl PT_INTERP");
+        if self.has_python() {
+            g.verify_output(
+                "python3 -B /tmp/runtime.py",
+                "python thread socket json sqlite subprocess ok\n",
+            )?;
+            g.verify_output("rm /tmp/runtime.py", "")?;
+            println!("ok: CPython thread, selector, socket, JSON, SQLite and subprocess");
+        }
         if self.has("e2fsck") {
             check_ext2_tools(g)?;
         }

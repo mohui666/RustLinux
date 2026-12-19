@@ -144,3 +144,30 @@ fn inode_generations_survive_unlink_reuse_and_remount() -> Result<()> {
     assert_eq!(a.decode_handle(new_key)?, fresh);
     Ok(())
 }
+
+#[test]
+fn inode_flags_have_a_dedicated_ext2_word_and_clear_on_reuse() -> Result<()> {
+    let mut disk = vec![0; RAM_SIZE];
+    let mut fs = Fs::format(&mut disk)?;
+    let n = fs.create(ROOT, "flags", FILE | 0o600)?;
+    fs.set_xattr(n, b"user.stamp", Some(b"original"), 0)?;
+    let handle = fs.file_handle(n)?;
+    let mut m = fs.meta(n)?;
+    assert_eq!(m.flags, 0);
+    m.flags = NO_ATIME | NO_DUMP | APPEND_ONLY;
+    fs.update(n, m)?;
+    let offset = TABLE + (usize::from(n) - 1) * 128 + 32;
+    let mut word = [0; 4];
+    assert_eq!(fs.raw_read(offset, &mut word)?, 4);
+    assert_eq!(word, [0xe0, 0, 0, 0]);
+    let mut fs = Fs::mount(&mut disk)?;
+    assert_eq!(fs.meta(n)?.flags, m.flags);
+    assert_eq!(fs.decode_handle(handle)?, n);
+    assert_eq!(fs.get_xattr(n, b"user.stamp")?, b"original");
+    fs.unlink(ROOT, "flags", Remove::File)?;
+    fs.reclaim(n)?;
+    let reused = fs.create(ROOT, "new", FILE | 0o600)?;
+    assert_eq!(reused, n);
+    assert_eq!(fs.meta(reused)?.flags, 0);
+    Ok(())
+}

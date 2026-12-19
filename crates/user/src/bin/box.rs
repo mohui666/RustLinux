@@ -398,7 +398,8 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
 }
 user::entry!(start);
 extern "C" fn start(argc: usize, argv: *const *const u8, envp: *const *const u8) -> ! {
-    set_env(envp as usize);
+    // SAFETY: the initial environment stays above the stack until exec or exit.
+    unsafe { set_env(envp) };
     // SAFETY: _start is entered directly by the ELF loader.
     let words = match unsafe { arguments(argc, argv) } {
         Ok(v) if argc > 0 => v,
@@ -406,15 +407,8 @@ extern "C" fn start(argc: usize, argv: *const *const u8, envp: *const *const u8)
     };
     let name = words[0].rsplit('/').next().unwrap_or("");
     if name == "env" {
-        for index in 0..256 {
-            // SAFETY: the ELF loader terminates envp and each string with NUL.
-            let p = unsafe { *envp.add(index) };
-            if p.is_null() {
-                break;
-            }
-            // SAFETY: p points into the loader-owned environment area.
-            let value = unsafe { core::ffi::CStr::from_ptr(p.cast()) };
-            if write(1, value.to_bytes()).is_err() {
+        for value in environment() {
+            if write(1, value).is_err() {
                 exit(1);
             }
             print!("\n");
@@ -507,8 +501,12 @@ fn check() -> Result<()> {
     Ok(())
 }
 
+#[path = "../aio_check.rs"]
+mod aio_check;
 #[path = "../atcheck.rs"]
 mod atcheck;
+#[path = "../attrcheck.rs"]
+mod attrcheck;
 #[path = "../cachecheck.rs"]
 mod cachecheck;
 #[path = "../capcheck.rs"]
@@ -525,6 +523,8 @@ mod futexcheck;
 mod handlecheck;
 #[path = "../inotifycheck.rs"]
 mod inotifycheck;
+#[path = "../kcmpcheck.rs"]
+mod kcmpcheck;
 #[path = "../kernelcheck.rs"]
 mod kernelcheck;
 #[path = "../lockcheck.rs"]

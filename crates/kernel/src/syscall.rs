@@ -58,7 +58,9 @@ impl Kernel<'_> {
         if cfg!(feature = "coverage")
             && op < COVERAGE_WORDS * 64
             && !matches!(self.tasks[i].state, State::Wait(_) | State::Io)
-            && (result.is_ok() || (matches!(op, PAUSE | SIGSUSPEND) && result == Err(EINTR)))
+            && (result.is_ok() || (matches!(op, PAUSE | SIGSUSPEND) && result == Err(EINTR))
+                // Accepted cancellation queues the original completion event.
+                || (op == IO_CANCEL && result == Err(EINPROGRESS)))
         {
             self.calls[op / 64] |= 1 << (op % 64);
         }
@@ -101,6 +103,10 @@ impl Kernel<'_> {
             ADJTIMEX => self.adjtimex(a),
             SWAPON | SWAPOFF => self.swap_control(op, a),
             REBOOT => self.reboot(a, b, c),
+            KCMP => self.kcmp(a, b, c, d, e),
+            IO_SETUP | IO_DESTROY | IO_GETEVENTS | IO_SUBMIT | IO_CANCEL | IO_PGETEVENTS => {
+                self.aio_call(op, args)
+            }
             RSEQ => self.rseq(a, b, c, d),
             MEMBARRIER => self.membarrier(a, b, c),
             STATMOUNT | LISTMOUNT => self.mount_query(op, a, b, c, d),
@@ -151,7 +157,8 @@ impl Kernel<'_> {
             | GETXATTRAT | LISTXATTRAT | REMOVEXATTRAT | GETDENTS | LCHOWN | GETDENTS64
             | OPENAT | MKDIRAT | MKNODAT | FCHOWNAT | NEWFSTATAT | UNLINKAT | RENAMEAT | LINKAT
             | SYMLINKAT | READLINKAT | FCHMODAT | FACCESSAT | UTIMES | FUTIMESAT | UTIMENSAT
-            | RENAMEAT2 | STATX | OPENAT2 | FACCESSAT2 | FCHMODAT2 => self.at_call(op, args),
+            | RENAMEAT2 | STATX | OPENAT2 | FACCESSAT2 | FCHMODAT2 | FILE_GETATTR
+            | FILE_SETATTR => self.at_call(op, args),
             PIDFD_OPEN | PIDFD_GETFD | PIDFD_SEND_SIGNAL | MQ_OPEN | MQ_UNLINK | MQ_TIMEDSEND
             | MQ_TIMEDRECEIVE | MQ_NOTIFY | MQ_GETSETATTR | POLL | EPOLL_CREATE | EPOLL_WAIT
             | EPOLL_CTL | PSELECT6 | PPOLL | EPOLL_PWAIT | EVENTFD | EVENTFD2 | EPOLL_CREATE1

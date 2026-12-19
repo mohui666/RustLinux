@@ -34,7 +34,98 @@ fn names() -> Result<()> {
     check(name[..6] == short.to_bytes()[..] && name[6..16] == [0; 10])
 }
 
+fn is_reaper() -> Result<bool> {
+    let mut flag = usize::MAX;
+    control(37, (&raw mut flag) as usize)?;
+    check(flag >> 32 == u32::MAX as usize && flag as u32 <= 1)?;
+    Ok(flag as u32 != 0)
+}
+
+fn channel() -> Result<[usize; 2]> {
+    let mut pair = [0i32; 2];
+    cvt(syscall(PIPE, pair.as_mut_ptr() as usize, 0, 0))?;
+    Ok(pair.map(|fd| fd as usize))
+}
+
+fn orphan(gate: usize, creator: usize, adopter: usize) -> Result<()> {
+    let mask = 1usize << 42;
+    let ptr = (&raw const mask) as usize;
+    cvt(syscall5(SIGPROCMASK, 0, ptr, 0, 8, 0))?;
+    control(1, 43)?;
+    write(gate, b"r")?;
+    let mut info = [0u32; 32];
+    let timeout = [2usize, 0];
+    let signal = cvt(syscall5(
+        SIGTIMEDWAIT,
+        ptr,
+        info.as_mut_ptr() as usize,
+        timeout.as_ptr() as usize,
+        8,
+        0,
+    ))?;
+    check(signal == 43 && info[4] == creator as u32 && cvt(syscall(GETPPID, 0, 0, 0))? == adopter)
+}
+
+fn intermediate(report: usize, adopter: usize, already_exited: bool) -> Result<()> {
+    check(!is_reaper()?)?;
+    let creator = cvt(syscall(GETPID, 0, 0, 0))?;
+    let [receive, ready] = channel()?;
+    let child = fork()?;
+    if child == 0 {
+        if already_exited || orphan(ready, creator, adopter).is_ok() {
+            exit(51)
+        }
+        exit(1)
+    }
+    close(ready)?;
+    if already_exited {
+        // Leave this child as an unreaped zombie for the new parent.
+        cvt(syscall5(WAITID, 1, child, 0, 0x0100_0004, 0))?;
+    } else {
+        check(read(receive, &mut [0; 1])? == 1)?;
+    }
+    close(receive)?;
+    write(report, &child.to_le_bytes())
+}
+
+fn adopt(already_exited: bool) -> Result<()> {
+    let adopter = cvt(syscall(GETPID, 0, 0, 0))?;
+    let [receive, report] = channel()?;
+    let child = fork()?;
+    if child == 0 {
+        exit(usize::from(
+            intermediate(report, adopter, already_exited).is_err(),
+        ));
+    }
+    close(report)?;
+    check(wait(child, 0)? == (child, 0))?;
+    let mut raw = [0; 8];
+    check(read(receive, &mut raw)? == 8)?;
+    close(receive)?;
+    let grandchild = usize::from_le_bytes(raw);
+    check(
+        wait(grandchild, 0x2000_0000)? == (grandchild, 51 << 8)
+            && wait(grandchild, 0) == Err(ECHILD),
+    )
+}
+
+fn adoption() -> Result<()> {
+    check(control(37, 1) == Err(EFAULT) && !is_reaper()?)?;
+    control(36, 2)?;
+    check(is_reaper()?)?;
+    let nearer = fork()?;
+    if nearer == 0 {
+        let ok = is_reaper() == Ok(false) && control(36, 1) == Ok(0) && adopt(false).is_ok();
+        exit(usize::from(!ok));
+    }
+    check(wait(nearer, 0)? == (nearer, 0))?;
+    adopt(true)?;
+    control(36, 0)?;
+    check(!is_reaper()?)
+}
+
 fn controls() -> Result<()> {
+    adoption()?;
     names()?;
     check(control(usize::MAX, 0) == Err(EINVAL))?;
     check(control(1, 65) == Err(EINVAL) && control(2, 0) == Err(EFAULT))?;

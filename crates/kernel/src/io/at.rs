@@ -1,4 +1,5 @@
 //! Native x86-64 directory-relative operations and batched directory reads.
+mod attr;
 mod handles;
 mod mounts;
 mod sparse;
@@ -352,7 +353,7 @@ impl Kernel<'_> {
         Ok([flags, mode, usize::from_le_bytes(words[2])])
     }
 
-    fn at_stat(&self, fd: usize, path: &str, flags: usize) -> Result<Stat> {
+    fn at_stat(&self, fd: usize, path: &str, flags: usize) -> Result<(Stat, Option<u32>)> {
         if path.is_empty() {
             if flags & AT_EMPTY_PATH == 0 {
                 return Err(ENOENT);
@@ -389,6 +390,7 @@ impl Kernel<'_> {
         if times.iter().all(|&(_, nsec)| nsec == UTIME_OMIT) {
             return Ok(0);
         }
+        self.fs.allow_write(n, false)?;
         let mut meta = self.fs.meta(n)?;
         if times.iter().all(|&(_, nsec)| nsec == UTIME_NOW) {
             task.id.owner(meta).or_else(|_| task.id.permit(meta, 2))?;
@@ -452,6 +454,9 @@ impl Kernel<'_> {
                 let m = self.fs.meta(n)?;
                 id.permit(m, c as u16)?;
                 if c & 2 != 0 && matches!(m.mode & 0xf000, FILE | DIR) {
+                    if m.flags & IMMUTABLE != 0 {
+                        return Err(EACCES);
+                    }
                     self.fs.writable(n)?;
                 }
                 Ok(0)
@@ -562,6 +567,9 @@ impl Kernel<'_> {
     }
 
     pub fn at_call(&mut self, op: usize, args: [usize; 6]) -> Result<usize> {
+        if matches!(op, FILE_GETATTR | FILE_SETATTR) {
+            return self.file_attr_call(op, args);
+        }
         if matches!(op,SETXATTR..=FREMOVEXATTR|SETXATTRAT..=REMOVEXATTRAT) {
             return self.xattr_call(op, args);
         }
@@ -632,7 +640,7 @@ impl Kernel<'_> {
             }
             NEWFSTATAT => {
                 validate_flags(d, AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | NO_AUTOMOUNT)?;
-                let data = self.at_stat(fd, path, d)?;
+                let (data, _) = self.at_stat(fd, path, d)?;
                 self.tasks[self.current]
                     .space
                     .write(&mut self.mem, c, data.as_bytes())?;
@@ -646,8 +654,8 @@ impl Kernel<'_> {
                 if c & STATX_SYNC == STATX_SYNC || d & STATX_RESERVED != 0 {
                     return Err(EINVAL);
                 }
-                let stat = self.at_stat(fd, path, c)?;
-                let data = statx(&stat, self.fs.stat_mount(&stat), d as u32);
+                let (stat, flags) = self.at_stat(fd, path, c)?;
+                let data = statx(&stat, self.fs.stat_mount(&stat), flags, d as u32);
                 self.tasks[self.current]
                     .space
                     .write(&mut self.mem, e, &data)?;
@@ -756,9 +764,13 @@ impl Kernel<'_> {
 
 // Only advertise fields provided by this VFS. In particular, ext2 in this
 // configuration does not record birth time or subsecond file timestamps.
-fn statx(stat: &Stat, mount: Option<(u64, bool)>, requested: u32) -> [u8; 256] {
+fn statx(stat: &Stat, mount: Option<(u64, bool)>, flags: Option<u32>, requested: u32) -> [u8; 256] {
     let mut data = [0u8; 256];
     let mut mask = STATX_BASIC_STATS;
+    // These three STATX_ATTR values match their ext2 i_flags bits.
+    let supported = IMMUTABLE | APPEND_ONLY | NO_DUMP;
+    let mut attr_mask = u64::from(if flags.is_some() { supported } else { 0 });
+    let mut attrs = u64::from(flags.unwrap_or(0) & supported);
     if let Some((id, root)) = mount {
         let id = if requested & STATX_MNT_ID_UNIQUE != 0 {
             mask |= STATX_MNT_ID_UNIQUE;
@@ -768,11 +780,13 @@ fn statx(stat: &Stat, mount: Option<(u64, bool)>, requested: u32) -> [u8; 256] {
             id
         };
         if root {
-            data[8..16].copy_from_slice(&STATX_ATTR_MOUNT_ROOT.to_le_bytes());
+            attrs |= STATX_ATTR_MOUNT_ROOT;
         }
-        data[56..64].copy_from_slice(&STATX_ATTR_MOUNT_ROOT.to_le_bytes());
+        attr_mask |= STATX_ATTR_MOUNT_ROOT;
         data[144..152].copy_from_slice(&id.to_le_bytes());
     }
+    data[8..16].copy_from_slice(&attrs.to_le_bytes());
+    data[56..64].copy_from_slice(&attr_mask.to_le_bytes());
     data[..4].copy_from_slice(&mask.to_le_bytes());
     data[4..8].copy_from_slice(&(stat.blksize as u32).to_le_bytes());
     data[16..20].copy_from_slice(&(stat.nlink as u32).to_le_bytes());

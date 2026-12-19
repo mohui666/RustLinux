@@ -1,4 +1,5 @@
 //! Debugging a child process and maintaining the x86 task-local CPU state.
+mod kcmp;
 use crate::{
     arch::Frame,
     memory::user_range,

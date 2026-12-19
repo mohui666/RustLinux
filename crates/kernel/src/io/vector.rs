@@ -24,10 +24,20 @@ fn fields(raw: &[u8; 16]) -> (usize, usize) {
 }
 
 impl Kernel<'_> {
-    pub fn vector_io(
+    pub fn vector_io(&mut self, op: usize, args: [usize; 6]) -> Result<usize> {
+        let flags = if matches!(op, PREADV2 | PWRITEV2) {
+            args[5] as u32 as usize
+        } else {
+            0
+        };
+        self.io_with_flags(op, args, flags)
+    }
+
+    pub(super) fn io_with_flags(
         &mut self,
         op: usize,
-        [fd, addr, count, offset, _, rwf]: [usize; 6],
+        [fd, addr, count, offset, ..]: [usize; 6],
+        flags: usize,
     ) -> Result<usize> {
         let v2 = matches!(op, PREADV2 | PWRITEV2);
         let positioned = !(matches!(op, READV | WRITEV) || (v2 && offset == usize::MAX));
@@ -43,7 +53,6 @@ impl Kernel<'_> {
         if positioned && !matches!(file.kind, Kind::Disk(_) | Kind::Device(_, _)) {
             return Err(ESPIPE);
         }
-        let flags = if v2 { rwf as u32 as usize } else { 0 };
         if flags & !SUPPORTED != 0 {
             return Err(EOPNOTSUPP);
         }
@@ -76,8 +85,12 @@ impl Kernel<'_> {
             active.flags |= NONBLOCK;
         }
         let result = match op {
-            PREAD64 => self.read(fd, addr, count),
-            PWRITE64 => self.write(fd, addr, count),
+            PREAD64 | PWRITE64 => {
+                let mut v = [0; 16];
+                v[..8].copy_from_slice(&addr.to_le_bytes());
+                v[8..].copy_from_slice(&count.to_le_bytes());
+                self.transfer_vectors(fd, &[v], writing, nosignal)
+            }
             _ => self.scatter_gather(fd, addr, count, writing, nosignal),
         };
         let active = &mut self.files.table[index];
@@ -113,8 +126,19 @@ impl Kernel<'_> {
         self.tasks[task]
             .space
             .read(addr, vectors.as_flattened_mut())?;
+        self.transfer_vectors(fd, vectors, writing, nosignal)
+    }
+
+    fn transfer_vectors(
+        &mut self,
+        fd: usize,
+        vectors: &[[u8; 16]],
+        writing: bool,
+        nosignal: bool,
+    ) -> Result<usize> {
+        let task = self.current;
         let mut bytes = 0usize;
-        for raw in vectors.iter() {
+        for raw in vectors {
             let (_, len) = fields(raw);
             if len > isize::MAX as usize {
                 return Err(EINVAL);
@@ -130,7 +154,7 @@ impl Kernel<'_> {
         }
         let chunked = matches!(file.kind, Kind::Disk(_) | Kind::Device(_, _));
         let mut total = 0;
-        for raw in vectors.iter() {
+        for raw in vectors {
             let (mut ptr, len) = fields(raw);
             let mut left = len.min(bytes - total);
             while left != 0 {

@@ -87,9 +87,11 @@ netstat
 | `lua5.4` | `liblua-5.4.so.0`、`libreadline.so.8`、`libncursesw.so.6` | 解释执行循环 |
 | `jq` | `libjq.so.1`、`libonig.so.5` | 执行数组生成和求和 |
 
+[CPython 回归](../crates/tools/src/bin/smoke/runtime.py) 由临时目录中的 `python/python3.12` 启用。另需 `libsqlite3.so.0`、`python/libpython3.12.so.1.0` 和 `python/python312.zip`。将 Alpine 软件包中 `usr/lib/python3.12/` 下的标准库 Python 源文件按相对路径放在 ZIP 根目录，采用无压缩存储。将 `lib-dynload` 中的 `_json`、`math`、`select`、`_socket`、`array`、`_datetime`、`_sqlite3`、`fcntl` 和 `_posixsubprocess` 扩展保留原文件名，放在 `python/extensions/`。客体通过 PATH 启动解释器，跨线程传递 JSON，写入和重开 SQLite 数据库，最后运行子进程并读取标准输出。
+
 库名取自所测试的 Alpine 软件包。临时目录内的共享库按 SONAME 命名。
 
-通过 `RUSTLINUX_GLIBC=/path/to/gnu make -j1 smoke` 可独立或同时测试 glibc。把来自同一套 Debian amd64 包的 `hello`、`dash`、`ls`、`cat`、`cp`、`wc`、`stat` 与 `ld-linux-x86-64.so.2`、`libc.so.6`、`libselinux.so.1`、`libcap.so.2`、`libpcre2-8.so.0`、`libacl.so.1`、`libattr.so.1` 放在临时目录。测试盘会保留解释器绝对路径与 Debian 多架构目录布局，启动后执行管道、目录查询、文件复制和内容比对。
+通过 `RUSTLINUX_GLIBC=/path/to/gnu make -j1 smoke` 可独立或同时测试 glibc。把来自同一套 Debian amd64 包的 `hello`、`dash`、`ls`、`cat`、`cp`、`wc`、`stat` 与 `ld-linux-x86-64.so.2`、`libc.so.6`、`libselinux.so.1`、`libcap.so.2`、`libpcre2-8.so.0`、`libacl.so.1`、`libattr.so.1` 放在临时目录。测试盘会保留解释器绝对路径与 Debian 多架构目录布局，启动后检查 Shell 的 PATH 查找和补全、命令退出码、管道、目录查询、文件复制和内容比对。
 
 在上游 Linux 源码树中找到 `arch/x86/entry/syscalls/syscall_64.tbl`。执行 `make smoke` 后运行 `scripts/check-uapi /path/to/syscall_64.tbl --missing`。工具核对名称、编号和三次启动的成功记录。分母包含 common 和 64 记录中的过时槽位，排除 x32。比例只描述调用入口的实测范围，无法代表系统功能完成度。
 

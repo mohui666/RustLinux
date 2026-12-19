@@ -106,11 +106,11 @@ fn complete(line: &mut Line, pos: usize) -> Result<usize> {
         .rsplit([' ', '\t', '|', '<', '>'])
         .next()
         .unwrap_or("");
-    let executable = prefix.len() == word.len() && !word.contains('/');
+    let before = prefix[..prefix.len() - word.len()].trim_end();
+    let executable = (before.is_empty() || before.ends_with('|')) && !word.contains('/');
     let (base, stem) = match word.rsplit_once('/') {
         Some(("", s)) => ("/", s),
         Some(pair) => pair,
-        None if executable => ("/bin", word),
         None => (".", word),
     };
     let mut candidate = [0; shared::fs::NAME];
@@ -121,6 +121,9 @@ fn complete(line: &mut Line, pos: usize) -> Result<usize> {
             || matches!(name, "." | "..")
             || (stem.is_empty() && name.starts_with('.'))
         {
+            return;
+        }
+        if matches == 1 && candidate[..common] == *name.as_bytes() {
             return;
         }
         if matches == 0 {
@@ -143,17 +146,47 @@ fn complete(line: &mut Line, pos: usize) -> Result<usize> {
             consider(name);
         }
     }
-    let fd = open(base, RDONLY)?;
-    let mut entries = Directory::default();
-    let result = loop {
-        match entries.next_name(fd) {
-            Ok(Some(name)) => consider(name),
-            Ok(None) => break Ok(()),
-            Err(e) => break Err(e),
-        }
+    let mut scan = |dir: &str| -> Result<()> {
+        let fd = open(dir, RDONLY | DIRECTORY)?;
+        let mut entries = Directory::default();
+        let result = loop {
+            match entries.next_name(fd) {
+                Ok(Some(name)) if executable => {
+                    if !name.starts_with(stem) {
+                        continue;
+                    }
+                    let path = cstring(name)?;
+                    let mut st = Stat::default();
+                    if syscall5(
+                        NEWFSTATAT,
+                        fd,
+                        path.as_ptr() as usize,
+                        (&raw mut st) as usize,
+                        0,
+                        0,
+                    ) == 0
+                        && (st.mode & 0xf000) == u32::from(shared::fs::FILE)
+                        && syscall(FACCESSAT, fd, path.as_ptr() as usize, 1) == 0
+                    {
+                        consider(name);
+                    }
+                }
+                Ok(Some(name)) => consider(name),
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        };
+        close(fd)?;
+        result
     };
-    close(fd)?;
-    result?;
+    if executable {
+        for dir in crate::search_path() {
+            // A missing or unreadable PATH entry doesn't hide later entries.
+            let _ = scan(dir);
+        }
+    } else {
+        scan(base)?;
+    }
     if matches == 0 || common < stem.len() {
         return Ok(pos);
     }
@@ -167,7 +200,10 @@ fn complete(line: &mut Line, pos: usize) -> Result<usize> {
         extra[size] = b;
         size += 1;
     }
-    if matches == 1 && pos == line.len {
+    if matches == 1 && pos == line.len && executable {
+        extra[size] = b' ';
+        size += 1;
+    } else if matches == 1 && pos == line.len {
         let n = base.len() + 1 + common;
         if n < MAX_PATH {
             let mut path = [0; MAX_PATH];

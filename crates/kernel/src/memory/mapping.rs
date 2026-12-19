@@ -414,6 +414,24 @@ impl Space {
     }
 }
 impl Kernel<'_> {
+    /// A shared VMA with write permission temporarily removed by mprotect
+    /// can regain it. Check the live mappings, since a read-only alias can
+    /// keep a once-writable cached frame alive after the writer has exited.
+    pub fn writable_shared(&self, node: u16) -> bool {
+        let cache = &self.mem.cache.0;
+        if !cache.iter().any(|b| b.node == node && b.writable) {
+            return false;
+        }
+        self.tasks.iter().any(|task| {
+            task.space.leaves().any(|(_, pt)| {
+                (0..512).any(|j| {
+                    let p = entry(pt, j);
+                    p & (VALID | SHARED | READ_ONLY) == VALID | SHARED
+                        && cache.iter().any(|b| b.node == node && b.frame == p & ADDR)
+                })
+            })
+        })
+    }
     pub fn flush_maps(&mut self) -> Result<()> {
         let now = self.now() as u32;
         self.mem.flush_pages(&mut self.fs, None, now)
@@ -517,9 +535,9 @@ impl Kernel<'_> {
                 return Err(EACCES);
             }
             if shared && prot & 2 != 0 {
-                self.fs.writable(n)?;
+                self.fs.allow_write(n, false)?;
             }
-            (n, mode & 3 == RDWR && self.fs.writable(n).is_ok())
+            (n, mode & 3 == RDWR && self.fs.allow_write(n, false).is_ok())
         };
         let locked = flags & MAP_LOCKED != 0 || space.lock_future;
         let lazy = node == 0

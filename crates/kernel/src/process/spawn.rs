@@ -264,6 +264,7 @@ impl Kernel<'_> {
             exe_name: parent.exe_name,
             id: parent.id,
             nondumpable: parent.nondumpable,
+            subreaper: thread && parent.subreaper,
             cpu: crate::debug::Cpu {
                 rseq: parent.cpu.rseq.fork(shared),
                 fs_base: if flags & SETTLS != 0 {

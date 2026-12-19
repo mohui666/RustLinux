@@ -345,6 +345,12 @@ pub fn run() -> Result<()> {
     print!("ok  ext2 file handles / generation\n");
     crate::cachecheck::run()?;
     print!("ok  file cache / range writeback / advice\n");
+    crate::kcmpcheck::run()?;
+    print!("ok  kernel resource comparison\n");
+    crate::attrcheck::run()?;
+    print!("ok  file attributes / immutable / append-only\n");
+    crate::aio_check::run()?;
+    print!("ok  native asynchronous I/O\n");
     crate::nativecheck::run()?;
     print!("ok  native TLS / clocks / vector IO / descriptor flags\n");
     Ok(())

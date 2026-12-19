@@ -64,7 +64,7 @@ impl Kernel<'_> {
         if self.fs.is_dir(node)? {
             return Err(EISDIR);
         }
-        self.fs.writable(node)?;
+        self.fs.allow_write(node, false)?;
         let end = offset
             .checked_add(len)
             .filter(|&n| n <= MAX_FILE)

@@ -355,6 +355,7 @@ impl Kernel<'_> {
             q.size = size;
             q.owner_uid = id.uid;
             q.meta = Meta {
+                flags: 0,
                 uid: id.fsuid,
                 gid: id.fsgid,
                 mode: FILE | (mode as u16 & 0o777 & !id.mask),

@@ -107,6 +107,16 @@ impl<'a> Vfs<'a> {
             Ok(())
         }
     }
+    // Opening an append-only file with O_APPEND and creating a new
+    // directory entry both add data. Removal and replacement never do.
+    pub fn allow_write(&self, n: u16, append: bool) -> Result<()> {
+        self.writable(n)?;
+        let flags = self.meta(n)?.flags;
+        if flags & IMMUTABLE != 0 || (!append && flags & APPEND_ONLY != 0) {
+            return Err(EPERM);
+        }
+        Ok(())
+    }
     pub fn meta(&self, n: u16) -> Result<Meta> {
         if procfs::virtual_node(n) {
             return Ok(procfs::meta(n));
@@ -125,7 +135,7 @@ impl<'a> Vfs<'a> {
         flags: usize,
         now: u32,
     ) -> Result<()> {
-        self.writable(n)?;
+        self.allow_write(n, false)?;
         self.disks[volume(n)].set_xattr(n & MASK, name, value, flags)?;
         self.touch(n, now, false)
     }
@@ -145,7 +155,7 @@ impl<'a> Vfs<'a> {
         self.disks[volume(n)].is_dir(n & MASK)
     }
     pub fn resize(&mut self, n: u16, len: usize) -> Result<()> {
-        self.writable(n)?;
+        self.allow_write(n, false)?;
         self.disks[volume(n)].resize(n & MASK, len)
     }
     pub fn change_range(
@@ -154,11 +164,11 @@ impl<'a> Vfs<'a> {
         range: core::ops::Range<usize>,
         op: sparse::RangeOp,
     ) -> Result<()> {
-        self.writable(n)?;
+        self.allow_write(n, false)?;
         self.disks[volume(n)].change_range(n & MASK, range, op)
     }
     pub fn truncate(&mut self, n: u16) -> Result<()> {
-        self.writable(n)?;
+        self.allow_write(n, false)?;
         self.disks[volume(n)].truncate(n & MASK)
     }
     pub fn read(&self, n: u16, pos: usize, out: &mut [u8]) -> Result<usize> {
@@ -174,7 +184,7 @@ impl<'a> Vfs<'a> {
         self.disks[volume(n)].read(n & MASK, pos, out)
     }
     pub fn write(&mut self, n: u16, pos: usize, buf: &[u8]) -> Result<usize> {
-        self.writable(n)?;
+        self.allow_write(n, pos == self.len(n)?)?;
         self.disks[volume(n)].write(n & MASK, pos, buf)
     }
     pub fn may_publish(&self, n: u16) -> bool {
@@ -313,7 +323,7 @@ impl Kernel<'_> {
         }
         self.in_root(d)?;
         self.tasks[self.current].id.permit(self.fs.meta(d)?, 3)?;
-        self.fs.writable(d)
+        self.fs.allow_write(d, true)
     }
     pub fn create_at(&mut self, start: u16, path: &str, mode: u16, device: u16) -> Result<u16> {
         let (dir, name) = self.parent_at(start, path)?;
@@ -342,10 +352,11 @@ impl Kernel<'_> {
         (mode, gid)
     }
     fn insert_node(&mut self, d: u16, name: &str, mode: u16, device: u16) -> Result<u16> {
-        let (mode, gid) = self.creation_mode(self.fs.meta(d)?, mode);
+        let parent = self.fs.meta(d)?;
+        let (mode, gid) = self.creation_mode(parent, mode);
         let v = volume(d);
         let n = encode(v, self.fs.disks[v].create(d & MASK, name, mode)?);
-        self.init_metadata(n, device, gid)?;
+        self.init_metadata(n, device, gid, parent.flags)?;
         self.fs.touch(d, self.now() as u32, true)?;
         // A symlink also needs its target stored before it becomes visible.
         if mode & 0xf000 != LINK_MODE {
@@ -358,20 +369,21 @@ impl Kernel<'_> {
         self.in_root(dir)?;
         let parent = self.fs.meta(dir)?;
         id.permit(parent, 3)?;
-        self.fs.writable(dir)?;
+        self.fs.allow_write(dir, true)?;
         let v = volume(dir);
         let (mode, gid) = self.creation_mode(parent, FILE | (mode as u16 & 0o7777));
         let n = encode(v, self.fs.disks[v].tmpfile(mode)?);
-        if let Err(error) = self.init_metadata(n, 0, gid) {
+        if let Err(error) = self.init_metadata(n, 0, gid, parent.flags) {
             self.fs.reclaim(n)?;
             return Err(error);
         }
         self.fs.set_publish(n, linkable);
         Ok(n)
     }
-    fn init_metadata(&mut self, n: u16, device: u16, gid: u32) -> Result<()> {
+    fn init_metadata(&mut self, n: u16, device: u16, gid: u32, parent_flags: u32) -> Result<()> {
         let id = self.tasks[self.current].id;
         let mut m = self.fs.meta(n)?;
+        m.flags = parent_flags & (NO_ATIME | NO_DUMP);
         m.uid = id.fsuid;
         m.gid = gid;
         m.time = self.now() as u32;
@@ -432,6 +444,7 @@ impl Kernel<'_> {
         if volume(d) != volume(n) {
             return Err(EXDEV);
         }
+        self.fs.allow_write(n, false)?;
         self.fs.disks[volume(n)].link_inode(n & MASK, d & MASK, name)?;
         self.fs.set_publish(n, false);
         let now = self.now() as u32;
@@ -447,6 +460,8 @@ impl Kernel<'_> {
         if volume(d) != volume(n) || n & MASK == ROOT {
             return Err(EBUSY);
         }
+        self.fs.allow_write(d, false)?;
+        self.fs.allow_write(n, false)?;
         if m.mode & 0o1000 != 0
             && id.fsuid != m.uid
             && id.fsuid != self.fs.meta(n)?.uid

@@ -1,4 +1,5 @@
 mod control;
+mod reparent;
 mod spawn;
 mod wait;
 use crate::{
@@ -63,6 +64,7 @@ pub struct Task {
     pub delay: Option<crate::time::Delay>,
     pub batch: Option<crate::net::Batch>,
     pub nondumpable: bool,
+    pub subreaper: bool,
     pub mq_receiver: Option<usize>,
     pub sem_until: Option<u64>,
     pub sem_wait: Option<(usize, usize, bool)>,
@@ -265,6 +267,7 @@ impl Kernel<'_> {
         self.poll_tty()?;
         self.process_timers();
         self.futex_timeouts();
+        self.poll_aio();
         for task in &mut self.tasks {
             if (task.state == State::Io && task.futex.is_none())
                 || matches!(task.state,State::Sleep(t) if t<=self.ticks)
@@ -469,6 +472,7 @@ impl Kernel<'_> {
         self.release_futexes(i);
         self.release_vfork(self.tasks[i].pid);
         self.finish_exec_group(i)?;
+        self.release_aio(i);
         self.detach_actions(i);
         self.release_screen(i);
         let t = &mut self.tasks[i];
@@ -544,7 +548,13 @@ impl Kernel<'_> {
                 .iter()
                 .position(|t| t.pid == group)
                 .ok_or(ESRCH)?;
-            self.record_pidfd_exit(self.tasks[i].pid, 0);
+            let previous = self.tasks[i].pid;
+            for child in &mut self.tasks {
+                if child.creator == previous && child.ppid == group {
+                    child.creator = group;
+                }
+            }
+            self.record_pidfd_exit(previous, 0);
             let old = core::mem::take(&mut self.tasks[j]);
             let task = &mut self.tasks[i];
             task.pid = group;
@@ -598,6 +608,7 @@ impl Kernel<'_> {
             arch::serial_write(b"sync complete | power off\n");
             arch::poweroff();
         }
+        self.release_aio(i);
         self.release_files(i)?;
         let t = &mut self.tasks[i];
         let interp = t.space.interp;
@@ -625,14 +636,7 @@ impl Kernel<'_> {
             self.fs.reclaim(library)?;
         }
         self.reap_mappings()?;
-        for child in &mut self.tasks {
-            if child.creator == tid && child.alive() {
-                child.creator = 1;
-                if child.parent_death != 0 {
-                    child.post(child.parent_death);
-                }
-            }
-        }
+        self.reparent(i);
         let leader = if tid == group {
             i
         } else {
@@ -675,17 +679,7 @@ impl Kernel<'_> {
             if session == Some(other.session) {
                 other.post(1);
             }
-            if other.ppid == pid {
-                if other.trace.attached {
-                    other.trace = crate::debug::Trace::default();
-                    if matches!(other.state, State::Stopped(_)) {
-                        other.post(18);
-                    }
-                }
-                other.ppid = 1;
-                other.exit_signal = 17;
-            }
-            if (other.tgid == ppid || other.tgid == 1) && matches!(other.state, State::Wait(_)) {
+            if other.tgid == ppid && matches!(other.state, State::Wait(_)) {
                 other.state = State::Ready;
             }
         }

@@ -28,7 +28,20 @@ pub(super) fn install(
     Ok(())
 }
 pub(super) fn check(g: &mut Guest) -> io::Result<()> {
-    g.verify_output("/usr/bin/hello", "Hello, world!\n")?;
+    g.edit(b"hell\t", "Hello, world!")?;
+    g.verify_output("hello", "Hello, world!\n")?;
+    g.verify_output(
+        "dash -c 'PATH=/usr/bin /bin/sh -c hello'",
+        "Hello, world!\n",
+    )?;
+    g.verify_output(
+        "dash -c 'PATH=/tmp /bin/sh -c hello; echo $?'",
+        "hello: not found\n127\n",
+    )?;
+    g.verify_output(
+        "dash -c 'cd /usr/bin; PATH=:/bin /bin/sh -c hello'",
+        "Hello, world!\n",
+    )?;
     // GNU wc probes a stack frame larger than 256 KiB on this path.
     g.verify_output("/usr/bin/dash -c 'echo Test | /usr/bin/wc -c'", "5\n")?;
     g.verify_output("echo Hi | /usr/bin/wc -c", "3\n")?;

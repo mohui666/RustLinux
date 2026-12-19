@@ -130,6 +130,25 @@ impl Events {
 }
 
 impl Kernel<'_> {
+    pub(crate) fn epoll_target(&self, ep_index: usize, tfd: usize, offset: usize) -> Result<usize> {
+        let events = &self.files.events;
+        if !matches!(
+            events.objects.get(ep_index),
+            Some(Some(Event::Epoll { .. }))
+        ) {
+            return Err(EINVAL);
+        }
+        events
+            .interests
+            .entries
+            .iter()
+            .flatten()
+            .filter(|w| w.owner == ep_index && w.fd == tfd)
+            .nth(offset)
+            .map(|w| w.target)
+            .ok_or(ENOENT)
+    }
+
     pub(super) fn proc_epoll(
         &self,
         index: usize,
@@ -257,6 +276,7 @@ impl Kernel<'_> {
     // The kernel serializes device and fd changes on one CPU. Detect a
     // drain before a later refill, even if no epoll_wait ran between them.
     pub fn refresh_event_edges(&mut self) {
+        self.poll_aio();
         if self.files.events.interests.edges == 0 {
             return;
         }

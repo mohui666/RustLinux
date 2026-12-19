@@ -194,6 +194,11 @@ native_calls! {
     FUTEX = 202,
     SCHED_SETAFFINITY = 203,
     SCHED_GETAFFINITY = 204,
+    IO_SETUP = 206,
+    IO_DESTROY = 207,
+    IO_GETEVENTS = 208,
+    IO_SUBMIT = 209,
+    IO_CANCEL = 210,
     EPOLL_CREATE = 213,
     GETDENTS64 = 217,
     SET_TID_ADDRESS = 218,
@@ -271,6 +276,7 @@ native_calls! {
     SYNCFS = 306,
     SENDMMSG = 307,
     GETCPU = 309,
+    KCMP = 312,
     SCHED_SETATTR = 314,
     SCHED_GETATTR = 315,
     RENAMEAT2 = 316,
@@ -282,6 +288,7 @@ native_calls! {
     PREADV2 = 327,
     PWRITEV2 = 328,
     STATX = 332,
+    IO_PGETEVENTS = 333,
     RSEQ = 334,
     PIDFD_SEND_SIGNAL = 424,
     PIDFD_OPEN = 434,
@@ -304,6 +311,8 @@ native_calls! {
     GETXATTRAT = 464,
     LISTXATTRAT = 465,
     REMOVEXATTRAT = 466,
+    FILE_GETATTR = 468,
+    FILE_SETATTR = 469,
 }
 pub const COVERAGE_WORDS: usize = 8;
 const _: () = {
