@@ -193,6 +193,7 @@ impl Space {
             interp_name: self.interp_name,
             loader: self.loader,
             layout: self.layout,
+            stack_floor: self.stack_floor,
             heap: self.heap,
             lock_future: self.lock_future,
             lock_onfault: self.lock_onfault,
@@ -211,6 +212,7 @@ impl Space {
         child.interp_name = self.interp_name;
         child.loader = self.loader;
         child.layout = self.layout;
+        child.stack_floor = self.stack_floor;
         child.heap = self.heap;
         child.brk = self.brk;
         child.library = self.library;

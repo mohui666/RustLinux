@@ -89,6 +89,8 @@ netstat
 
 库名取自所测试的 Alpine 软件包。临时目录内的共享库按 SONAME 命名。
 
+通过 `RUSTLINUX_GLIBC=/path/to/gnu make -j1 smoke` 可独立或同时测试 glibc。把来自同一套 Debian amd64 包的 `hello`、`dash`、`ls`、`cat`、`cp`、`wc`、`stat` 与 `ld-linux-x86-64.so.2`、`libc.so.6`、`libselinux.so.1`、`libcap.so.2`、`libpcre2-8.so.0`、`libacl.so.1`、`libattr.so.1` 放在临时目录。测试盘会保留解释器绝对路径与 Debian 多架构目录布局，启动后执行管道、目录查询、文件复制和内容比对。
+
 在上游 Linux 源码树中找到 `arch/x86/entry/syscalls/syscall_64.tbl`。执行 `make smoke` 后运行 `scripts/check-uapi /path/to/syscall_64.tbl --missing`。工具核对名称、编号和三次启动的成功记录。分母包含 common 和 64 记录中的过时槽位，排除 x32。比例只描述调用入口的实测范围，无法代表系统功能完成度。
 
 ## 来源

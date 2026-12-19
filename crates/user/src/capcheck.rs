@@ -103,7 +103,7 @@ fn filesystem() -> Result<()> {
     )?;
     let mut death = 1u32;
     prctl(2, (&raw mut death) as usize, 0)?;
-    check(death == 0 && get(0)? == [FULL & !FS, FULL, 0])?;
+    check(death == 0 && prctl(3, 0, 0)? == 0 && get(0)? == [FULL & !FS, FULL, 0])?;
     let mut bytes = [0; 4096];
     let proc = open("/proc/self/status", RDONLY)?;
     let n = read(proc, &mut bytes)?;

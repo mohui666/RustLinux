@@ -1,4 +1,5 @@
 //! Native x86-64 directory-relative operations and batched directory reads.
+mod mounts;
 mod sparse;
 mod xattr;
 use super::*;
@@ -755,10 +756,12 @@ fn statx(stat: &Stat, mount: Option<(u64, bool)>, requested: u32) -> [u8; 256] {
     let mut data = [0u8; 256];
     let mut mask = STATX_BASIC_STATS;
     if let Some((id, root)) = mount {
-        mask |= if requested & STATX_MNT_ID_UNIQUE != 0 {
-            STATX_MNT_ID_UNIQUE
+        let id = if requested & STATX_MNT_ID_UNIQUE != 0 {
+            mask |= STATX_MNT_ID_UNIQUE;
+            crate::vfs::UNIQUE_ID_BASE + id
         } else {
-            STATX_MNT_ID
+            mask |= STATX_MNT_ID;
+            id
         };
         if root {
             data[8..16].copy_from_slice(&STATX_ATTR_MOUNT_ROOT.to_le_bytes());

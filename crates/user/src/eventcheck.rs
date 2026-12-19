@@ -227,7 +227,7 @@ fn timer() -> Result<()> {
     ensure!(old[1] == 1_000_000 && poll(&mut events, 0)? == 0);
     close(fd)
 }
-fn fdinfo(fd: usize, buf: &mut [u8]) -> Result<&str> {
+pub(super) fn fdinfo(fd: usize, buf: &mut [u8]) -> Result<&str> {
     let mut path = *b"/proc/self/fdinfo/00";
     let p = path.len() - 2;
     ensure!(fd < 100);

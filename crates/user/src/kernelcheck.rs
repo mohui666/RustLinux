@@ -337,6 +337,10 @@ pub fn run() -> Result<()> {
     print!("ok  POSIX message queues\n");
     crate::sparsecheck::run()?;
     print!("ok  ext2 allocation / holes / zero ranges\n");
+    crate::rseqcheck::run()?;
+    print!("ok  rseq / memory barriers\n");
+    crate::pidfdcheck::run()?;
+    print!("ok  pidfd / poll / wait / signal\n");
     crate::nativecheck::run()?;
     print!("ok  native TLS / clocks / vector IO / descriptor flags\n");
     Ok(())

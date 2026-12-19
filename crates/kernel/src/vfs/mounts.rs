@@ -4,9 +4,28 @@ use super::*;
 use core::fmt::{self, Display, Write};
 
 pub(super) const PROC_DEVICE: u16 = 0x00ff;
+// Linux reserves the low 31 bits for the reusable mount ID namespace.
+pub const UNIQUE_ID_BASE: u64 = 1 << 31;
 const ROOT_ID: u64 = 1;
 const PROC_ID: u64 = 2;
 pub(super) const FIRST_MOUNT: u64 = PROC_ID + 1;
+
+#[derive(Clone, Copy)]
+pub struct MountView<'a> {
+    pub id: u64,
+    pub parent: u64,
+    pub root: u16,
+    pub source: &'a str,
+    pub kind: &'static str,
+    pub device: u16,
+    pub magic: u64,
+    pub readonly: bool,
+}
+impl MountView<'_> {
+    pub fn unique(&self) -> u64 {
+        UNIQUE_ID_BASE + self.id
+    }
+}
 
 struct Path<'a>(&'a str);
 impl Display for Path<'_> {
@@ -34,6 +53,33 @@ impl Vfs<'_> {
         }
     }
 
+    pub fn mount_views(&self) -> Result<impl Iterator<Item = MountView<'_>>> {
+        let source = core::str::from_utf8(&self.mounts[1].source)
+            .map_err(|_| EIO)?
+            .trim_end_matches('\0');
+        let ext2 = u64::from(MAGIC);
+        Ok([
+            (ROOT, "/dev/vda", "ext2", ext2),
+            (procfs::ROOT, "proc", "proc", 0x9fa0),
+            (encode(1, ROOT), source, "ext2", ext2),
+        ]
+        .into_iter()
+        .filter_map(move |(root, source, kind, magic)| {
+            let device = self.dev(root);
+            let id = self.mount_id(device)?;
+            Some(MountView {
+                id,
+                parent: ROOT_ID,
+                root,
+                source,
+                kind,
+                device,
+                magic,
+                readonly: self.writable(root).is_err(),
+            })
+        }))
+    }
+
     pub fn stat_mount(&self, stat: &Stat) -> Option<(u64, bool)> {
         if stat.ino == 0 {
             return None;
@@ -51,21 +97,17 @@ impl Vfs<'_> {
 impl Kernel<'_> {
     pub fn proc_mounts(&self, info: bool, out: &mut impl Write) -> Result<()> {
         let mut buf = [0u8; MAX_PATH];
-        for (root, source, kind) in [
-            (ROOT, "/dev/vda", "ext2"),
-            (procfs::ROOT, "proc", "proc"),
-            (
-                encode(1, ROOT),
-                core::str::from_utf8(&self.fs.mounts[1].source)
-                    .map_err(|_| EIO)?
-                    .trim_end_matches('\0'),
-                "ext2",
-            ),
-        ] {
-            let dev = self.fs.dev(root);
-            let Some(id) = self.fs.mount_id(dev) else {
-                continue;
-            };
+        for view in self.fs.mount_views()? {
+            let MountView {
+                id,
+                parent,
+                root,
+                kind,
+                device: dev,
+                source,
+                readonly,
+                ..
+            } = view;
             let len = match self.dir_path(root, &mut buf) {
                 Ok(len) => len,
                 // A chroot only exposes mountpoints reachable below it.
@@ -74,17 +116,13 @@ impl Kernel<'_> {
             };
             let source = Path(source);
             let path = Path(core::str::from_utf8(&buf[..len]).map_err(|_| EIO)?);
-            let mode = if self.fs.writable(root).is_ok() {
-                "rw"
-            } else {
-                "ro"
-            };
+            let mode = if readonly { "ro" } else { "rw" };
             if info {
                 let major = dev >> 8;
                 let minor = dev & 255;
                 writeln!(
                     out,
-                    "{id} {ROOT_ID} {major}:{minor} / {path} {mode} - {kind} {source} {mode}"
+                    "{id} {parent} {major}:{minor} / {path} {mode} - {kind} {source} {mode}"
                 )
             } else {
                 writeln!(out, "{source} {path} {kind} {mode} 0 0")
@@ -122,7 +160,10 @@ impl Kernel<'_> {
             .ok_or(ENAMETOOLONG)?
             .copy_from_slice(path.as_bytes());
         let id = self.fs.next_mount;
-        self.fs.next_mount = id.checked_add(1).ok_or(ENOSPC)?;
+        if id >= UNIQUE_ID_BASE {
+            return Err(ENOSPC);
+        }
+        self.fs.next_mount = id + 1;
         self.fs.mounts[v] = Mount {
             point,
             readonly: flags & RDONLY != 0,

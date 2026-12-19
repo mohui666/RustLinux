@@ -5,6 +5,7 @@ mod epoll;
 mod fdinfo;
 pub(crate) mod inotify;
 mod mqueue;
+mod pidfd;
 mod ready;
 use super::*;
 use epoll::Interests;
@@ -20,6 +21,7 @@ enum Event {
     Timer(Timer),
     Inotify(usize),
     Queue(usize),
+    Pid(usize),
     Signal { mask: u64 },
     Epoll { cursor: usize },
 }
@@ -46,6 +48,7 @@ impl Events {
             Event::Timer(_) => "[timerfd]",
             Event::Inotify(_) => "inotify",
             Event::Queue(_) => return None,
+            Event::Pid(_) => "[pidfd]",
             Event::Signal { .. } => "[signalfd]",
             Event::Epoll { .. } => "[eventpoll]",
         })
@@ -115,6 +118,7 @@ impl Kernel<'_> {
     pub fn event_call(&mut self, op: usize, args: [usize; 6]) -> Result<usize> {
         let [a, b, c, d, ..] = args;
         match op {
+            PIDFD_OPEN | PIDFD_GETFD | PIDFD_SEND_SIGNAL => self.pidfd_call(op, args),
             MQ_OPEN | MQ_UNLINK | MQ_TIMEDSEND | MQ_TIMEDRECEIVE | MQ_NOTIFY | MQ_GETSETATTR => {
                 self.mq_call(op, args)
             }
@@ -173,6 +177,11 @@ impl Kernel<'_> {
     fn install_event(&mut self, event: Event, flags: usize) -> Result<usize> {
         let fd = self.free_fd()?;
         let index = self.files.available()?;
+        self.install_event_at(fd, index, event, flags);
+        Ok(fd)
+    }
+
+    fn install_event_at(&mut self, fd: usize, index: usize, event: Event, flags: usize) {
         self.files.events.objects[index] = Some(event);
         self.files.table[index] = File {
             kind: Kind::Event,
@@ -185,7 +194,6 @@ impl Kernel<'_> {
         if flags & CLOEXEC != 0 {
             self.files.views[task.files_id].cloexec |= 1 << fd;
         }
-        Ok(fd)
     }
 
     fn signal_fd(&mut self, fd: i32, ptr: usize, size: usize, flags: usize) -> Result<usize> {
@@ -361,6 +369,7 @@ impl Kernel<'_> {
             }
             Event::Inotify(slot) => Ok(self.files.events.monitors.ready(slot)),
             Event::Queue(slot) => Ok(self.files.events.queues.ready(slot)),
+            Event::Pid(pid) => Ok(self.pidfd_ready(pid)),
         }
     }
 }

@@ -43,6 +43,14 @@ impl Kernel<'_> {
             }
             Some(Event::Epoll { .. }) => self.proc_epoll(index, out),
             Some(Event::Inotify(slot)) => self.proc_inotify(slot, out),
+            Some(Event::Pid(pid)) => {
+                let nr = if self.pidfd_task(pid).is_some() {
+                    pid as isize
+                } else {
+                    -1
+                };
+                writeln!(out, "Pid:\t{nr}\nNSpid:\t{nr}")
+            }
             Some(Event::Queue(_)) => {
                 let stat = self.files.events.queue_stat(index).ok_or(fmt::Error)?;
                 writeln!(out, "ino:\t{}", stat.ino)

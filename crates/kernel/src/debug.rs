@@ -16,6 +16,7 @@ pub struct Trace {
 
 #[derive(Clone, Copy)]
 pub struct Cpu {
+    pub rseq: crate::system::rseq::Rseq,
     pub fs_base: usize,
     pub gs_base: usize,
     pub deny: [u8; 128],
@@ -24,6 +25,7 @@ pub struct Cpu {
 impl Default for Cpu {
     fn default() -> Self {
         Self {
+            rseq: crate::system::rseq::Rseq::default(),
             fs_base: 0,
             gs_base: 0,
             deny: [0xff; 128],
@@ -38,6 +40,7 @@ const GETFPREGS: usize = 14;
 const SETFPREGS: usize = 15;
 const GETREGSET: usize = 0x4204;
 const SETREGSET: usize = 0x4205;
+const GET_RSEQ_CONFIGURATION: usize = 0x420f;
 const PRSTATUS: usize = 1;
 const FPREGSET: usize = 2;
 const GPRS: usize = 27;
@@ -159,13 +162,19 @@ impl Task {
         image[28..32].copy_from_slice(&mask.to_le_bytes());
         Ok(())
     }
+    // PTRACE_MODE_ATTACH_REALCREDS is shared by ptrace and pidfd_getfd.
+    // Read the caller's real IDs, not effective or filesystem identities.
+    pub(crate) fn may_attach(&self, target: &Self) -> bool {
+        let id = target.id;
+        self.tgid == target.tgid
+            || self.id.has(crate::system::caps::SYS_PTRACE)
+            || (!target.nondumpable
+                && [id.uid, id.euid, id.saved_uid] == [self.id.uid; 3]
+                && [id.gid, id.egid, id.saved_gid] == [self.id.gid; 3]
+                && id.caps.permitted & !self.id.caps.permitted == 0)
+    }
     fn may_trace(&self, child: &Self) -> bool {
-        let id = child.id;
-        self.tgid != child.tgid
-            && (self.id.has(crate::system::caps::SYS_PTRACE)
-                || [id.uid, id.euid, id.saved_uid] == [self.id.euid; 3]
-                    && [id.gid, id.egid, id.saved_gid] == [self.id.egid; 3]
-                    && id.caps.permitted & !self.id.caps.permitted == 0)
+        self.tgid != child.tgid && self.may_attach(child)
     }
 }
 impl Kernel<'_> {
@@ -328,6 +337,15 @@ impl Kernel<'_> {
                 let mut regs = child.registers();
                 *regs.get_mut(addr / 8).ok_or(EIO)? = data;
                 child.set_registers(regs)?;
+            }
+            GET_RSEQ_CONFIGURATION => {
+                let config = child.cpu.rseq.configuration();
+                self.tasks[i].space.write(
+                    &mut self.mem,
+                    data,
+                    &config[..addr.min(config.len())],
+                )?;
+                return Ok(config.len());
             }
             GETREGS | SETREGS | GETFPREGS | SETFPREGS | GETREGSET | SETREGSET => {
                 return self.ptrace_regs(j, request, addr, data);

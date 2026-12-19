@@ -2,9 +2,35 @@
 //! value in arrival order, with lower signal numbers taking priority.
 use super::*;
 
+#[derive(Clone, Copy)]
+enum Recipients {
+    Thread { tid: usize, tgid: Option<usize> },
+    Process(usize),
+    Group(usize),
+    Others,
+}
+impl Recipients {
+    fn matches(self, candidate: &Task, caller: usize) -> bool {
+        match self {
+            Self::Thread { tid, tgid } => {
+                candidate.pid == tid && tgid.is_none_or(|n| candidate.tgid == n)
+            }
+            Self::Process(pid) => candidate.pid == pid && candidate.pid == candidate.tgid,
+            Self::Group(group) => candidate.group == group && candidate.pid == candidate.tgid,
+            Self::Others => {
+                candidate.pid == candidate.tgid && candidate.tgid != 1 && candidate.tgid != caller
+            }
+        }
+    }
+    fn directed(self) -> bool {
+        matches!(self, Self::Thread { .. })
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 pub(super) struct Info {
     pub(super) code: i32,
+    pub(super) errno: i32,
     pub(super) pid: u32,
     pub(super) uid: u32,
     pub(super) value: usize,
@@ -16,6 +42,7 @@ impl Info {
     pub(super) fn bytes(self, sig: usize) -> [u8; 128] {
         let mut data = [0; 128];
         data[..4].copy_from_slice(&(sig as u32).to_le_bytes());
+        data[4..8].copy_from_slice(&self.errno.to_le_bytes());
         data[8..12].copy_from_slice(&self.code.to_le_bytes());
         if self.fault {
             data[16..24].copy_from_slice(&self.value.to_le_bytes());
@@ -503,62 +530,117 @@ impl Kernel<'_> {
             self.job_notification(leader, 6, 18);
         }
     }
+    pub fn pidfd_signal(
+        &mut self,
+        pid: usize,
+        thread: bool,
+        sig: usize,
+        ptr: usize,
+        flags: usize,
+    ) -> Result<usize> {
+        let sig = sig as u32 as usize;
+        let flags = flags as u32;
+        if sig > 64 || !matches!(flags, 0 | 1 | 2 | 4) {
+            return Err(EINVAL);
+        }
+        let from = &self.tasks[self.current];
+        let directed = flags == 1 || flags == 0 && thread;
+        let mut info = Info {
+            pid: from.tgid as u32,
+            uid: from.id.uid,
+            code: if directed { -6 } else { 0 },
+            ..Info::default()
+        };
+        if ptr != 0 {
+            let mut raw = [0; 128];
+            from.space.read(ptr, &mut raw)?;
+            let w = raw.as_chunks::<4>().0;
+            if u32::from_le_bytes(w[0]) as usize != sig {
+                return Err(EINVAL);
+            }
+            info.errno = i32::from_le_bytes(w[1]);
+            info.code = i32::from_le_bytes(w[2]);
+            if (info.code >= 0 || info.code == -6) && (from.pid != pid || flags == 4) {
+                return Err(EPERM);
+            }
+            info.pid = u32::from_le_bytes(w[4]);
+            info.uid = u32::from_le_bytes(w[5]);
+            info.value = usize::from_le_bytes(raw.as_chunks::<8>().0[3]);
+        }
+        let target = if flags == 4 {
+            // A pidfd for a process group leader identifies that PGID,
+            // even if the leader itself has subsequently been reaped.
+            Recipients::Group(pid)
+        } else if directed {
+            Recipients::Thread {
+                tid: pid,
+                tgid: None,
+            }
+        } else {
+            let t = self
+                .tasks
+                .iter()
+                .find(|t| t.pid == pid && t.state != State::Free)
+                .ok_or(ESRCH)?;
+            Recipients::Process(t.tgid)
+        };
+        self.route_signal(target, sig, info)
+    }
     pub(super) fn send_signal(&mut self, op: usize, [a, b, c, d]: [usize; 4]) -> Result<usize> {
         let from = &self.tasks[self.current];
         let scoped = matches!(op, TGKILL | TGSIGQUEUEINFO);
         let (tid, sig, ptr) = if scoped { (b, c, d) } else { (a, b, c) };
         let directed = op == TKILL || scoped;
+        let sig = sig as u32 as usize;
         if sig > 64
             || (directed && (tid as i32) <= 0)
             || (matches!(op, TGKILL | SIGQUEUEINFO | TGSIGQUEUEINFO) && (a as i32) <= 0)
         {
             return Err(EINVAL);
         }
-        let target = a as i32;
-        let gid = from.group;
-        let tgid = from.tgid;
-        let session = from.session;
-        let sender = from.id;
+        let target = if directed {
+            Recipients::Thread {
+                tid: tid as u32 as usize,
+                tgid: scoped.then_some(a as u32 as usize),
+            }
+        } else {
+            match a as i32 {
+                0 => Recipients::Group(from.group),
+                -1 => Recipients::Others,
+                i32::MIN => return Err(ESRCH),
+                x if x < 0 => Recipients::Group(x.unsigned_abs() as usize),
+                pid => Recipients::Process(pid as usize),
+            }
+        };
         let mut info = Info {
-            pid: tgid as u32,
-            uid: sender.uid,
+            pid: from.tgid as u32,
+            uid: from.id.uid,
             code: if directed { -6 } else { 0 },
             ..Info::default()
         };
         if matches!(op, SIGQUEUEINFO | TGSIGQUEUEINFO) {
             let mut data = [0; 128];
             from.space.read(ptr, &mut data)?;
-            info.code = i32::from_le_bytes(data[8..12].try_into().map_err(|_| EINVAL)?);
-            if (info.code >= 0 || info.code == -6) && a != tgid {
+            let words = data.as_chunks::<4>().0;
+            info.errno = i32::from_le_bytes(words[1]);
+            info.code = i32::from_le_bytes(words[2]);
+            if (info.code >= 0 || info.code == -6) && a != from.tgid {
                 return Err(EPERM);
             }
-            info.value = usize::from_le_bytes(data[24..32].try_into().map_err(|_| EINVAL)?);
+            info.value = usize::from_le_bytes(data.as_chunks::<8>().0[3]);
         }
+        self.route_signal(target, sig, info)
+    }
+    fn route_signal(&mut self, target: Recipients, sig: usize, info: Info) -> Result<usize> {
+        let from = &self.tasks[self.current];
+        let directed = target.directed();
+        let tgid = from.tgid;
+        let sender = from.id;
+        let session = from.session;
         let mut result = Err(ESRCH);
         for i in 0..self.tasks.len() {
             let t = &self.tasks[i];
-            if t.state == State::Free
-                || matches!(t.state, State::Zombie(_))
-                    && (directed
-                        || !self
-                            .tasks
-                            .iter()
-                            .any(|member| member.tgid == t.tgid && member.alive()))
-            {
-                continue;
-            }
-            if directed {
-                if t.pid != tid || scoped && t.tgid != a {
-                    continue;
-                }
-            } else if t.pid != t.tgid
-                || !match target {
-                    0 => t.group == gid,
-                    -1 => t.tgid != 1 && t.tgid != tgid,
-                    x if x < 0 => t.group == x.unsigned_abs() as usize,
-                    _ => t.tgid == target as usize,
-                }
-            {
+            if t.state == State::Free || !target.matches(t, tgid) {
                 continue;
             }
             let allowed = t.tgid == tgid
@@ -571,6 +653,14 @@ impl Kernel<'_> {
                 if result.is_err() {
                     result = Err(EPERM);
                 }
+                continue;
+            }
+            if sig == 0
+                || matches!(t.state, State::Zombie(_))
+                    && (directed || !self.tasks.iter().any(|m| m.tgid == t.tgid && m.alive()))
+            {
+                // A zombie still has a PID until it is reaped.
+                result = Ok(0);
                 continue;
             }
             if sig >= 32 && self.queued_resources(t.id.uid) >= t.limits[11][0] {

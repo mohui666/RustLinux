@@ -8,6 +8,7 @@ impl Info {
         let mut raw = [0u8; RECORD];
         let words = raw.as_chunks_mut::<4>().0;
         words[0] = (sig as u32).to_le_bytes();
+        words[1] = self.errno.to_le_bytes();
         words[2] = self.code.to_le_bytes();
         if self.fault {
             raw[72..80].copy_from_slice(&self.value.to_le_bytes());

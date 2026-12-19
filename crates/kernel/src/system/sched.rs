@@ -49,6 +49,14 @@ impl Kernel<'_> {
     }
 
     pub(crate) fn pick(&mut self) -> Option<usize> {
+        let selected = self.pick_ready();
+        if selected != Some(self.current) {
+            self.tasks[self.current].cpu.rseq.switched_out();
+        }
+        selected
+    }
+
+    fn pick_ready(&mut self) -> Option<usize> {
         let active = self
             .tasks
             .iter()

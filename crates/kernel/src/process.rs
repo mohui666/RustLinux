@@ -62,6 +62,7 @@ pub struct Task {
     pub clear_tid: usize,
     pub delay: Option<crate::time::Delay>,
     pub batch: Option<crate::net::Batch>,
+    pub nondumpable: bool,
     pub mq_receiver: Option<usize>,
     pub sem_until: Option<u64>,
     pub sem_wait: Option<(usize, usize, bool)>,
@@ -130,6 +131,7 @@ pub fn boot() -> Result<()> {
     let mut entropy = crate::entropy::Source::open()?;
     let start = elf::Startup {
         path: "/bin/sh",
+        stack_limit: crate::system::initial_limits()[3][0],
         id: crate::system::Credentials::default(),
         random: entropy.seed()?,
     };
@@ -441,6 +443,7 @@ impl Kernel<'_> {
             None
         };
         let mut start = elf::Startup {
+            stack_limit: self.tasks[i].limits[3][0],
             path,
             id,
             random: self.entropy.seed()?,
@@ -492,6 +495,10 @@ impl Kernel<'_> {
         {
             t.parent_death = 0;
         }
+        t.nondumpable = start.id.uid != start.id.euid
+            || start.id.gid != start.id.egid
+            || id.permit(m, 4).is_err()
+            || start.id.caps.permitted & !id.caps.permitted != 0;
         t.id = start.id;
         space.library = t.space.library;
         core::mem::replace(&mut t.space, space).destroy(&mut self.mem);

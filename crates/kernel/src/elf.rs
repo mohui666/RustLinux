@@ -9,6 +9,7 @@ use shared::{abi::*, fs::FILE};
 
 const WORDS: usize = 256;
 pub struct Startup<'a> {
+    pub stack_limit: u64,
     pub path: &'a str,
     pub id: crate::system::Credentials,
     pub random: [u8; 16],
@@ -109,6 +110,7 @@ impl Args {
         &self,
         space: &mut Space,
         frame: &mut Frame,
+        mem: &mut Memory,
         start: &Startup<'_>,
         image: Auxiliary,
     ) -> Result<()> {
@@ -134,13 +136,13 @@ impl Args {
             (23, usize::from(secure)),
             (25, entropy),
             (26, 0),
+            (27, 28), // AT_RSEQ_FEATURE_SIZE
+            (28, 32), // AT_RSEQ_ALIGN
             (31, filename),
             (0, 0),
         ];
         let stack = (data - (self.total + 3 + 2 * aux.len()) * 8) & !15;
-        if stack < STACK {
-            return Err(E2BIG);
-        }
+        space.stack(mem, stack, start.stack_limit)?;
         space.initialize(entropy, &start.random)?;
         space.initialize(filename, start.path.as_bytes())?;
         // Script expansion can reorder strings. Materialize them in argv
@@ -418,9 +420,6 @@ pub fn image(
             rip = interpreter.entry;
         }
         space.brk = space.heap;
-        for va in (STACK..USER_END).step_by(PAGE) {
-            space.map(mem, va, Access::Data)?;
-        }
         let mut frame = Frame {
             rip,
             cs: 0x23,
@@ -428,7 +427,7 @@ pub fn image(
             flags: 0x202,
             ..Frame::default()
         };
-        args.install(&mut space, &mut frame, start, aux)?;
+        args.install(&mut space, &mut frame, mem, start, aux)?;
         Ok(frame)
     })();
     match result {

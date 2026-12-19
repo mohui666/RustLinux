@@ -1,6 +1,7 @@
 //! Process credentials, sessions and clock. Time records use explicit field widths.
 pub mod caps;
 mod clock;
+pub mod rseq;
 mod sched;
 use crate::process::{Kernel, State};
 use shared::{abi::*, fs::Meta};
@@ -115,14 +116,28 @@ impl Credentials {
         Ok(0)
     }
 }
-impl crate::process::Task {
+impl Kernel<'_> {
     fn change_ids(&mut self, op: usize, args: [usize; 3]) -> Result<usize> {
-        let effective = (self.id.euid, self.id.egid, self.id.fsuid, self.id.fsgid);
-        self.id.ids(op, args)?;
-        if effective != (self.id.euid, self.id.egid, self.id.fsuid, self.id.fsgid) {
-            self.parent_death = 0;
+        let task = &mut self.tasks[self.current];
+        let id = &mut task.id;
+        let old = (id.euid, id.egid, id.fsuid, id.fsgid);
+        let result = if matches!(op, SETFSUID | SETFSGID) {
+            id.fsid(op == SETFSUID, args[0])
+        } else {
+            id.ids(op, args)?
+        };
+        if old != (id.euid, id.egid, id.fsuid, id.fsgid) {
+            // PDEATHSIG belongs to the calling thread, dumpability to
+            // the mm, including CLONE_VM tasks in a different group.
+            task.parent_death = 0;
+            let root = task.space.root();
+            for peer in &mut self.tasks {
+                if peer.space.root() == root {
+                    peer.nondumpable = true;
+                }
+            }
         }
-        Ok(0)
+        Ok(result)
     }
 }
 pub fn rtc() -> usize {
@@ -159,7 +174,7 @@ impl Kernel<'_> {
     pub fn res_ids(&mut self, op: usize, a: usize, b: usize, c: usize) -> Result<usize> {
         let t = &mut self.tasks[self.current];
         if matches!(op, SETRESUID | SETRESGID) {
-            return t.change_ids(op, [a, b, c]);
+            return self.change_ids(op, [a, b, c]);
         }
         let ids = t.id.triple(op == GETRESUID);
         for p in [a, b, c] {
@@ -213,13 +228,13 @@ impl Kernel<'_> {
         let id = &mut t.id;
         let mut result = 0;
         match op {
-            SETFSUID | SETFSGID => result = t.fsid(op == SETFSUID, a),
+            SETFSUID | SETFSGID | SETUID | SETGID | SETREUID | SETREGID => {
+                return self.change_ids(op, [a, b, 0]);
+            }
             GETUID => result = id.uid as usize,
             GETEUID => result = id.euid as usize,
             GETGID => result = id.gid as usize,
             GETEGID => result = id.egid as usize,
-            SETUID | SETGID => return t.change_ids(op, [a, 0, 0]),
-            SETREUID | SETREGID => return t.change_ids(op, [a, b, 0]),
             UMASK => {
                 result = id.mask as usize;
                 id.mask = a as u16 & 0o777;
@@ -496,6 +511,9 @@ impl Kernel<'_> {
             for t in &mut self.tasks {
                 if t.tgid == tgid && t.state != State::Free {
                     t.limits[resource] = next;
+                    if resource == 3 {
+                        t.space.set_stack_limit(next[0]);
+                    }
                 }
             }
         }

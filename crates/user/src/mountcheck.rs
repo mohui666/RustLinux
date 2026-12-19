@@ -96,6 +96,7 @@ pub fn run() -> Result<()> {
     mount(0)?;
     let id = mount_id(POINT, MNT_ID, true)?;
     let unique = mount_id(POINT, UNIQUE, true)?;
+    mount_queries(id, unique)?;
     let mounts = contents(AT_FDCWD, c"/etc/mtab", &mut other)?;
     check!(mounts.contains(r"/dev/ram /tmp/mount\040space\011\134x ext2 rw 0 0"));
     let info = contents(AT_FDCWD, c"/proc/self/mountinfo", &mut other)?;
@@ -118,6 +119,7 @@ pub fn run() -> Result<()> {
     close(dir)?;
     cvt(syscall(UMOUNT, p(POINT), 0, 0))?;
     check!(contents(AT_FDCWD, c"/proc/self/mounts", &mut other)? == baseline);
+    check!(stat(&[32, unique, 3, 0, 0], &mut other) == Err(ENOENT));
     mount(1)?;
     check!(mount_id(POINT, UNIQUE, true)? != unique);
     let dir = open_at(AT_FDCWD, POINT, DIRECTORY)?;
@@ -131,5 +133,91 @@ pub fn run() -> Result<()> {
     close(dir)?;
     cvt(syscall(UMOUNT, p(POINT), 0, 0))?;
     at(UNLINKAT, AT_FDCWD, POINT, AT_REMOVEDIR, 0, 0)?;
+    Ok(())
+}
+
+// mnt_id_req is 24 or 32 bytes. The optional fifth word tests tail validation.
+fn list(req: &[u64; 5], ids: &mut [u64], flags: usize) -> Result<usize> {
+    cvt(syscall5(
+        LISTMOUNT,
+        req.as_ptr() as usize,
+        ids.as_mut_ptr() as usize,
+        ids.len(),
+        flags,
+        0,
+    ))
+}
+fn stat(req: &[u64; 5], buf: &mut [u8]) -> Result<usize> {
+    cvt(syscall5(
+        STATMOUNT,
+        req.as_ptr() as usize,
+        buf.as_mut_ptr() as usize,
+        buf.len(),
+        0,
+        0,
+    ))
+}
+fn word(buf: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap())
+}
+fn wide(buf: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(buf[offset..offset + 8].try_into().unwrap())
+}
+fn value(buf: &[u8], offset: usize) -> Result<&[u8]> {
+    let start = 512 + word(buf, offset) as usize;
+    let data = buf.get(start..word(buf, 0) as usize).ok_or(EIO)?;
+    CStr::from_bytes_until_nul(data)
+        .map(CStr::to_bytes)
+        .map_err(|_| EIO)
+}
+
+fn mount_queries(old: u64, ram: u64) -> Result<()> {
+    let root = mount_id(c"/", UNIQUE, true)?;
+    let proc = mount_id(c"/proc", UNIQUE, true)?;
+    let mut ids = [0; 4];
+    let mut req = [24, u64::MAX, 0, 0, 0];
+    check!(root > (1 << 31) && proc > root && ram > proc);
+    check!(list(&req, &mut ids[..2], 0)? == 2 && ids[..2] == [root, proc]);
+    req[2] = proc;
+    check!(list(&req, &mut ids, 0)? == 1 && ids[0] == ram);
+    check!(list(&req, &mut ids, 1)? == 1 && ids[0] == root);
+    req = [32, root, 0, 0, 0];
+    check!(list(&req, &mut ids, 1)? == 2 && ids[..2] == [ram, proc]);
+    check!(list(&req, &mut ids, 2) == Err(EINVAL));
+    req[1] = ram;
+    check!(list(&req, &mut ids, 0)? == 0);
+    req[2] = 0x127f;
+    let mut buf = [0u8; 768];
+    check!(stat(&req, &mut buf[..512]) == Err(EOVERFLOW));
+    check!(stat(&req, &mut buf)? == 0);
+    check!(wide(&buf, 8) == 0x127f && wide(&buf, 144) & 0x127f == 0x127f);
+    check!(word(&buf, 16) == 1 && word(&buf, 20) == 1 && wide(&buf, 24) == 0xef53);
+    check!(wide(&buf, 40) == ram && wide(&buf, 48) == root);
+    check!(u64::from(word(&buf, 56)) == old && word(&buf, 60) == 1);
+    check!(value(&buf, 36)? == b"ext2" && value(&buf, 104)? == b"/");
+    check!(value(&buf, 108)? == POINT.to_bytes() && value(&buf, 124)? == DEVICE.to_bytes());
+    let ns = wide(&buf, 112);
+    check!(ns != 0);
+    req = [32, proc, 3, ns, 0];
+    check!(stat(&req, &mut buf[..40])? == 0 && word(&buf, 0) == 40);
+    check!(wide(&buf, 24) == 0x9fa0 && word(&buf, 32) & 1 == 1);
+    req[3] = ns + 1;
+    check!(stat(&req, &mut buf) == Err(ENOENT));
+    req = [40, ram, 0, 0, 1];
+    check!(stat(&req, &mut buf) == Err(E2BIG));
+    req = [32, old, 0, 0, 0];
+    check!(stat(&req, &mut buf) == Err(EINVAL));
+    let pid = fork()?;
+    if pid == 0 {
+        let ok = syscall(CHROOT, p(POINT), 0, 0) == 0
+            && syscall(SETUID, 42, 0, 0) == 0
+            && list(&[32, u64::MAX, 0, 0, 0], &mut ids, 0) == Ok(1)
+            && ids[0] == ram
+            && stat(&[32, root, 16, 0, 0], &mut buf) == Err(EPERM)
+            && stat(&[32, ram, 16, 0, 0], &mut buf) == Ok(0)
+            && value(&buf, 108) == Ok(b"/".as_slice());
+        exit(usize::from(!ok));
+    }
+    check!(wait(pid, 0)?.1 == 0);
     Ok(())
 }

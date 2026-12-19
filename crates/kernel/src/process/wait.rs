@@ -1,7 +1,7 @@
 //! Process-group aware Linux wait4 and waitid. A wait event is consumed
 //! only after its complete user-space result has been copied successfully.
 use super::{Kernel, State, Task};
-use shared::abi::{ECHILD, EINVAL, ESRCH, Result};
+use shared::abi::{EAGAIN, ECHILD, EINVAL, ESRCH, Result};
 
 const NOHANG: u32 = 1;
 const STOPPED: u32 = 2;
@@ -39,7 +39,7 @@ impl Target {
 #[derive(Clone, Copy)]
 enum Output {
     Status(usize),
-    Info(usize),
+    Info { addr: usize, nonblock: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -118,14 +118,22 @@ impl Kernel<'_> {
         {
             return Err(EINVAL);
         }
+        let mut nonblock = false;
         let target = match (kind as i32, id as i32) {
             (0, _) => Target::All,
             (1, pid) if pid > 0 => Target::Process(pid as usize),
             (2, 0) => Target::Group(self.tasks[self.current].group),
             (2, pgid) if pgid > 0 => Target::Group(pgid as usize),
+            (3, fd) if fd >= 0 => {
+                let (pid, flags, _) = self
+                    .pidfd_target(fd as usize)
+                    .map_err(|e| if e == ESRCH { ECHILD } else { e })?;
+                nonblock = flags;
+                Target::Process(pid)
+            }
             _ => return Err(EINVAL),
         };
-        self.wait_event(target, Output::Info(addr), options, usage)
+        self.wait_event(target, Output::Info { addr, nonblock }, options, usage)
     }
 
     fn wait_event(
@@ -202,7 +210,9 @@ impl Kernel<'_> {
                 Output::Status(addr) if addr != 0 => {
                     space.write(&mut self.mem, addr, &event.status().to_le_bytes())?
                 }
-                Output::Info(addr) if addr != 0 => space.write(&mut self.mem, addr, &info)?,
+                Output::Info { addr, .. } if addr != 0 => {
+                    space.write(&mut self.mem, addr, &info)?
+                }
                 _ => {}
             }
             if options & NOWAIT == 0 {
@@ -219,21 +229,26 @@ impl Kernel<'_> {
             }
             return Ok(match output {
                 Output::Status(_) => pid,
-                Output::Info(_) => 0,
+                Output::Info { .. } => 0,
             });
         }
         if !any {
             return Err(ECHILD);
         }
-        if options & NOHANG != 0 {
-            if let Output::Info(addr) = output
+        let nonblock = matches!(output, Output::Info { nonblock: true, .. });
+        if nonblock || options & NOHANG != 0 {
+            if let Output::Info { addr, .. } = output
                 && addr != 0
             {
                 self.tasks[i]
                     .space
                     .write(&mut self.mem, addr, &[0u8; 128])?;
             }
-            return Ok(0);
+            return if options & NOHANG != 0 {
+                Ok(0)
+            } else {
+                Err(EAGAIN)
+            };
         }
         self.tasks[i].state = State::Wait(target.selector());
         Ok(0)

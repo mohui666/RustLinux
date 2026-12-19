@@ -101,6 +101,9 @@ impl Kernel<'_> {
             ADJTIMEX => self.adjtimex(a),
             SWAPON | SWAPOFF => self.swap_control(op, a),
             REBOOT => self.reboot(a, b, c),
+            RSEQ => self.rseq(a, b, c, d),
+            MEMBARRIER => self.membarrier(a, b, c),
+            STATMOUNT | LISTMOUNT => self.mount_query(op, a, b, c, d),
             SCHED_YIELD => {
                 self.tasks[i].counter = 0;
                 Ok(0)
@@ -149,11 +152,12 @@ impl Kernel<'_> {
             | OPENAT | MKDIRAT | MKNODAT | FCHOWNAT | NEWFSTATAT | UNLINKAT | RENAMEAT | LINKAT
             | SYMLINKAT | READLINKAT | FCHMODAT | FACCESSAT | UTIMES | FUTIMESAT | UTIMENSAT
             | RENAMEAT2 | STATX | OPENAT2 | FACCESSAT2 | FCHMODAT2 => self.at_call(op, args),
-            MQ_OPEN | MQ_UNLINK | MQ_TIMEDSEND | MQ_TIMEDRECEIVE | MQ_NOTIFY | MQ_GETSETATTR
-            | POLL | EPOLL_CREATE | EPOLL_WAIT | EPOLL_CTL | PSELECT6 | PPOLL | EPOLL_PWAIT
-            | EVENTFD | EVENTFD2 | EPOLL_CREATE1 | EPOLL_PWAIT2 | TIMERFD_CREATE | INOTIFY_INIT
-            | INOTIFY_ADD_WATCH | INOTIFY_RM_WATCH | INOTIFY_INIT1 | TIMERFD_SETTIME | SIGNALFD
-            | SIGNALFD4 | TIMERFD_GETTIME => self.event_call(op, args),
+            PIDFD_OPEN | PIDFD_GETFD | PIDFD_SEND_SIGNAL | MQ_OPEN | MQ_UNLINK | MQ_TIMEDSEND
+            | MQ_TIMEDRECEIVE | MQ_NOTIFY | MQ_GETSETATTR | POLL | EPOLL_CREATE | EPOLL_WAIT
+            | EPOLL_CTL | PSELECT6 | PPOLL | EPOLL_PWAIT | EVENTFD | EVENTFD2 | EPOLL_CREATE1
+            | EPOLL_PWAIT2 | TIMERFD_CREATE | INOTIFY_INIT | INOTIFY_ADD_WATCH
+            | INOTIFY_RM_WATCH | INOTIFY_INIT1 | TIMERFD_SETTIME | SIGNALFD | SIGNALFD4
+            | TIMERFD_GETTIME => self.event_call(op, args),
             FLOCK => self.flock(a, b),
             FUTEX | FUTEX_WAITV | FUTEX_WAIT | FUTEX_WAKE | FUTEX_REQUEUE => self.futex(op, args),
             SET_ROBUST_LIST | GET_ROBUST_LIST => self.robust(op, a, b, c),

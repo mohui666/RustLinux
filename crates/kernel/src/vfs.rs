@@ -10,6 +10,7 @@ use crate::{
     procfs,
     system::caps,
 };
+pub use mounts::{MountView, UNIQUE_ID_BASE};
 pub use name::Name;
 pub use path::{IN_ROOT, Location};
 use shared::{abi::*, fs::*};

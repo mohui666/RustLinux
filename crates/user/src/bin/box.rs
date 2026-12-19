@@ -535,10 +535,14 @@ mod nativecheck;
 mod network;
 #[path = "../pathcheck.rs"]
 mod pathcheck;
+#[path = "../pidfdcheck.rs"]
+mod pidfdcheck;
 #[path = "../prctlcheck.rs"]
 mod prctlcheck;
 #[path = "../resourcecheck.rs"]
 mod resourcecheck;
+#[path = "../rseqcheck.rs"]
+mod rseqcheck;
 #[path = "../schedcheck.rs"]
 mod schedcheck;
 #[path = "../signalcheck.rs"]

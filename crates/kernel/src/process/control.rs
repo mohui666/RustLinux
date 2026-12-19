@@ -5,6 +5,8 @@ use shared::abi::{EFAULT, EINVAL, Result};
 
 const SET_PDEATHSIG: usize = 1;
 const GET_PDEATHSIG: usize = 2;
+const GET_DUMPABLE: usize = 3;
+const SET_DUMPABLE: usize = 4;
 const SET_NAME: usize = 15;
 const GET_NAME: usize = 16;
 const SET_NO_NEW_PRIVS: usize = 38;
@@ -21,6 +23,15 @@ impl Kernel<'_> {
             GET_PDEATHSIG => {
                 t.space
                     .write(&mut self.mem, arg, &(t.parent_death as u32).to_le_bytes())?
+            }
+            GET_DUMPABLE => return Ok(usize::from(!t.nondumpable)),
+            SET_DUMPABLE if arg <= 1 => {
+                let root = t.space.root();
+                for other in &mut self.tasks {
+                    if other.space.root() == root {
+                        other.nondumpable = arg == 0;
+                    }
+                }
             }
             SET_NAME => {
                 // A short name can end at a page boundary. Never read past

@@ -1,7 +1,6 @@
 //! Per-thread capability sets and Linux v3 capget/capset. On x86-64
 //! the two halves of a set are interleaved with the other two sets.
 use super::{Credentials, Kernel, State};
-use crate::process::Task;
 use shared::abi::*;
 
 const VERSION: u32 = 0x2008_0522;
@@ -242,9 +241,9 @@ impl Credentials {
     }
 }
 
-impl Task {
+impl Credentials {
     pub(super) fn fsid(&mut self, user: bool, arg: usize) -> usize {
-        let id = &mut self.id;
+        let id = self;
         let old = if user { id.fsuid } else { id.fsgid };
         let new = arg as u32;
         let allowed = id.triple(user).contains(&new) || id.has(if user { SETUID } else { SETGID });
@@ -262,7 +261,6 @@ impl Task {
             } else {
                 id.fsgid = new;
             }
-            self.parent_death = 0;
         }
         old as usize
     }

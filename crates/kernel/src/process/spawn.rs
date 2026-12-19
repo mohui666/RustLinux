@@ -5,6 +5,7 @@ const VM: usize = 0x100;
 const FS: usize = 0x200;
 const FILES: usize = 0x400;
 const SIGHAND: usize = 0x800;
+const PIDFD: usize = 0x1000;
 const VFORK_FLAG: usize = 0x4000;
 const PARENT: usize = 0x8000;
 const THREAD: usize = 0x10000;
@@ -18,6 +19,7 @@ const ALLOWED: usize = VM
     | FS
     | FILES
     | SIGHAND
+    | PIDFD
     | VFORK_FLAG
     | PARENT
     | THREAD
@@ -34,6 +36,7 @@ struct Clone {
     flags: usize,
     signal: usize,
     stack: usize,
+    pidfd: usize,
     parent_tid: usize,
     child_tid: usize,
     tls: usize,
@@ -93,6 +96,7 @@ impl Kernel<'_> {
                 flags: a & !255,
                 signal: a & 255,
                 stack: b,
+                pidfd: c,
                 parent_tid: c,
                 child_tid: d,
                 tls: e,
@@ -130,6 +134,7 @@ impl Kernel<'_> {
                     flags,
                     signal,
                     stack,
+                    pidfd: w(1),
                     parent_tid: w(3),
                     child_tid: w(2),
                     tls: w(7),
@@ -145,6 +150,7 @@ impl Kernel<'_> {
             flags,
             signal,
             stack,
+            pidfd,
             parent_tid,
             child_tid,
             tls,
@@ -153,6 +159,8 @@ impl Kernel<'_> {
         let thread = flags & THREAD != 0;
         if signal > 64
             || flags & !ALLOWED != 0
+            || flags & PIDFD != 0
+                && (flags & DETACHED != 0 || flags & PARENT_SETTID != 0 && parent_tid == pidfd)
             || flags & SIGHAND != 0 && !shared
             || thread && flags & SIGHAND == 0
             || flags & PARENT != 0 && self.tasks[self.current].tgid == 1
@@ -183,6 +191,11 @@ impl Kernel<'_> {
             .checked_add(1)
             .filter(|n| *n <= i32::MAX as usize)
             .ok_or(EAGAIN)?;
+        let reserved = if flags & PIDFD != 0 {
+            Some(self.reserve_pidfd(pidfd)?)
+        } else {
+            None
+        };
         let parent = &mut self.tasks[self.current];
         if stack != 0 {
             parent.space.check_write(&mut self.mem, stack - 1, 1)?;
@@ -205,6 +218,9 @@ impl Kernel<'_> {
             }
             if flags & PARENT_SETTID != 0 {
                 parent.space.write(&mut self.mem, parent_tid, &tid)?;
+            }
+            if let Some(p) = &reserved {
+                p.write(parent, &mut self.mem)?;
             }
             self.files.fork_view(parent.files_id, flags & FILES != 0)
         })();
@@ -247,7 +263,9 @@ impl Kernel<'_> {
             },
             exe_name: parent.exe_name,
             id: parent.id,
+            nondumpable: parent.nondumpable,
             cpu: crate::debug::Cpu {
+                rseq: parent.cpu.rseq.fork(shared),
                 fs_base: if flags & SETTLS != 0 {
                     tls
                 } else {
@@ -296,6 +314,9 @@ impl Kernel<'_> {
             parent.state = State::Vfork(pid);
         }
         self.tasks[slot] = child;
+        if let Some(p) = reserved {
+            p.install(self, pid, thread);
+        }
         Ok(pid)
     }
     pub(super) fn release_vfork(&mut self, pid: usize) {

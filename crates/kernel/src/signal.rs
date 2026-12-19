@@ -465,6 +465,10 @@ impl Kernel<'_> {
         }
     }
     pub fn deliver(&mut self, i: usize) -> Result<()> {
+        let switched = self.tasks[i].cpu.rseq.preempted;
+        if switched {
+            self.resume_sequence(i)?;
+        }
         // A newly cloned thread may join a group that already has signals.
         if self.tasks[i].pid != self.tasks[i].tgid {
             let leader = self.group_leader(i);
@@ -489,7 +493,11 @@ impl Kernel<'_> {
             return self.terminate_group(i, sig as i32);
         }
         let handlers = t.sighand_id;
-        t.handler(&mut self.mem, sig, action, info)?;
+        // Save the abort IP in ucontext before entering a handler.
+        if !switched {
+            self.resume_sequence(i)?;
+        }
+        self.tasks[i].handler(&mut self.mem, sig, action, info)?;
         if action.flags & RESETHAND != 0 {
             for other in &mut self.tasks {
                 if other.sighand_id == handlers && other.state != State::Free {

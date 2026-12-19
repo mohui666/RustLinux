@@ -138,7 +138,33 @@ fn locks() -> Result<()> {
     check!(wait(pid, 0)? == (pid, 0));
     unmap(p, 2 * PAGE)
 }
+fn stack_growth() -> Result<()> {
+    let mut old = [0u64; 2];
+    cvt(syscall(GETRLIMIT, 3, old.as_mut_ptr() as usize, 0))?;
+    check!(old[0] >= 2 << 20);
+    let page = USER_END - (2 << 20);
+    check!(resident(page)? == 0);
+    let pid = fork()?;
+    if pid == 0 {
+        let restricted = [1u64 << 20, old[1]];
+        let ok = syscall(SETRLIMIT, 3, restricted.as_ptr() as usize, 0) == 0
+            && syscall(GETRLIMIT, 3, page, 0) == EFAULT
+            && syscall(SETRLIMIT, 3, old.as_ptr() as usize, 0) == 0
+            && syscall(GETRLIMIT, 3, page, 0) == 0
+            && resident(page) == Ok(1);
+        exit(usize::from(!ok));
+    }
+    check!(wait(pid, 0)? == (pid, 0) && resident(page)? == 0);
+    let pid = fork()?;
+    if pid == 0 {
+        store(page, 41);
+        exit(usize::from(load(page) != 41));
+    }
+    check!(wait(pid, 0)? == (pid, 0) && resident(page)? == 0);
+    Ok(())
+}
 pub fn run() -> Result<()> {
+    stack_growth()?;
     anon()?;
     move_pages()?;
     file_pages()?;

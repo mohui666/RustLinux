@@ -101,7 +101,9 @@ impl Guest {
             output,
             log,
         };
-        let banner = g.until(PROMPT)?;
+        // Firmware and disk discovery can take longer under host load.
+        // Keep the shorter timeout for each command after the first prompt.
+        let banner = g.until_with_timeout(PROMPT, Duration::from_secs(45))?;
         ensure!(
             banner.contains("root: ext2 on vda | init: /bin/sh (pid 1, ring 3)"),
             "missing init",
@@ -109,7 +111,10 @@ impl Guest {
         Ok(g)
     }
     fn until(&mut self, suffix: &str) -> io::Result<String> {
-        let deadline = Instant::now() + TIMEOUT;
+        self.until_with_timeout(suffix, TIMEOUT)
+    }
+    fn until_with_timeout(&mut self, suffix: &str, timeout: Duration) -> io::Result<String> {
+        let deadline = Instant::now() + timeout;
         let mut text = Vec::new();
         while !text.ends_with(suffix.as_bytes()) {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -320,9 +325,15 @@ fn coverage() -> io::Result<()> {
 }
 #[path = "smoke/alpine.rs"]
 mod alpine;
-fn prepare_test_disk(probe: bool, fixtures: &alpine::Fixtures) -> io::Result<()> {
+#[path = "smoke/glibc.rs"]
+mod glibc;
+fn prepare_test_disk(
+    probe: bool,
+    fixtures: &alpine::Fixtures,
+    gnu: Option<&std::path::Path>,
+) -> io::Result<()> {
     use shared::fs::{FILE, Fs, ROOT};
-    if !probe && fixtures.is_empty() {
+    if !probe && fixtures.is_empty() && gnu.is_none() {
         fs::copy(out("root.img"), out("test-root.img"))?;
         return Ok(());
     }
@@ -330,6 +341,14 @@ fn prepare_test_disk(probe: bool, fixtures: &alpine::Fixtures) -> io::Result<()>
     let disk_error =
         |errno| io::Error::other(format!("test program installation failed ({errno})"));
     let mut volume = Fs::mount(&mut disk).map_err(disk_error)?;
+    if gnu.is_some() {
+        for dir in ["/lib64", "/lib/x86_64-linux-gnu", "/usr", "/usr/bin"] {
+            match volume.create(ROOT, dir, shared::fs::DIR | 0o755) {
+                Ok(_) | Err(shared::abi::EEXIST) => {}
+                Err(e) => return Err(disk_error(e)),
+            }
+        }
+    }
     let mut insert = |path: &str, bytes: Vec<u8>| -> io::Result<()> {
         let ino = volume
             .create(ROOT, path, FILE | 0o755)
@@ -347,13 +366,17 @@ fn prepare_test_disk(probe: bool, fixtures: &alpine::Fixtures) -> io::Result<()>
             insert(&format!("/bin/{name}"), bytes)?;
         }
     }
-    fixtures.install(insert)?;
+    fixtures.install(&mut insert)?;
+    if let Some(path) = gnu {
+        glibc::install(path, insert)?;
+    }
     fs::write(out("test-root.img"), disk)
 }
 fn main() -> io::Result<()> {
     let probe = std::env::args().any(|s| s == "--linux-probe");
     let fixtures = alpine::Fixtures::from_env();
-    prepare_test_disk(probe, &fixtures)?;
+    let gnu = std::env::var_os("RUSTLINUX_GLIBC").map(std::path::PathBuf::from);
+    prepare_test_disk(probe, &fixtures, gnu.as_deref())?;
     let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
         .local_addr()?
         .port();
@@ -373,6 +396,9 @@ fn main() -> io::Result<()> {
         println!("ok: unmodified Linux Rust std programs (ET_EXEC, static PIE)");
     }
     fixtures.check(&mut g)?;
+    if gnu.is_some() {
+        glibc::check(&mut g)?;
+    }
     g.verify_output(
         "check",
         concat!(
@@ -426,6 +452,8 @@ fn main() -> io::Result<()> {
             "ok  filesystem IDs / capabilities\n",
             "ok  POSIX message queues\n",
             "ok  ext2 allocation / holes / zero ranges\n",
+            "ok  rseq / memory barriers\n",
+            "ok  pidfd / poll / wait / signal\n",
             "ok  native TLS / clocks / vector IO / descriptor flags\n"
         ),
     )?;
