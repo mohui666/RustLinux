@@ -31,29 +31,67 @@ struct Interval {
     next: usize,
     repeat: usize,
 }
-impl Task {
-    fn clocks(&self, now: usize) -> [usize; 3] {
-        [now, self.ticks, self.ticks + self.system_ticks]
+
+impl Kernel<'_> {
+    fn interval_clocks(&self, leader: usize) -> [usize; 3] {
+        let [user, system, ..] = self.group_times(leader);
+        [self.ticks, user, user.saturating_add(system)]
     }
-    pub fn timers(&mut self, now: usize) {
-        for (i, clock) in self.clocks(now).into_iter().enumerate() {
-            let timer = &mut self.signals.timers[i];
-            if timer.next != 0 && timer.next <= clock {
+    /// POSIX interval timers belong to the process. Count user time and
+    /// profiling time across all its threads, once per scheduler tick.
+    pub fn process_timers(&mut self) {
+        for leader in 0..self.tasks.len() {
+            let task = &self.tasks[leader];
+            if task.state == State::Free
+                || task.tgid != task.pid
+                || !task.signals.timers.iter().any(|timer| timer.next != 0)
+            {
+                continue;
+            }
+            for (i, clock) in self.interval_clocks(leader).into_iter().enumerate() {
+                let timer = &mut self.tasks[leader].signals.timers[i];
+                if timer.next == 0 || timer.next > clock {
+                    continue;
+                }
                 timer.next = if timer.repeat == 0 {
                     0
                 } else {
-                    clock.saturating_add(timer.repeat)
+                    let elapsed = clock - timer.next;
+                    // Preserve the original phase after a delayed tick.
+                    clock.saturating_add(timer.repeat - elapsed % timer.repeat)
                 };
-                self.post([14, 26, 27][i]);
+                let info = Info {
+                    code: 128,
+                    ..Info::default()
+                };
+                if self.post_process(leader, [14, 26, 27][i], info).is_err() {
+                    // No live member remains in this thread group.
+                    self.tasks[leader].signals.timers = [Interval::default(); 3];
+                    break;
+                }
             }
         }
     }
-}
-impl Kernel<'_> {
+    fn alarm(&mut self, seconds: usize) -> usize {
+        let leader = self.group_leader(self.current);
+        let timer = &mut self.tasks[leader].signals.timers[0];
+        let left = timer.next.saturating_sub(self.ticks);
+        let seconds = seconds as u32 as usize;
+        *timer = Interval {
+            next: if seconds == 0 {
+                0
+            } else {
+                self.ticks.saturating_add(seconds * HZ)
+            },
+            repeat: 0,
+        };
+        left / HZ + usize::from((left > 0 && left < HZ) || left % HZ >= HZ.div_ceil(2))
+    }
     pub fn interval(&mut self, op: usize, index: usize, arg: usize, prev: usize) -> Result<usize> {
+        let leader = self.group_leader(self.current);
+        let now = *self.interval_clocks(leader).get(index).ok_or(EINVAL)?;
+        let timer = self.tasks[leader].signals.timers[index];
         let t = &mut self.tasks[self.current];
-        let now = *t.clocks(self.ticks).get(index).ok_or(EINVAL)?;
-        let timer = &mut t.signals.timers[index];
         let output = if op == GETITIMER {
             if arg == 0 {
                 return Err(EFAULT);
@@ -71,6 +109,8 @@ impl Kernel<'_> {
             let delay = timeout(words[1], 1_000_000)?;
             if delay != 0 {
                 entry.next = now.saturating_add(delay);
+            } else {
+                entry.repeat = 0;
             }
         }
         if output != 0 {
@@ -78,7 +118,7 @@ impl Kernel<'_> {
             t.space.write(&mut self.mem, output, &old)?;
         }
         if op == SETITIMER {
-            *timer = entry;
+            self.tasks[leader].signals.timers[index] = entry;
         }
         Ok(0)
     }
@@ -139,6 +179,7 @@ impl Action {
 pub struct Signals {
     actions: [Action; 64],
     pub mask: u64,
+    pub(crate) continued: bool,
     pending: Pending,
     // Process-directed payloads live on the group leader. A cached bitset
     // allows each thread to test its own mask inside blocking syscalls.
@@ -154,6 +195,7 @@ impl Default for Signals {
         Self {
             actions: [Action::default(); 64],
             mask: 0,
+            continued: false,
             pending: Pending::default(),
             process: Pending::default(),
             shared_bits: 0,
@@ -176,6 +218,10 @@ impl Signals {
             }
         }
         [self.pending.bits, self.mask, ignored, caught]
+    }
+    pub fn auto_reap(&self) -> bool {
+        let child = self.actions[CHILD - 1];
+        child.handler == 1 || child.flags & 2 != 0
     }
     pub fn shared_pending(&self) -> u64 {
         self.shared_bits
@@ -255,24 +301,35 @@ impl Task {
     }
 }
 impl Kernel<'_> {
+    /// Exec replaces the caller's signal dispositions. If the caller
+    /// owns a table shared with a separate process, re-key those sharers
+    /// first so a subsequent sigaction cannot cross the exec boundary.
+    pub fn detach_actions(&mut self, i: usize) {
+        let task = &self.tasks[i];
+        let (old, id) = (task.sighand_id, task.pid);
+        if old == id
+            && let Some(new_id) = self
+                .tasks
+                .iter()
+                .find(|t| t.state != State::Free && t.pid != id && t.sighand_id == old)
+                .map(|t| t.pid)
+        {
+            for t in self
+                .tasks
+                .iter_mut()
+                .filter(|t| t.state != State::Free && t.sighand_id == old)
+            {
+                t.sighand_id = new_id;
+            }
+        }
+        self.tasks[i].sighand_id = id;
+    }
     pub fn signals(&mut self, op: usize, a: usize, b: usize, c: usize, d: usize) -> Result<usize> {
         let i = self.current;
         let t = &mut self.tasks[i];
         let s = &mut t.signals;
         match op {
-            ALARM => {
-                let left = s.timers[0].next.saturating_sub(self.ticks).div_ceil(HZ);
-                let seconds = a as u32 as usize;
-                s.timers[0] = Interval {
-                    next: if seconds == 0 {
-                        0
-                    } else {
-                        self.ticks.saturating_add(seconds * HZ)
-                    },
-                    repeat: 0,
-                };
-                Ok(left)
-            }
+            ALARM => Ok(self.alarm(a)),
             SIGPROCMASK => {
                 if d != 8 {
                     return Err(EINVAL);
@@ -333,9 +390,9 @@ impl Kernel<'_> {
                     t.space.write(&mut self.mem, c, &old.bytes())?;
                 }
                 if let Some(action) = action {
-                    let group = t.tgid;
+                    let handlers = t.sighand_id;
                     for other in &mut self.tasks {
-                        if other.tgid == group && other.state != State::Free {
+                        if other.sighand_id == handlers && other.state != State::Free {
                             other.signals.actions[a - 1] = action;
                             if action.ignored(a) {
                                 other.signals.pending.clear(a);
@@ -412,26 +469,16 @@ impl Kernel<'_> {
         }
         if action.handler == 0 || trace_stop {
             if trace_stop || (19..=22).contains(&sig) {
-                t.state = State::Stopped(sig);
-                let (parent, pid, uid) = (t.ppid, t.pid, t.id.uid);
-                self.release_screen(i);
-                if let Some(p) = self.tasks.iter_mut().find(|p| p.pid == parent) {
-                    if p.signals.actions[CHILD - 1].flags & 1 == 0 {
-                        p.post_child(pid, uid, if trace_stop { 4 } else { 5 }, sig);
-                    }
-                    if matches!(p.state, State::Wait(_)) {
-                        p.state = State::Ready;
-                    }
-                }
+                self.stop_task(i, sig, trace_stop);
                 return Ok(());
             }
             return self.terminate_group(i, sig as i32);
         }
-        let group = t.tgid;
+        let handlers = t.sighand_id;
         t.handler(&mut self.mem, sig, action, info)?;
         if action.flags & RESETHAND != 0 {
             for other in &mut self.tasks {
-                if other.tgid == group && other.state != State::Free {
+                if other.sighand_id == handlers && other.state != State::Free {
                     other.signals.actions[sig - 1] = Action::default();
                 }
             }

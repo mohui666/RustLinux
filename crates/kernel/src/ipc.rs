@@ -344,11 +344,11 @@ impl Kernel<'_> {
             let entries = &mut self.ipc.undo;
             let index = entries
                 .iter()
-                .position(|u| u.pid == t.pid && u.set == id)
+                .position(|u| u.pid == t.undo_id && u.set == id)
                 .or_else(|| entries.iter().position(|u| u.pid == 0))
                 .ok_or(ENOSPC)?;
             let mut adj = entries[index];
-            adj.pid = t.pid;
+            adj.pid = t.undo_id;
             adj.set = id;
             for (val, delta) in adj.values.iter_mut().zip(undo) {
                 *val += delta;

@@ -97,6 +97,8 @@ impl Memory {
 pub struct Space {
     root: usize,
     pub cmdline: (usize, usize),
+    pub environ: (usize, usize),
+    pub auxv: (usize, usize),
     pub image: maps::Image,
     pub interp: u16,
     pub interp_name: crate::vfs::Name,

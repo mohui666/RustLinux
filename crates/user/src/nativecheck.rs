@@ -53,7 +53,41 @@ fn clocks() -> Result<()> {
     check(syscall(NANOSLEEP, bad.as_ptr() as usize, 0, 0) == EINVAL)
 }
 
+#[unsafe(naked)]
+extern "C" fn vfork_exit(word: *mut u32) -> isize {
+    // SAFETY: both return paths stay inside the asm block. The child
+    // only stores to the supplied shared word and exits without a stack.
+    core::arch::naked_asm!(
+        "mov eax,{vf}", "syscall", "test rax,rax", "jnz 2f",
+        "mov dword ptr [rdi],42","mov eax,{exit}","mov edi,19","syscall","ud2",
+        "2:","ret", vf=const VFORK,exit=const EXIT
+    )
+}
+fn process_creation() -> Result<()> {
+    let mut value = 0u32;
+    let pid = cvt(vfork_exit(&raw mut value))?;
+    check(value == 42 && wait(pid, 0)? == (pid, 19 << 8))?;
+    check(syscall(CLONE, 0x10000, 0, 0) == EINVAL && syscall(CLONE, 0x800, 0, 0) == EINVAL)?;
+    let mut args = [0usize; 12];
+    let ptr = args.as_mut_ptr() as usize;
+    let mut tid = 0u32;
+    args[0] = 0x100000 | 0x1000000;
+    args[2] = (&raw mut tid) as usize;
+    args[3] = args[2];
+    args[4] = 17;
+    args[11] = 1;
+    core::hint::black_box(&args);
+    check(syscall(CLONE3, ptr, 96, 0) == E2BIG && syscall(CLONE3, ptr, 63, 0) == EINVAL)?;
+    let child = cvt(syscall(CLONE3, ptr, 88, 0))?;
+    if child == 0 {
+        let my_tid = syscall(GETTID, 0, 0, 0);
+        exit(usize::from(tid as isize != my_tid || value != 42))
+    }
+    check(tid as usize == child && wait(child, 0)? == (child, 0))
+}
 pub fn run() -> Result<()> {
+    process_creation()?;
+
     tls()?;
     clocks()?;
     let mut pair = [0i32; 2];

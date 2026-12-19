@@ -19,8 +19,10 @@ fn tty(channel: usize) -> usize {
 impl Kernel<'_> {
     pub(super) fn task_text(&self, n: u16, out: &mut Text) -> fmt::Result {
         let task = &self.tasks[task_index(n)];
-        if part(n) == COMM {
-            return writeln!(out, "{}", comm(task));
+        match part(n) {
+            COMM => return writeln!(out, "{}", comm(task)),
+            LIMITS => return limits::render(task, out),
+            _ => {}
         }
         let pages = task.space.pages(&self.mem);
         let group = self
@@ -116,6 +118,7 @@ impl Kernel<'_> {
             out,
             "Threads:\t{threads}\nSigPnd:\t{pending:016x}\nShdPnd:\t{shared:016x}\nSigBlk:\t{blocked:016x}\nSigIgn:\t{ignored:016x}\nSigCgt:\t{caught:016x}"
         )?;
+        writeln!(out, "NoNewPrivs:\t{}", usize::from(t.no_new_privs))?;
         out.write_str("Cpus_allowed:\t00000001\nCpus_allowed_list:\t0\n")
     }
     fn task_stat(
@@ -173,6 +176,7 @@ impl Kernel<'_> {
         write!(out, " 0 0 0 {} 0 0 0 0 0 0", t.exit_signal)?;
         let (args, size) = if inspect { t.space.cmdline } else { (0, 0) };
         let heap = if inspect { t.space.heap } else { 0 };
+        let (env, len) = if inspect { t.space.environ } else { (0, 0) };
         let exit = match t.state {
             State::Zombie(status) if inspect => status,
             _ => 0,
@@ -180,8 +184,9 @@ impl Kernel<'_> {
         // 45..52: data, heap, arguments, environment and exit status.
         writeln!(
             out,
-            " {data} {data_end} {heap} {args} {} 0 0 {exit}",
-            args + size
+            " {data} {data_end} {heap} {args} {} {env} {} {exit}",
+            args + size,
+            env + len
         )
     }
 }

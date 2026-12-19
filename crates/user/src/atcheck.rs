@@ -66,7 +66,12 @@ fn listing(dir: usize) -> Result<()> {
     }
     check!(found == 3 && syscall(GETDENTS64, dir, addr, buf.len()) == 0);
     let proc = open("/proc/self", RDONLY | DIRECTORY)?;
-    check!(syscall(GETDENTS64, proc, addr, buf.len()) > 48);
+    check!(read(proc, &mut buf) == Err(EISDIR));
+    check!(syscall(GETDENTS, proc, addr, 23) == EINVAL);
+    check!(syscall(GETDENTS, proc, addr, 24) == 24 && &buf[18..20] == b".\0" && buf[23] == 4);
+    let ino = u64::from_le_bytes(buf[..8].try_into().map_err(|_| EIO)?);
+    check!(ino == metadata(proc, c"", AT_EMPTY_PATH)?.ino);
+    check!(syscall(GETDENTS64, proc, addr, buf.len()) > 48 && &buf[19..22] == b"..\0");
     close(proc)
 }
 
@@ -190,6 +195,87 @@ fn task_records(process: usize) -> Result<()> {
     close(thread)?;
     close(tasks)
 }
+fn startup_data(process: usize) -> Result<()> {
+    let mut data = [0u8; 2048];
+    let limits = snapshot(process, c"limits", &mut data)?;
+    check!(
+        limits.lines().count() == 17
+            && limits.contains("Soft Limit")
+            && limits.contains("Hard Limit")
+    );
+    let bounds = limits
+        .lines()
+        .find_map(|s| s.strip_prefix("Max open files"))
+        .ok_or(EIO)?;
+    check!(
+        bounds
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+            == Some(FD_COUNT)
+    );
+    let fd = open_at(process, c"auxv", RDONLY)?;
+    let first = read(fd, &mut data[..5])?;
+    let len = first + read(fd, &mut data[first..])?;
+    check!(first == 5 && len >= 16 && len.is_multiple_of(16) && data[len - 16..len] == [0; 16]);
+    check!(read(fd, &mut data[..1])? == 0);
+    close(fd)?;
+    let mut found = 0;
+    for pair in data[..len].as_chunks::<16>().0 {
+        let words = pair.as_chunks::<8>().0;
+        let key = usize::from_le_bytes(words[0]);
+        let value = usize::from_le_bytes(words[1]);
+        match key {
+            6 if value == PAGE => found |= 1,
+            9 if (USER_BASE..USER_END).contains(&value) => found |= 2,
+            17 if value == HZ => found |= 4,
+            31 if (USER_BASE..USER_END).contains(&value) => found |= 8,
+            _ => {}
+        }
+    }
+    check!(found == 15);
+    // Re-exec this multicall binary via its procfs inode. A pipe captures
+    // both regions byte-for-byte, including their distinct NUL terminators.
+    let mut pair = [0i32; 2];
+    cvt(syscall(PIPE2, pair.as_mut_ptr() as usize, CLOEXEC, 0))?;
+    let [r, w] = pair.map(|fd| fd as usize);
+    let pid = fork()?;
+    if pid == 0 {
+        if syscall(DUP2, w, 1, 0) != 1 {
+            exit(120);
+        }
+        let args = [
+            p(c"cat"),
+            p(c"/proc/self/cmdline"),
+            p(c"/proc/self/environ"),
+            0,
+        ];
+        let env = [p(c"PROBE=procfs"), p(c"VALUE=second"), 0];
+        syscall(
+            EXECVE,
+            p(c"/proc/self/exe"),
+            args.as_ptr() as usize,
+            env.as_ptr() as usize,
+        );
+        exit(121);
+    }
+    close(w)?;
+    let mut size = 0;
+    while size < data.len() {
+        let chunk = read(r, &mut data[size..])?;
+        if chunk == 0 {
+            break;
+        }
+        size += chunk;
+    }
+    close(r)?;
+    check!(wait(pid, 0)?.1 == 0);
+    check!(
+        &data[..size]
+            == b"cat\0/proc/self/cmdline\0/proc/self/environ\0PROBE=procfs\0VALUE=second\0"
+    );
+    Ok(())
+}
 fn proc_files(dir: usize, file: usize, ino: u64) -> Result<()> {
     let mut path = [0; MAX_PATH];
     let addr = path.as_mut_ptr() as usize;
@@ -207,6 +293,7 @@ fn proc_files(dir: usize, file: usize, ino: u64) -> Result<()> {
     check!(how(AT_FDCWD, c"/proc/self", DIRECTORY, 4) == Err(ELOOP));
     let process = how(AT_FDCWD, c"/proc/self", DIRECTORY, 2)?;
     task_records(process)?;
+    startup_data(process)?;
     check!(target(process, c"root", &mut out)? == b"/");
     check!(target(process, c"cwd", &mut out)? == getcwd(&mut cwd)?.as_bytes());
     let link = open_at(process, c"exe", O_PATH | NOFOLLOW)?;
@@ -356,6 +443,10 @@ pub fn run() -> Result<()> {
             && &name[..7] == b"payload"
     );
     check!(metadata(link, c"", AT_EMPTY_PATH)?.mode & 0xf000 == 0xa000);
+    cvt(syscall(LCHOWN, p(c"/tmp/at-moved/soft"), 44, 46))?;
+    let owner = metadata(link, c"", AT_EMPTY_PATH)?;
+    check!(owner.uid == 44 && owner.gid == 46 && metadata(dir, c"soft", 0)?.uid == 0);
+    cvt(syscall(LCHOWN, p(c"/tmp/at-moved/soft"), 0, 0))?;
     close(link)?;
     at(FCHMODAT, dir, c"payload", 0o640, 0, 0)?;
     at(FCHOWNAT, dir, c"payload", 0, 0, 0)?;

@@ -297,6 +297,15 @@ pub fn run() -> Result<()> {
     print!("ok  signal frames / masks / limits\n");
     crate::eventcheck::run()?;
     print!("ok  poll / eventfd / epoll / timerfd\n");
+    crate::waitcheck::run()?;
+    print!("ok  wait status / waitid / child signals\n");
+    crate::threadsignal::run()?;
+    print!("ok  clone / shared sighand / directed signals / clear_tid\n");
+    crate::execatcheck::run()?;
+    print!("ok  execveat / script interpreter / descriptor exec\n");
+    crate::transfercheck::run()?;
+    print!("ok  sendfile / splice / tee / vmsplice / copy_file_range\n");
+    crate::prctlcheck::run()?;
     crate::nativecheck::run()?;
     print!("ok  native TLS / clocks / vector IO / descriptor flags\n");
     Ok(())

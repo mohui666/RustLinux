@@ -108,6 +108,9 @@ impl Task {
             self.post(sig);
             return;
         }
+        if self.signals.actions[CHILD - 1].handler == 1 {
+            return;
+        }
         // Exit codes use the wait-status high byte. A fatal signal lives
         // in the low seven bits and is delivered unshifted in si_status.
         let signal = status & 0x7f;
@@ -159,7 +162,8 @@ impl Task {
     fn job_control(&mut self, sig: usize) {
         if sig == 18 || sig == 9 {
             self.signals.pending.bits &= !STOP_MASK;
-            if matches!(self.state, State::Stopped(_)) {
+            if matches!(self.state, State::Stopped(_)) && (sig == 9 || !self.trace.attached) {
+                self.signals.continued = sig == 18;
                 self.state = State::Ready;
             }
         } else if (19..=22).contains(&sig) {
@@ -183,7 +187,12 @@ impl Task {
         Ok(())
     }
     fn wake_for_signal(&mut self, sig: usize) {
-        if matches!(self.state, State::Stopped(_)) {
+        // A parent parked in vfork must stay asleep until the caller
+        // releases the shared address space, even with a pending signal.
+        if !matches!(
+            self.state,
+            State::Ready | State::Io | State::Wait(_) | State::Sleep(_)
+        ) {
             return;
         }
         if self.signals.wait_mask() & bit(sig) != 0 {
@@ -209,6 +218,7 @@ impl Task {
                         | SENDMSG
                         | RECVMSG
                         | WAIT4
+                        | WAITID
                 );
             if !restart {
                 self.tty_wait = None;
@@ -262,7 +272,7 @@ impl Kernel<'_> {
 
     // A process signal remains on the shared queue until one eligible
     // thread accepts it. A waiter may start after all threads blocked it.
-    fn post_process(&mut self, leader: usize, sig: usize, info: Info) -> Result<()> {
+    pub(super) fn post_process(&mut self, leader: usize, sig: usize, info: Info) -> Result<()> {
         if sig == 0 {
             return Ok(());
         }
@@ -280,7 +290,12 @@ impl Kernel<'_> {
             if t.signals.wait_mask() & bit(sig) != 0 {
                 waiting.get_or_insert(idx);
             }
-            if t.signals.mask & bit(sig) == 0 && !matches!(t.state, State::Stopped(_)) {
+            if t.signals.mask & bit(sig) == 0
+                && matches!(
+                    t.state,
+                    State::Ready | State::Io | State::Wait(_) | State::Sleep(_)
+                )
+            {
                 available.get_or_insert(idx);
             }
         }
@@ -303,12 +318,49 @@ impl Kernel<'_> {
         Ok(())
     }
 
+    fn job_notification(&mut self, subject: usize, code: i32, sig: usize) {
+        let t = &self.tasks[subject];
+        let (ppid, pid, uid) = (t.ppid, t.pid, t.id.uid);
+        for p in self
+            .tasks
+            .iter_mut()
+            .filter(|p| p.tgid == ppid && p.state != State::Free)
+        {
+            if p.pid == ppid && p.signals.actions[CHILD - 1].flags & 1 == 0 {
+                p.post_child(pid, uid, code, sig);
+            }
+            if matches!(p.state, State::Wait(_)) {
+                p.state = State::Ready;
+            }
+        }
+    }
+    pub(super) fn stop_task(&mut self, i: usize, sig: usize, traced: bool) {
+        let subject = if traced { i } else { self.group_leader(i) };
+        let group = self.tasks[i].tgid;
+        for j in 0..self.tasks.len() {
+            let t = &mut self.tasks[j];
+            if (traced && j != i)
+                || t.tgid != group
+                || matches!(t.state, State::Free | State::Zombie(_) | State::Vfork(_))
+            {
+                continue;
+            }
+            t.signals.continued = false;
+            t.state = State::Stopped(if j == subject { sig } else { 0 });
+            self.release_screen(j);
+        }
+        self.job_notification(subject, if traced { 4 } else { 5 }, sig);
+    }
+
     fn group_job_control(&mut self, i: usize, sig: usize) {
         if !matches!(sig, 9 | 18..=22) {
             return;
         }
         let leader = self.group_leader(i);
         let tgid = self.tasks[i].tgid;
+        let resumed = sig == 18
+            && matches!(self.tasks[leader].state, State::Stopped(_))
+            && !self.tasks[leader].trace.attached;
         let process = &mut self.tasks[leader].signals.process;
         if sig == 9 || sig == 18 {
             process.bits &= !STOP_MASK;
@@ -323,6 +375,9 @@ impl Kernel<'_> {
         {
             t.signals.shared_bits = bits;
             t.job_control(sig);
+        }
+        if resumed {
+            self.job_notification(leader, 6, 18);
         }
     }
     pub(super) fn send_signal(&mut self, op: usize, [a, b, c, d]: [usize; 4]) -> Result<usize> {

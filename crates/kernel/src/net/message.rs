@@ -291,3 +291,31 @@ impl Kernel<'_> {
         })
     }
 }
+
+// Kernel-buffer transfers never expose an address in the user ABI. Restrict
+// them to streams so a short pipe write cannot discard a datagram suffix.
+impl Network {
+    pub(crate) fn stream_read(
+        &mut self,
+        socket: Socket,
+        out: &mut [u8],
+        consume: bool,
+    ) -> Result<usize> {
+        if self.kind(socket)? != STREAM {
+            return Err(EOPNOTSUPP);
+        }
+        let mode = if consume {
+            Receive::Consume
+        } else {
+            Receive::Peek
+        };
+        self.receive(socket, out, mode).map(|(n, _)| n)
+    }
+
+    pub(crate) fn stream_write(&mut self, socket: Socket, data: &[u8]) -> Result<usize> {
+        if self.kind(socket)? != STREAM {
+            return Err(EOPNOTSUPP);
+        }
+        self.send(socket, None, data)
+    }
+}

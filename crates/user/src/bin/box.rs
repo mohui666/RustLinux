@@ -504,13 +504,23 @@ fn check() -> Result<()> {
 mod atcheck;
 #[path = "../eventcheck.rs"]
 mod eventcheck;
+#[path = "../execatcheck.rs"]
+mod execatcheck;
 #[path = "../kernelcheck.rs"]
 mod kernelcheck;
 #[path = "../nativecheck.rs"]
 mod nativecheck;
 #[path = "../network.rs"]
 mod network;
+#[path = "../prctlcheck.rs"]
+mod prctlcheck;
 #[path = "../signalcheck.rs"]
 mod signalcheck;
+#[path = "../threadsignal.rs"]
+mod threadsignal;
+#[path = "../transfercheck.rs"]
+mod transfercheck;
 #[path = "../verify.rs"]
 mod verify;
+#[path = "../waitcheck.rs"]
+mod waitcheck;

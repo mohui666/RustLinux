@@ -20,8 +20,8 @@ RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进�
 
 [回归程序](../crates/tools/src/bin/smoke.rs) 合并三次启动的结果，核对 `NATIVE_CALLS` 里的每个调用号是否成功执行或取得规定的中断结果。它只统计走过的路径。信号、资源限制、调试接口、文件系统和进程模型仍有语义差异。以下各节记录实际能力和限制。
 
-- [进程表](../crates/kernel/src/process.rs) 允许 64 个槽位，每进程最多 32 个描述符。支持抢占调度、fork、exec、wait、进程组、前台作业、clone 和退出回收。
-- [信号](../crates/kernel/src/signal.rs) 使用 64 位掩码、进程和线程待处理队列、备用栈及原生信号帧，保存通用与浮点寄存器。[调试接口](../crates/kernel/src/debug.rs) 面向受控子进程，并处理长模式下的权限和描述符操作。
+- [进程表](../crates/kernel/src/process.rs) 允许 64 个槽位，每进程最多 32 个描述符。支持抢占调度、进程组和前台作业。fork、vfork、clone 和 clone3 共用[任务创建逻辑](../crates/kernel/src/process/spawn.rs)。每个线程独立保存栈、TLS、寄存器和信号掩码，按标志共享地址空间、文件描述符表、工作目录、信号处理方式及信号量撤销记录。vfork 调用者等到子进程成功执行新程序或退出后才返回。最后一个线程退出时才产生进程退出事件，[wait4 和 waitid](../crates/kernel/src/process/wait.rs) 共用状态记录。
+- [信号](../crates/kernel/src/signal.rs) 使用 64 位掩码、进程和线程待处理队列、备用栈及原生信号帧，保存通用与浮点寄存器。进程定时器按线程组累计，定向投递仍使用线程 ID。[调试接口](../crates/kernel/src/debug.rs) 面向受控子进程，并处理长模式下的权限和描述符操作。
 - [System V IPC](../crates/kernel/src/ipc.rs) 通过独立系统调用提供信号量组、消息队列和共享内存。标识符含代次，进程退出时处理 SEM_UNDO。消息类型与共享内存地址使用完整的 64 位。控制块按原生 x86-64 布局传递，未实现全部控制命令与命名空间。
 - [模块](../crates/kernel/src/modules.rs) 为可信的客体管理员提供四个 16 KiB 模块槽和原生入口，支持创建、初始化、符号查询及卸载。模块运行在内核权限，只用于可信代码的实验。
 
@@ -31,9 +31,9 @@ RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进�
 
 [ext2 读写器](../crates/shared/src/fs.rs) 与镜像制作工具共享表示，采用[单块组布局](https://www.nongnu.org/ext2-doc/ext2.html)。根盘为 128 MiB，块长 4 KiB，共 4096 个 inode。启动时读取块位图以及已分配的块。写入时用脏位图跟踪变化，刷盘只提交改过的块。目录项用变长记录，文件支持直接块、一级和二级间接块、稀疏区间、截断、硬链接及符号链接。名称最多 255 字节，系统路径缓冲区为 512 字节。仅挂载受支持的几何布局。没有日志恢复和多块组支持。
 
-[按目录描述符访问文件](../crates/kernel/src/io/at.rs)的路径遍历支持 openat2 解析限制、符号链接、挂载点和根目录边界。文件信息可用 statx 或 fstat 读取。事件等待使用 [poll、epoll、eventfd 和 timerfd](../crates/kernel/src/io/events.rs)。
+[按目录描述符访问文件](../crates/kernel/src/io/at.rs)的路径遍历支持 openat2 解析限制、符号链接、挂载点和根目录边界。文件信息可用 statx 或 fstat 读取。execveat 支持相对目录和空路径执行。sendfile、splice、tee、vmsplice 与 copy_file_range 通过[内核缓冲区](../crates/kernel/src/io/transfer.rs)传递数据。事件等待使用 [poll、epoll、eventfd 和 timerfd](../crates/kernel/src/io/events.rs)。
 
-[procfs](../crates/kernel/src/procfs.rs) 按读取时状态生成只读内容，提供 task、fd、fdinfo、maps、cmdline、exe、cwd 和 root 等条目。用 `cat /proc/self/status` 查看调用者，用 `cat /proc/meminfo` 观察内存或交换，用 `ls /proc/net` 查找网络表。
+[procfs](../crates/kernel/src/procfs.rs) 按读取时状态生成只读内容，提供 task、fd、fdinfo、maps、cmdline、environ、auxv、limits、exe、cwd 和 root 等条目。用 `cat /proc/self/status` 查看调用者，用 `cat /proc/meminfo` 观察内存或交换，用 `ls /proc/net` 查找网络表。
 
 ## 网络数据路径
 

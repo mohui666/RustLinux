@@ -44,6 +44,7 @@ native_calls! {
     ALARM = 37,
     SETITIMER = 38,
     GETPID = 39,
+    SENDFILE = 40,
     SOCKET = 41,
     CONNECT = 42,
     ACCEPT = 43,
@@ -61,6 +62,7 @@ native_calls! {
     GETSOCKOPT = 55,
     CLONE = 56,
     FORK = 57,
+    VFORK = 58,
     EXECVE = 59,
     EXIT = 60,
     WAIT4 = 61,
@@ -79,6 +81,7 @@ native_calls! {
     FDATASYNC = 75,
     TRUNCATE = 76,
     FTRUNCATE = 77,
+    GETDENTS = 78,
     GETCWD = 79,
     CHDIR = 80,
     FCHDIR = 81,
@@ -94,6 +97,7 @@ native_calls! {
     FCHMOD = 91,
     CHOWN = 92,
     FCHOWN = 93,
+    LCHOWN = 94,
     UMASK = 95,
     GETTIMEOFDAY = 96,
     GETRLIMIT = 97,
@@ -135,6 +139,7 @@ native_calls! {
     SETPRIORITY = 141,
     VHANGUP = 153,
     MODIFY_LDT = 154,
+    PRCTL = 157,
     ARCH_PRCTL = 158,
     ADJTIMEX = 159,
     SETRLIMIT = 160,
@@ -165,6 +170,7 @@ native_calls! {
     EPOLL_WAIT = 232,
     EPOLL_CTL = 233,
     TGKILL = 234,
+    WAITID = 247,
     OPENAT = 257,
     MKDIRAT = 258,
     MKNODAT = 259,
@@ -179,6 +185,9 @@ native_calls! {
     FACCESSAT = 269,
     PSELECT6 = 270,
     PPOLL = 271,
+    SPLICE = 275,
+    TEE = 276,
+    VMSPLICE = 278,
     UTIMENSAT = 280,
     EPOLL_PWAIT = 281,
     TIMERFD_CREATE = 283,
@@ -197,7 +206,10 @@ native_calls! {
     GETCPU = 309,
     RENAMEAT2 = 316,
     GETRANDOM = 318,
+    EXECVEAT = 322,
+    COPY_FILE_RANGE = 326,
     STATX = 332,
+    CLONE3 = 435,
     OPENAT2 = 437,
     FACCESSAT2 = 439,
     EPOLL_PWAIT2 = 441,
@@ -284,6 +296,7 @@ pub const EIDRM: isize = -43;
 pub const EPIPE: isize = -32;
 pub const ENAMETOOLONG: isize = -36;
 pub const ENOSYS: isize = -38;
+pub const ENODATA: isize = -61;
 pub const ELIBBAD: isize = -80;
 pub const ENOTEMPTY: isize = -39;
 

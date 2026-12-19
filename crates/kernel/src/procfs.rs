@@ -1,5 +1,6 @@
 //! Read-only process, memory, and network information. No snapshots go to
 //! the disk. An open descriptor pins the PID it observed, not just its slot.
+mod limits;
 mod status;
 mod tasks;
 use crate::{
@@ -76,7 +77,7 @@ fn label(t: &Task) -> &str {
 }
 fn directory_entry(out: &mut [u8; 4096], at: &mut usize, ino: u16, name: &[u8]) -> Result<()> {
     let dst = out.get_mut(*at..*at + ENTRY).ok_or(EIO)?;
-    dst[..2].copy_from_slice(&(ino & 0x1fff).to_le_bytes());
+    dst[..2].copy_from_slice(&ino.to_le_bytes());
     if name.len() > ENTRY - 2 {
         return Err(ENAMETOOLONG);
     }
@@ -183,7 +184,13 @@ impl Kernel<'_> {
         }
         .map_err(|_| EIO)
     }
-    fn proc_dir(&self, n: u16, out: &mut [u8; 4096]) -> Result<usize> {
+    pub fn proc_dir(&self, n: u16, pid: usize, out: &mut [u8; 4096]) -> Result<usize> {
+        if self.proc_id(n)? != pid {
+            return Err(ENOENT);
+        }
+        if !is_dir(n) {
+            return Err(ENOTDIR);
+        }
         let mut pos = 0;
         directory_entry(out, &mut pos, n, b".")?;
         directory_entry(out, &mut pos, self.proc_step(n, "..")?, b"..")?;
@@ -233,20 +240,17 @@ impl Kernel<'_> {
         if self.proc_id(node)? != pid {
             return Err(ENOENT);
         }
+        if is_dir(node) {
+            return Err(EISDIR);
+        }
         if node >= PROCESS
             && let Some(count) = self.proc_data(node, offset, dst)?
         {
             return Ok(count);
         }
-        let mut raw = [0u8; 4096];
         let mut text = Text::new();
-        let bytes = if is_dir(node) {
-            let n = self.proc_dir(node, &mut raw)?;
-            &raw[..n]
-        } else {
-            self.proc_text(node, &mut text).map_err(|_| EIO)?;
-            text.as_bytes()
-        };
+        self.proc_text(node, &mut text).map_err(|_| EIO)?;
+        let bytes = text.as_bytes();
         let rest = bytes.get(offset..).unwrap_or_default();
         let n = dst.len().min(rest.len());
         dst[..n].copy_from_slice(&rest[..n]);

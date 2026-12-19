@@ -5,16 +5,20 @@ use crate::vfs::Name;
 
 pub(super) const TASK: &[&str] = &[
     "stat", "status", "cmdline", "statm", "exe", "cwd", "root", "maps", "fd", "fdinfo", "comm",
-    "task",
+    "limits", "auxv", "environ", "task",
 ];
 pub(super) const FD_DIR: u16 = 9;
 pub(super) const INFO_DIR: u16 = 10;
 pub(super) const COMM: u16 = 11;
-pub(super) const TASK_DIR: u16 = 12;
+pub(super) const LIMITS: u16 = 12;
+const AUXV: u16 = 13;
+const ENVIRON: u16 = 14;
+pub(super) const TASK_DIR: u16 = 15;
 const FD_LINK: u16 = 16;
 const FD_INFO: u16 = FD_LINK + FD_COUNT as u16;
 const THREAD: u16 = FD_INFO + FD_COUNT as u16;
 pub(super) const PID_STEP: u16 = THREAD + 16;
+const _: () = assert!(TASK.len() == TASK_DIR as usize && TASK_DIR < FD_LINK);
 const _: () = assert!(PROCESS as usize + crate::process::SLOTS * PID_STEP as usize <= 1 << 16);
 
 // The task/<tid> directory has its own inode and parent, and exposes
@@ -56,7 +60,7 @@ fn descriptor(n: u16, fd: usize) -> u16 {
 
 impl Kernel<'_> {
     pub(super) fn proc_access(&self, n: u16, target: &Task) -> Result<()> {
-        if matches!(part(n), 0..=2 | 4 | COMM | TASK_DIR) || self.inspect_task(target) {
+        if matches!(part(n), 0..=2 | 4 | COMM | LIMITS | TASK_DIR) || self.inspect_task(target) {
             return Ok(());
         }
         Err(EACCES)
@@ -76,7 +80,7 @@ impl Kernel<'_> {
     pub(super) fn proc_descriptor(&self, n: u16, part: &str) -> Result<u16> {
         self.proc_id(n)?;
         let fd = number(part)?;
-        if self.tasks[task_index(n)]
+        if self.files.views[self.tasks[task_index(n)].files_id]
             .fds
             .get(fd)
             .copied()
@@ -95,7 +99,7 @@ impl Kernel<'_> {
     ) -> Result<()> {
         self.proc_id(n)?;
         let task = &self.tasks[task_index(n)];
-        for (fd, entry) in task.fds.iter().enumerate() {
+        for (fd, entry) in self.files.views[task.files_id].fds.iter().enumerate() {
             if entry.is_some() {
                 let mut value = Text::new();
                 write!(value, "{fd}").map_err(|_| EIO)?;
@@ -173,9 +177,17 @@ impl Kernel<'_> {
         let i = task_index(node);
         let t = &self.tasks[i];
         let count = match part(node) {
-            3 | 8 if t.space.root() == 0 || matches!(t.state, State::Zombie(_)) => 0,
-            3 => {
-                let (base, size) = t.space.cmdline;
+            3 | 8 | AUXV | ENVIRON
+                if t.space.root() == 0 || matches!(t.state, State::Zombie(_)) =>
+            {
+                0
+            }
+            kind @ (3 | AUXV | ENVIRON) => {
+                let (base, size) = match kind {
+                    AUXV => t.space.auxv,
+                    ENVIRON => t.space.environ,
+                    _ => t.space.cmdline,
+                };
                 let count = dst.len().min(size.saturating_sub(offset));
                 if count != 0 {
                     t.space.read(base + offset, &mut dst[..count])?;

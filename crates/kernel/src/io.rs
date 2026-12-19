@@ -1,5 +1,8 @@
 mod at;
+mod descriptors;
 mod events;
+use descriptors::View;
+mod transfer;
 mod vector;
 use crate::{
     arch,
@@ -53,6 +56,7 @@ impl Pipe {
     };
 }
 pub struct Files {
+    pub views: [View; crate::process::SLOTS + 1],
     pub(crate) names: [crate::vfs::Name; FILES],
     table: [File; FILES],
     pipes: [Pipe; PIPES],
@@ -61,11 +65,14 @@ pub struct Files {
 impl Files {
     pub fn new() -> Self {
         let mut files = Self {
+            views: [View::default(); crate::process::SLOTS + 1],
             names: [crate::vfs::Name::EMPTY; FILES],
             table: [File::default(); FILES],
             pipes: [Pipe::EMPTY; PIPES],
             events: events::Events::new(),
         };
+        files.views[0].users = 1;
+        files.views[0].fds[..3].copy_from_slice(&[Some(0), Some(1), Some(1)]);
         files.table[0].refs = 1;
         files.table[1].refs = 2;
         files.table[1].flags = WRONLY;
@@ -95,13 +102,13 @@ impl Kernel<'_> {
         (self.tasks[self.current].limits[7][0] as usize).min(FD_COUNT)
     }
     fn free_fd(&self) -> Result<usize> {
-        self.tasks[self.current].fds[..self.fd_limit()]
+        self.files.views[self.tasks[self.current].files_id].fds[..self.fd_limit()]
             .iter()
             .position(Option::is_none)
             .ok_or(EMFILE)
     }
     fn file(&self, fd: usize) -> Result<usize> {
-        self.tasks[self.current]
+        self.files.views[self.tasks[self.current].files_id]
             .fds
             .get(fd)
             .copied()
@@ -185,19 +192,19 @@ impl Kernel<'_> {
             refs: 1,
             pos: 0,
         };
-        self.tasks[i].fds[fd] = Some(idx);
+        self.files.views[self.tasks[i].files_id].fds[fd] = Some(idx);
         if flags & CLOEXEC != 0 {
-            self.tasks[i].cloexec |= 1 << fd;
+            self.files.views[self.tasks[i].files_id].cloexec |= 1 << fd;
         }
         Ok(fd)
     }
     pub fn close(&mut self, i: usize, fd: usize) -> Result<usize> {
-        let idx = self.tasks[i]
+        let idx = self.files.views[self.tasks[i].files_id]
             .fds
             .get_mut(fd)
             .and_then(Option::take)
             .ok_or(EBADF)?;
-        self.tasks[i].cloexec &= !(1 << fd);
+        self.files.views[self.tasks[i].files_id].cloexec &= !(1 << fd);
         let file = &mut self.files.table[idx];
         file.refs -= 1;
         if file.refs == 0 {
@@ -231,7 +238,7 @@ impl Kernel<'_> {
             self.close(self.current, new)?;
         }
         self.files.retain(idx);
-        self.tasks[self.current].fds[new] = Some(idx);
+        self.files.views[self.tasks[self.current].files_id].fds[new] = Some(idx);
         Ok(new)
     }
     pub fn dup3(&mut self, old: usize, new: usize, flags: usize) -> Result<usize> {
@@ -240,7 +247,7 @@ impl Kernel<'_> {
         }
         let fd = self.duplicate(old, Some(new))?;
         if flags & CLOEXEC != 0 {
-            self.tasks[self.current].cloexec |= 1 << fd;
+            self.files.views[self.tasks[self.current].files_id].cloexec |= 1 << fd;
         }
         Ok(fd)
     }
@@ -254,7 +261,7 @@ impl Kernel<'_> {
             .iter()
             .position(|q| !q.reader && !q.writer)
             .ok_or(EMFILE)?;
-        if self.tasks[self.current].fds[..self.fd_limit()]
+        if self.files.views[self.tasks[self.current].files_id].fds[..self.fd_limit()]
             .iter()
             .filter(|fd| fd.is_none())
             .count()
@@ -277,7 +284,7 @@ impl Kernel<'_> {
                 refs: 1,
                 pos: 0,
             };
-            self.tasks[self.current].fds[fd] = Some(idx);
+            self.files.views[self.tasks[self.current].files_id].fds[fd] = Some(idx);
             self.set_descriptor_flags(fd, flags)?;
             result[i * 4..i * 4 + 4].copy_from_slice(&(fd as u32).to_le_bytes());
         }
@@ -291,8 +298,74 @@ impl Kernel<'_> {
             .write(&mut self.mem, addr, &result)?;
         Ok(0)
     }
-    pub fn read(&mut self, fd: usize, addr: usize, count: usize) -> Result<usize> {
+    // Scalar and in-kernel transfers share the mapped-page cache,
+    // file size limits, timestamps, and the tty job-control policy.
+    fn read_disk(&mut self, node: u16, pos: usize, out: &mut [u8]) -> Result<usize> {
+        if self.fs.is_dir(node)? {
+            return Err(EISDIR);
+        }
         let stamp = self.now() as u32;
+        self.mem.flush_pages(&mut self.fs, Some(node), stamp)?;
+        let size = self.fs.read(node, pos, out)?;
+        if self.fs.writable(node).is_ok() {
+            let mut meta = self.fs.meta(node)?;
+            meta.accessed = stamp;
+            self.fs.update(node, meta)?;
+        }
+        Ok(size)
+    }
+    fn write_disk(&mut self, node: u16, pos: usize, buf: &[u8]) -> Result<usize> {
+        let stamp = self.now() as u32;
+        self.mem.flush_pages(&mut self.fs, Some(node), stamp)?;
+        let task = &mut self.tasks[self.current];
+        let limit = task.limits[1][0] as usize;
+        if pos >= limit {
+            task.post(25);
+            return Err(EFBIG);
+        }
+        let size = self
+            .fs
+            .write(node, pos, &buf[..buf.len().min(limit - pos)])?;
+        self.mem.refresh(&self.fs, node)?;
+        let mut meta = self.fs.meta(node)?;
+        meta.changed = stamp;
+        meta.time = stamp;
+        self.fs.update(node, meta)?;
+        Ok(size)
+    }
+    fn write_tty(&mut self, channel: usize, flags: usize, buf: &[u8]) -> Result<usize> {
+        let task = &mut self.tasks[self.current];
+        let tty = &mut self.terminals[channel];
+        if task.has_tty && task.channel == channel && task.group != tty.pgrp && tty.tostop() {
+            return task.background(22, WRITE);
+        }
+        if channel >= 10 {
+            let peer = if channel < 14 {
+                channel + 4
+            } else {
+                channel - 4
+            };
+            let n = self.terminals[peer].feed(buf);
+            if n > 0 {
+                return Ok(n);
+            }
+            if flags & NONBLOCK != 0 {
+                return Err(EAGAIN);
+            }
+            task.state = State::Io;
+            return Ok(0);
+        }
+        if tty.stopped() {
+            if flags & NONBLOCK != 0 {
+                return Err(EAGAIN);
+            }
+            task.state = State::Io;
+            return Ok(0);
+        }
+        tty.output(buf);
+        Ok(buf.len())
+    }
+    pub fn read(&mut self, fd: usize, addr: usize, count: usize) -> Result<usize> {
         let idx = self.file(fd)?;
         if self.files.table[idx].flags & O_PATH != 0 {
             return Err(EBADF);
@@ -368,17 +441,9 @@ impl Kernel<'_> {
                 size
             }
             Kind::Disk(n) => {
-                if self.fs.is_dir(n)? {
-                    return Err(EISDIR);
-                }
-                self.mem.flush_pages(&mut self.fs, Some(n), stamp)?;
-                let size = self.fs.read(n, f.pos, &mut buf[..len])?;
-                if self.fs.writable(n).is_ok() {
-                    let mut meta = self.fs.meta(n)?;
-                    meta.accessed = stamp;
-                    self.fs.update(n, meta)?;
-                }
-                f.pos += size;
+                let pos = f.pos;
+                let size = self.read_disk(n, pos, &mut buf[..len])?;
+                self.files.table[idx].pos += size;
                 size
             }
             Kind::Reader(p) => {
@@ -400,11 +465,12 @@ impl Kernel<'_> {
             }
             _ => return Err(EBADF),
         };
-        task.space.write(&mut self.mem, addr, &buf[..n])?;
+        self.tasks[self.current]
+            .space
+            .write(&mut self.mem, addr, &buf[..n])?;
         Ok(n)
     }
     pub fn write(&mut self, fd: usize, addr: usize, count: usize) -> Result<usize> {
-        let stamp = self.now() as u32;
         let idx = self.file(fd)?;
         if self.files.table[idx].flags & O_PATH != 0 {
             return Err(EBADF);
@@ -446,58 +512,17 @@ impl Kernel<'_> {
                 Ok(size)
             }
             Kind::Console | Kind::Terminal(_, _) => {
-                let channel = f.kind.channel();
-                let tty = &mut self.terminals[channel];
-                if task.has_tty && task.channel == channel && task.group != tty.pgrp && tty.tostop()
-                {
-                    return task.background(22, WRITE);
-                }
-                if channel >= 10 {
-                    let peer = if channel < 14 {
-                        channel + 4
-                    } else {
-                        channel - 4
-                    };
-                    let n = self.terminals[peer].feed(buf);
-                    if n > 0 {
-                        return Ok(n);
-                    }
-                    if f.flags & NONBLOCK != 0 {
-                        return Err(EAGAIN);
-                    }
-                    task.state = State::Io;
-                    return Ok(0);
-                }
-                if tty.stopped() {
-                    if f.flags & NONBLOCK != 0 {
-                        return Err(EAGAIN);
-                    }
-                    task.state = State::Io;
-                    return Ok(0);
-                }
-                tty.output(buf);
-                Ok(buf.len())
+                let (channel, flags) = (f.kind.channel(), f.flags);
+                self.write_tty(channel, flags, buf)
             }
             Kind::Disk(n) => {
-                if f.flags & APPEND != 0 {
-                    f.pos = self.fs.len(n)?;
-                }
-                self.mem.flush_pages(&mut self.fs, Some(n), stamp)?;
-                let limit = task.limits[1][0] as usize;
-                if f.pos >= limit {
-                    task.post(25);
-                    return Err(EFBIG);
-                }
-                let size = self
-                    .fs
-                    .write(n, f.pos, &buf[..buf.len().min(limit - f.pos)])?;
-                self.mem.refresh(&self.fs, n)?;
-                let mut m = self.fs.meta(n)?;
-                let now = stamp;
-                m.changed = now;
-                m.time = now;
-                self.fs.update(n, m)?;
-                f.pos += size;
+                let pos = if f.flags & APPEND != 0 {
+                    self.fs.len(n)?
+                } else {
+                    f.pos
+                };
+                let size = self.write_disk(n, pos, buf)?;
+                self.files.table[idx].pos = pos + size;
                 Ok(size)
             }
             Kind::Writer(p) => {
@@ -563,12 +588,16 @@ impl Kernel<'_> {
                 if arg >= limit {
                     return Err(EINVAL);
                 }
-                let slot = (arg..limit).find(|&k| t.fds[k].is_none()).ok_or(EMFILE)?;
+                let slot = (arg..limit)
+                    .find(|&k| self.files.views[t.files_id].fds[k].is_none())
+                    .ok_or(EMFILE)?;
                 self.dup3(fd, slot, if op == 1030 { CLOEXEC } else { 0 })
             }
-            1 => Ok(((t.cloexec >> fd) & 1) as usize),
+            1 => Ok(((self.files.views[t.files_id].cloexec >> fd) & 1) as usize),
             2 => {
-                t.cloexec = (t.cloexec & !(1 << fd)) | (((arg & 1) as u32) << fd);
+                self.files.views[t.files_id].cloexec = (self.files.views[t.files_id].cloexec
+                    & !(1 << fd))
+                    | (((arg & 1) as u32) << fd);
                 Ok(0)
             }
             3 => Ok(self.files.table[idx].flags),
@@ -851,7 +880,7 @@ impl Kind {
 
 impl Kernel<'_> {
     pub fn socket_slots(&self, count: usize) -> Result<()> {
-        if self.tasks[self.current].fds[..self.fd_limit()]
+        if self.files.views[self.tasks[self.current].files_id].fds[..self.fd_limit()]
             .iter()
             .filter(|slot| slot.is_none())
             .count()
@@ -867,7 +896,9 @@ impl Kernel<'_> {
         let file = &mut self.files.table[idx];
         file.flags = (file.flags & !NONBLOCK) | (flags & NONBLOCK);
         let task = &mut self.tasks[self.current];
-        task.cloexec = (task.cloexec & !(1 << fd)) | (u32::from(flags & CLOEXEC != 0) << fd);
+        self.files.views[task.files_id].cloexec = (self.files.views[task.files_id].cloexec
+            & !(1 << fd))
+            | (u32::from(flags & CLOEXEC != 0) << fd);
         Ok(())
     }
     pub fn install_socket(&mut self, s: crate::net::Socket) -> Result<usize> {
@@ -880,7 +911,7 @@ impl Kernel<'_> {
             refs: 1,
             pos: 0,
         };
-        self.tasks[self.current].fds[fd] = Some(idx);
+        self.files.views[self.tasks[self.current].files_id].fds[fd] = Some(idx);
         Ok(fd)
     }
     pub fn socket_fd(&self, fd: usize) -> Result<(crate::net::Socket, usize)> {

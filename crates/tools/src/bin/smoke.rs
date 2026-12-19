@@ -421,6 +421,10 @@ fn main() -> io::Result<()> {
             "ok  directory-relative operations / metadata / getdents64\n",
             "ok  signal frames / masks / limits\n",
             "ok  poll / eventfd / epoll / timerfd\n",
+            "ok  wait status / waitid / child signals\n",
+            "ok  clone / shared sighand / directed signals / clear_tid\n",
+            "ok  execveat / script interpreter / descriptor exec\n",
+            "ok  sendfile / splice / tee / vmsplice / copy_file_range\n",
             "ok  native TLS / clocks / vector IO / descriptor flags\n"
         ),
     )?;

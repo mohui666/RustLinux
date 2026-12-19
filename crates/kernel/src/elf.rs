@@ -163,6 +163,9 @@ impl Args {
             }
         }
         let mut ptr = argv + (self.total + 2) * 8;
+        let envp = data + space.cmdline.1;
+        space.environ = (envp, pos - envp);
+        space.auxv = (ptr, aux.len() * 16);
         for (k, v) in aux {
             space.initialize(ptr, &k.to_le_bytes())?;
             space.initialize(ptr + 8, &v.to_le_bytes())?;

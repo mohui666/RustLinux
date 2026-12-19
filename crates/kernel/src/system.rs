@@ -118,6 +118,16 @@ impl Credentials {
         Ok(0)
     }
 }
+impl crate::process::Task {
+    fn change_ids(&mut self, op: usize, args: [usize; 3]) -> Result<usize> {
+        let effective = (self.id.euid, self.id.egid);
+        self.id.ids(op, args)?;
+        if effective != (self.id.euid, self.id.egid) {
+            self.parent_death = 0;
+        }
+        Ok(0)
+    }
+}
 pub fn rtc() -> usize {
     // SAFETY: the firmware entry populated this immutable handoff page.
     let clock = unsafe { &*(crate::handoff::HANDOFF as *const crate::handoff::Boot) };
@@ -152,7 +162,7 @@ impl Kernel<'_> {
     pub fn res_ids(&mut self, op: usize, a: usize, b: usize, c: usize) -> Result<usize> {
         let t = &mut self.tasks[self.current];
         if matches!(op, SETRESUID | SETRESGID) {
-            return t.id.ids(op, [a, b, c]);
+            return t.change_ids(op, [a, b, c]);
         }
         let ids = t.id.triple(op == GETRESUID);
         for p in [a, b, c] {
@@ -163,8 +173,8 @@ impl Kernel<'_> {
         }
         Ok(0)
     }
-    fn group_times(&self) -> [usize; 4] {
-        let tgid = self.tasks[self.current].tgid;
+    pub(crate) fn group_times(&self, i: usize) -> [usize; 4] {
+        let tgid = self.tasks[i].tgid;
         let mut times = [0usize; 4];
         for t in self
             .tasks
@@ -190,7 +200,7 @@ impl Kernel<'_> {
                     .as_chunks_mut::<8>()
                     .0
                     .iter_mut()
-                    .zip(self.group_times())
+                    .zip(self.group_times(self.current))
                 {
                     *dst = v.to_le_bytes();
                 }
@@ -207,8 +217,8 @@ impl Kernel<'_> {
             GETEUID => result = id.euid.into(),
             GETGID => result = id.gid.into(),
             GETEGID => result = id.egid.into(),
-            SETUID | SETGID => return id.ids(op, [a, 0, 0]),
-            SETREUID | SETREGID => return id.ids(op, [a, b, 0]),
+            SETUID | SETGID => return t.change_ids(op, [a, 0, 0]),
+            SETREUID | SETREGID => return t.change_ids(op, [a, b, 0]),
             UMASK => {
                 result = id.mask as usize;
                 id.mask = a as u16 & 0o777;
@@ -297,11 +307,11 @@ impl Kernel<'_> {
             let t = &self.tasks[self.current];
             let [user, system] = match a as i32 {
                 0 => {
-                    let [user, system, ..] = self.group_times();
+                    let [user, system, ..] = self.group_times(self.current);
                     [user, system]
                 }
                 -1 => {
-                    let [.., user, system] = self.group_times();
+                    let [.., user, system] = self.group_times(self.current);
                     [user, system]
                 }
                 1 => [t.ticks, t.system_ticks],

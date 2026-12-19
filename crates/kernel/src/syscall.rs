@@ -68,6 +68,9 @@ impl Kernel<'_> {
                 self.tasks[i].pid, op
             ));
         }
+        if result.is_ok() && matches!(op, CHDIR | FCHDIR | CHROOT | UMASK) {
+            self.publish_fs();
+        }
         self.refresh_event_edges();
         let t = &mut self.tasks[i];
         if matches!(t.state, State::Wait(_) | State::Io) {
@@ -125,18 +128,22 @@ impl Kernel<'_> {
             | SIGSUSPEND | SIGALTSTACK | SIGTIMEDWAIT | SIGQUEUEINFO | TGSIGQUEUEINFO => {
                 self.signals(op, a, b, c, d)
             }
-            GETDENTS64 | OPENAT | MKDIRAT | MKNODAT | FCHOWNAT | NEWFSTATAT | UNLINKAT
-            | RENAMEAT | LINKAT | SYMLINKAT | READLINKAT | FCHMODAT | FACCESSAT | UTIMENSAT
-            | RENAMEAT2 | STATX | OPENAT2 | FACCESSAT2 | FCHMODAT2 => self.at_call(op, args),
+            GETDENTS | LCHOWN | GETDENTS64 | OPENAT | MKDIRAT | MKNODAT | FCHOWNAT | NEWFSTATAT
+            | UNLINKAT | RENAMEAT | LINKAT | SYMLINKAT | READLINKAT | FCHMODAT | FACCESSAT
+            | UTIMENSAT | RENAMEAT2 | STATX | OPENAT2 | FACCESSAT2 | FCHMODAT2 => {
+                self.at_call(op, args)
+            }
             POLL | EPOLL_CREATE | EPOLL_WAIT | EPOLL_CTL | PSELECT6 | PPOLL | EPOLL_PWAIT
             | EVENTFD | EVENTFD2 | EPOLL_CREATE1 | EPOLL_PWAIT2 | TIMERFD_CREATE
             | TIMERFD_SETTIME | TIMERFD_GETTIME => self.event_call(op, args),
+            PRCTL => self.prctl(a, b, c, d, e),
             ARCH_PRCTL => self.arch_prctl(a, b),
             SET_TID_ADDRESS => {
                 self.tasks[i].clear_tid = a;
                 Ok(self.tasks[i].pid)
             }
             CLOCK_GETTIME | CLOCK_GETRES | NANOSLEEP | CLOCK_NANOSLEEP => self.time_call(op, args),
+            SENDFILE | SPLICE | TEE | VMSPLICE | COPY_FILE_RANGE => self.transfer(op, args),
             READV | WRITEV | PREAD64 | PWRITE64 => self.vector_io(op, args),
             PIPE2 => self.pipe(a, b),
             DUP3 => self.dup3(a, b, c),
@@ -152,8 +159,12 @@ impl Kernel<'_> {
                 }
                 Ok(0)
             }
-            FORK => self.fork(0, 17),
-            CLONE => self.fork(b, a),
+            FORK | VFORK | CLONE | CLONE3 => self.create_task(op, args),
+            EXECVEAT => {
+                let mut path = [0; MAX_PATH];
+                let name = self.tasks[i].space.cstr(b, &mut path)?;
+                self.exec(a, name, c, d, e)
+            }
             PTRACE => self.ptrace(a, b, c, d),
             IOPL | IOPERM | MODIFY_LDT => self.cpu_control(op, a, b, c),
             READ => self.read(a, b, c),
@@ -174,7 +185,7 @@ impl Kernel<'_> {
                 match op {
                     OPEN => self.open(path, b, c),
                     SYS_CREAT => self.open(path, WRONLY | CREAT | TRUNC, b),
-                    EXECVE => self.exec(path, b, c),
+                    EXECVE => self.exec(AT_FDCWD, path, b, c, 0),
                     LSTAT => self.stat(Some(self.nofollow(path)?), 0, b),
                     READLINK => self.readlink(path, b, c),
                     STAT => self.stat(Some(self.resolve(path)?), 0, b),
@@ -204,6 +215,7 @@ impl Kernel<'_> {
             DUP => self.duplicate(a, None),
             DUP2 => self.duplicate(a, Some(b)),
             PIPE => self.pipe(a, 0),
+            WAITID => self.waitid(a, b, c, d, e),
             WAIT4 => self.wait(a as i32 as isize as usize, b, c, d),
             GETPID => Ok(self.tasks[i].tgid),
             GETTID => Ok(self.tasks[i].pid),
@@ -218,7 +230,7 @@ impl Kernel<'_> {
                 self.tasks[i].state = State::Sleep(self.ticks.saturating_add(a));
                 Ok(0)
             }
-            BRK => self.tasks[i].space.resize(&mut self.mem, a),
+            BRK => self.resize_break(a),
             GETCWD => {
                 let mut buf = [0; MAX_PATH];
                 let n = self.cwd(&mut buf)? + 1;

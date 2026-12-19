@@ -401,7 +401,7 @@ impl Kernel<'_> {
         let name = if node == 0 {
             Name::EMPTY
         } else {
-            self.files.names[self.tasks[i].fds[fd].ok_or(EBADF)?]
+            self.files.names[self.files.views[self.tasks[i].files_id].fds[fd].ok_or(EBADF)?]
         };
         space.reserve(&mut self.mem, addr, len)?;
         let range = space.bounds(addr, len)?;

@@ -186,6 +186,8 @@ impl Space {
         Self {
             root: self.root,
             cmdline: self.cmdline,
+            environ: self.environ,
+            auxv: self.auxv,
             image: self.image,
             interp: self.interp,
             interp_name: self.interp_name,
@@ -200,6 +202,8 @@ impl Space {
     pub fn fork(&mut self, mem: &mut Memory) -> Result<Self> {
         let mut child = Self::new(mem)?;
         child.cmdline = self.cmdline;
+        child.environ = self.environ;
+        child.auxv = self.auxv;
         child.image = self.image;
         child.interp = self.interp;
         child.interp_name = self.interp_name;

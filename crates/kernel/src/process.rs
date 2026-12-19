@@ -1,3 +1,6 @@
+mod control;
+mod spawn;
+mod wait;
 use crate::{
     arch::{self, Frame},
     disk,
@@ -19,6 +22,7 @@ pub enum State {
     Free,
     Ready,
     Wait(usize),
+    Vfork(usize),
     Io,
     Sleep(usize),
     Stopped(usize),
@@ -30,6 +34,7 @@ impl State {
             Self::Free => "free",
             Self::Ready => "run",
             Self::Wait(_) => "wait",
+            Self::Vfork(_) => "vfork",
             Self::Io => "io",
             Self::Sleep(_) => "sleep",
             Self::Stopped(_) => "stop",
@@ -49,6 +54,13 @@ pub struct Task {
     pub select_until: Option<usize>,
     pub limits: [[u64; 2]; 16],
     pub tgid: usize,
+    pub sighand_id: usize,
+    pub fs_id: usize,
+    pub files_id: usize,
+    pub undo_id: usize,
+    pub parent_death: usize,
+    pub creator: usize,
+    pub no_new_privs: bool,
     pub clear_tid: usize,
     pub delay: Option<crate::time::Delay>,
     pub batch: Option<crate::net::Batch>,
@@ -56,7 +68,6 @@ pub struct Task {
     pub tty_wait: Option<(usize, usize)>,
     pub priority: u16,
     pub root: u16,
-    pub cloexec: u32,
     pub signals: crate::signal::Signals,
     pub start_ticks: usize,
     pub system_ticks: usize,
@@ -75,7 +86,6 @@ pub struct Task {
     pub name: [u8; 32],
     pub frame: Frame,
     pub space: Space,
-    pub fds: [Option<usize>; FD_COUNT],
     pub cwd: u16,
 }
 pub struct Kernel<'a> {
@@ -154,6 +164,9 @@ pub fn boot() -> Result<()> {
     let init = &mut kernel.tasks[0];
     init.pid = 1;
     init.tgid = 1;
+    init.undo_id = 1;
+    init.sighand_id = 1;
+    init.fs_id = 1;
     init.exit_signal = 17;
     init.limits = crate::system::initial_limits();
     init.exe = executable;
@@ -167,7 +180,6 @@ pub fn boot() -> Result<()> {
     init.counter = PRIORITY;
     init.state = State::Ready;
     init.cwd = ROOT;
-    init.fds[..3].copy_from_slice(&[Some(0), Some(1), Some(1)]);
     init.space = space;
     init.frame = frame;
     kernel.tasks[0].exe_name = kernel.file_name(ROOT, "/bin/sh", executable)?;
@@ -257,10 +269,8 @@ impl Kernel<'_> {
         self.machine.tick(self.ticks, runnable);
         self.net.poll(self.ticks);
         self.poll_tty()?;
+        self.process_timers();
         for task in &mut self.tasks {
-            if !matches!(task.state, State::Free | State::Zombie(_)) {
-                task.timers(self.ticks);
-            }
             if task.state == State::Io || matches!(task.state,State::Sleep(t) if t<=self.ticks) {
                 task.state = State::Ready;
             }
@@ -372,95 +382,33 @@ impl Kernel<'_> {
             }
         }
     }
-    pub fn fork(&mut self, stack: usize, flags: usize) -> Result<usize> {
-        if flags & !0x1ff != 0 || flags & 255 > 64 {
-            return Err(EINVAL);
-        }
-        let slot = self
-            .tasks
-            .iter()
-            .position(|t| t.state == State::Free)
-            .ok_or(EAGAIN)?;
-        let parent = &mut self.tasks[self.current];
-        let shared = flags & 0x100 != 0;
-        if stack != 0 {
-            parent
-                .space
-                .check_write(&mut self.mem, stack.checked_sub(1).ok_or(EFAULT)?, 1)?;
-        }
-        let space = if shared {
-            parent.space.share(&mut self.mem)
-        } else {
-            parent.space.fork(&mut self.mem)?
-        };
-        let pid = self.next_pid;
-        self.next_pid += 1;
-        for &idx in parent.fds.iter().flatten() {
-            self.files.retain(idx);
-        }
-        self.tasks[slot] = Task {
-            pid,
-            tgid: pid,
-            clear_tid: 0,
-            delay: None,
-            batch: None,
-            exe: parent.exe,
-            exe_name: parent.exe_name,
-            id: parent.id,
-            cpu: crate::debug::Cpu {
-                fs_base: parent.cpu.fs_base,
-                gs_base: parent.cpu.gs_base,
-                ldt: parent.cpu.ldt,
-                ..crate::debug::Cpu::default()
-            },
-            trace: crate::debug::Trace::default(),
-            signals: parent.signals.fork(shared),
-            session: parent.session,
-            leader: false,
-            priority: parent.priority,
-            cloexec: parent.cloexec,
-            has_tty: parent.has_tty,
-            channel: parent.channel,
-            sem_wait: None,
-            tty_wait: None,
-            select_until: None,
-            limits: parent.limits,
-            root: parent.root,
-            start_ticks: self.ticks,
-            system_ticks: 0,
-            child_ticks: 0,
-            child_system: 0,
-            fpu: parent.fpu,
-            ppid: parent.pid,
-            exit_signal: flags & 255,
-            group: parent.group,
-            state: State::Ready,
-            counter: parent.priority,
-            ticks: 0,
-            name: parent.name,
-            frame: Frame {
-                rax: 0,
-                rsp: if stack == 0 { parent.frame.rsp } else { stack },
-                flags: parent.frame.flags & !0x3000,
-                ..parent.frame
-            },
-            space,
-            fds: parent.fds,
-            cwd: parent.cwd,
-        };
-        Ok(pid)
-    }
-    pub fn exec(&mut self, path: &str, argv: usize, env: usize) -> Result<usize> {
+    pub fn exec(
+        &mut self,
+        fd: usize,
+        requested: &str,
+        argv: usize,
+        env: usize,
+        flags: usize,
+    ) -> Result<usize> {
         let i = self.current;
         self.flush_maps()?;
-        let mut n = self.resolve(path)?;
-        let mut exe_name = self.file_name(self.tasks[i].cwd, path, n)?;
+        let (mut n, mut exe_name) = self.exec_target(fd, requested, flags)?;
+        let mut filename = [0; MAX_PATH];
+        let path = self.exec_path(fd, requested, &mut filename)?;
+        let fd = fd as i32 as isize as usize;
         let mut args = Args::copy(&self.tasks[i].space, argv, env)?;
         let id = self.tasks[i].id;
         id.permit(self.fs.meta(n)?, 1)?;
         let mut line = [0u8; 1024];
         let len = self.fs.read(n, 0, &mut line)?;
         if line.starts_with(b"#!") {
+            if !requested.starts_with('/')
+                && fd != AT_FDCWD
+                && fd < FD_COUNT
+                && self.files.views[self.tasks[i].files_id].cloexec & (1 << fd) != 0
+            {
+                return Err(ENOENT);
+            }
             let end = line[..len].iter().position(|&b| b == 10).ok_or(ENOEXEC)?;
             let text = core::str::from_utf8(&line[2..end])
                 .map_err(|_| ENOEXEC)?
@@ -503,7 +451,7 @@ impl Kernel<'_> {
             id,
             random: self.entropy.seed()?,
         };
-        if !self.tasks[i].trace.attached {
+        if !self.tasks[i].trace.attached && !self.tasks[i].no_new_privs {
             if m.mode & 0o4000 != 0 {
                 start.id.euid = m.uid;
             }
@@ -515,11 +463,13 @@ impl Kernel<'_> {
         start.id.saved_gid = start.id.egid;
         let (mut space, frame) =
             elf::image(&self.fs, &program, loader, &mut self.mem, &args, &start)?;
-        for fd in 0..FD_COUNT {
-            if self.tasks[i].cloexec & (1 << fd) != 0 {
-                self.close(i, fd)?;
-            }
+        if let Err(e) = self.unshare_files(i) {
+            space.destroy(&mut self.mem);
+            return Err(e);
         }
+        self.release_vfork(self.tasks[i].pid);
+        self.finish_exec_group(i)?;
+        self.detach_actions(i);
         self.release_screen(i);
         let t = &mut self.tasks[i];
         t.signals.reset_exec();
@@ -538,6 +488,9 @@ impl Kernel<'_> {
         t.exe = n;
         t.exe_name = exe_name;
         t.fpu = arch::Fpu::default();
+        if t.id.euid != start.id.euid || t.id.egid != start.id.egid {
+            t.parent_death = 0;
+        }
         t.id = start.id;
         space.library = t.space.library;
         core::mem::replace(&mut t.space, space).destroy(&mut self.mem);
@@ -546,6 +499,13 @@ impl Kernel<'_> {
         let name = path.rsplit('/').next().unwrap_or("");
         let count = name.floor_char_boundary(t.name.len().min(name.len()));
         t.name[..count].copy_from_slice(&name.as_bytes()[..count]);
+        // Pin the new executable and interpreter before dropping the last
+        // CLOEXEC reference to an unlinked executable opened by descriptor.
+        for fd in 0..FD_COUNT {
+            if self.files.views[self.tasks[i].files_id].cloexec & (1 << fd) != 0 {
+                self.close(i, fd)?;
+            }
+        }
         self.reap_mappings()?;
         self.ipc.collect(&mut self.mem);
         if old_interp != 0 && old_interp != old && self.unused(old_interp) {
@@ -556,8 +516,43 @@ impl Kernel<'_> {
         }
         Ok(0)
     }
+    // Every thread except the caller disappears on successful exec. A
+    // non-leader takes over the thread group ID and its wait relationship.
+    fn finish_exec_group(&mut self, i: usize) -> Result<()> {
+        let group = self.tasks[i].tgid;
+        for j in 0..SLOTS {
+            if i != j && self.tasks[j].tgid == group && self.tasks[j].alive() {
+                self.terminate(j, 0)?;
+            }
+        }
+        if self.tasks[i].pid != group {
+            let j = self
+                .tasks
+                .iter()
+                .position(|t| t.pid == group)
+                .ok_or(ESRCH)?;
+            let old = core::mem::take(&mut self.tasks[j]);
+            let task = &mut self.tasks[i];
+            task.pid = group;
+            task.start_ticks = old.start_ticks;
+            task.leader = old.leader;
+            task.exit_signal = old.exit_signal;
+            task.ticks += old.ticks;
+            task.system_ticks += old.system_ticks;
+            task.child_ticks += old.child_ticks;
+            task.child_system += old.child_system;
+        }
+        Ok(())
+    }
     pub fn terminate_group(&mut self, i: usize, status: i32) -> Result<()> {
         let tgid = self.tasks[i].tgid;
+        if let Some(leader) = self
+            .tasks
+            .iter_mut()
+            .find(|t| t.pid == tgid && matches!(t.state, State::Zombie(_)))
+        {
+            leader.state = State::Zombie(status);
+        }
         for j in 0..SLOTS {
             if j != i
                 && self.tasks[j].tgid == tgid
@@ -582,7 +577,12 @@ impl Kernel<'_> {
         }
         self.release_screen(i);
         self.flush_maps()?;
-        if i == 0 {
+        if self.tasks[i].pid == 1
+            && !self
+                .tasks
+                .iter()
+                .any(|t| t.pid != 1 && t.tgid == 1 && t.alive())
+        {
             self.fs.sync()?;
             if cfg!(feature = "coverage") {
                 arch::serial_write(b"syscalls ");
@@ -594,21 +594,21 @@ impl Kernel<'_> {
             arch::serial_write(b"sync complete | power off\n");
             arch::poweroff();
         }
-        for fd in 0..FD_COUNT {
-            if self.tasks[i].fds[fd].is_some() {
-                self.close(i, fd)?;
-            }
-        }
+        self.release_files(i)?;
         let t = &mut self.tasks[i];
         let interp = t.space.interp;
         let library = t.space.library;
         core::mem::take(&mut t.space).destroy(&mut self.mem);
         t.state = State::Zombie(status);
-        let (pid, ppid, exit_signal, uid) = (t.pid, t.ppid, t.exit_signal, t.id.uid);
-        let session = t.leader.then_some(t.session);
+        let (tid, group, undo_id) = (t.pid, t.tgid, t.undo_id);
         let old = core::mem::take(&mut t.exe);
         self.reap_mappings()?;
-        self.ipc.exit(&mut self.mem, pid);
+        self.release_vfork(tid);
+        if self.tasks.iter().any(|t| t.alive() && t.undo_id == undo_id) {
+            self.ipc.collect(&mut self.mem);
+        } else {
+            self.ipc.exit(&mut self.mem, undo_id);
+        }
         if self.unused(old) {
             self.fs.reclaim(old)?;
         }
@@ -618,7 +618,51 @@ impl Kernel<'_> {
         if library != 0 && library != old && self.unused(library) {
             self.fs.reclaim(library)?;
         }
+        for child in &mut self.tasks {
+            if child.creator == tid && child.alive() {
+                child.creator = 1;
+                if child.parent_death != 0 {
+                    child.post(child.parent_death);
+                }
+            }
+        }
+        let leader = if tid == group {
+            i
+        } else {
+            let leader = self
+                .tasks
+                .iter()
+                .position(|t| t.pid == group)
+                .ok_or(ESRCH)?;
+            let retired = core::mem::take(&mut self.tasks[i]);
+            let head = &mut self.tasks[leader];
+            head.ticks += retired.ticks;
+            head.system_ticks += retired.system_ticks;
+            head.child_ticks += retired.child_ticks;
+            head.child_system += retired.child_system;
+            leader
+        };
+        // Retain an exited leader until all workers have dropped their
+        // memory and files. One wait event represents the entire process.
+        if self.tasks.iter().any(|t| t.tgid == group && t.alive()) {
+            return Ok(());
+        }
+        let head = &self.tasks[leader];
+        let State::Zombie(status) = head.state else {
+            return Err(ESRCH);
+        };
+        let (pid, ppid, exit_signal, uid) = (group, head.ppid, head.exit_signal, head.id.uid);
+        let session = head.leader.then_some(head.session);
+        let auto = exit_signal == 17
+            && !head.trace.attached
+            && self
+                .tasks
+                .iter()
+                .any(|t| t.pid == ppid && t.signals.auto_reap());
         for other in &mut self.tasks {
+            if other.state == State::Free {
+                continue;
+            }
             if session == Some(other.session) {
                 other.post(1);
             }
@@ -635,81 +679,19 @@ impl Kernel<'_> {
                 other.ppid = 1;
                 other.exit_signal = 17;
             }
-            if (other.pid == ppid || other.pid == 1) && matches!(other.state, State::Wait(_)) {
+            if (other.tgid == ppid || other.tgid == 1) && matches!(other.state, State::Wait(_)) {
                 other.state = State::Ready;
             }
         }
+        if auto {
+            self.tasks[leader] = Task::default();
+        }
         Ok(())
     }
-    pub fn wait(
-        &mut self,
-        wanted: usize,
-        addr: usize,
-        flags: usize,
-        usage: usize,
-    ) -> Result<usize> {
-        let i = self.current;
-        let pid = self.tasks[i].pid;
-        let mut any = false;
-        for j in 0..SLOTS {
-            let child = &self.tasks[j];
-            let matches = match wanted as isize {
-                -1 => true,
-                0 => child.group == self.tasks[i].group,
-                x if x < 0 => child.group == x.unsigned_abs(),
-                _ => child.pid == wanted,
-            };
-            if child.ppid != pid
-                || !matches
-                || (child.exit_signal != 17) != (flags & 0x80000000 != 0)
-            {
-                continue;
-            }
-            any = true;
-            let record = crate::info::usage(
-                child.ticks + child.child_ticks,
-                child.system_ticks + child.child_system,
-            );
-            if let State::Stopped(sig) = child.state
-                && sig != 0
-                && (flags & 2 != 0 || child.trace.attached)
-            {
-                let id = child.pid;
-                let status = ((sig as u32) << 8) | 0x7f;
-                if usage != 0 {
-                    self.tasks[i].space.write(&mut self.mem, usage, &record)?;
-                }
-                if addr != 0 {
-                    self.tasks[i]
-                        .space
-                        .write(&mut self.mem, addr, &status.to_le_bytes())?;
-                }
-                self.tasks[j].state = State::Stopped(0);
-                return Ok(id);
-            }
-            if let State::Zombie(status) = child.state {
-                let id = child.pid;
-                if usage != 0 {
-                    self.tasks[i].space.write(&mut self.mem, usage, &record)?;
-                }
-                if addr != 0 {
-                    self.tasks[i]
-                        .space
-                        .write(&mut self.mem, addr, &status.to_le_bytes())?;
-                }
-                let done = core::mem::take(&mut self.tasks[j]);
-                self.tasks[i].child_ticks += done.ticks + done.child_ticks;
-                self.tasks[i].child_system += done.system_ticks + done.child_system;
-                return Ok(id);
-            }
-        }
-        if !any {
-            return Err(ECHILD);
-        }
-        if flags & 1 != 0 {
-            return Ok(0);
-        }
-        self.tasks[i].state = State::Wait(wanted);
-        Ok(0)
+}
+
+impl Task {
+    pub fn alive(&self) -> bool {
+        !matches!(self.state, State::Free | State::Zombie(_))
     }
 }

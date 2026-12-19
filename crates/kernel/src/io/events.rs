@@ -156,9 +156,9 @@ impl Kernel<'_> {
             ..File::default()
         };
         let task = &mut self.tasks[self.current];
-        task.fds[fd] = Some(index);
+        self.files.views[task.files_id].fds[fd] = Some(index);
         if flags & CLOEXEC != 0 {
-            task.cloexec |= 1 << fd;
+            self.files.views[task.files_id].cloexec |= 1 << fd;
         }
         Ok(fd)
     }

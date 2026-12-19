@@ -61,6 +61,72 @@ impl Kernel<'_> {
         Ok(n)
     }
 
+    /// Select the inode and the exact linked name in one walk. The ELF
+    /// loader still checks execute permissions for the program and loader.
+    pub fn exec_target(&self, fd: usize, path: &str, flags: usize) -> Result<(u16, Name)> {
+        validate_flags(flags, AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW)?;
+        let fd = dirfd(fd);
+        let target = if path.is_empty() {
+            if flags & AT_EMPTY_PATH == 0 {
+                return Err(ENOENT);
+            }
+            if fd == AT_FDCWD {
+                return Err(EACCES);
+            }
+            let index = self.file(fd)?;
+            let Kind::Disk(node) = self.files.table[index].kind else {
+                return Err(EACCES);
+            };
+            if procfs::virtual_node(node) && self.proc_id(node)? != self.files.table[index].proc_pid
+            {
+                return Err(ENOENT);
+            }
+            let name = self.files.names[index];
+            if name.parent != 0 {
+                self.in_root(name.parent)?;
+            }
+            (node, name)
+        } else {
+            let start = self.base_at(fd, path, 0)?;
+            let id = self.tasks[self.current].id;
+            match self.locate(start, path, flags, 0, id, &mut [0; MAX_PATH])? {
+                Location::Found(node, name) => (node, name),
+                Location::Missing(_) => return Err(ENOENT),
+            }
+        };
+        match self.fs.meta(target.0)?.mode & 0xf000 {
+            LINK_MODE if flags & AT_SYMLINK_NOFOLLOW != 0 => Err(ELOOP),
+            FILE if !procfs::virtual_node(target.0) => Ok(target),
+            _ => Err(EACCES),
+        }
+    }
+
+    /// Linux passes a synthetic /dev/fd path to script interpreters and
+    /// AT_EXECFN when execution is relative to a descriptor.
+    pub fn exec_path<'a>(
+        &self,
+        fd: usize,
+        path: &'a str,
+        out: &'a mut [u8; MAX_PATH],
+    ) -> Result<&'a str> {
+        use core::fmt::Write;
+        let fd = dirfd(fd);
+        if path.starts_with('/') || fd == AT_FDCWD {
+            return Ok(path);
+        }
+        let mut text = crate::syscall::Text::new();
+        write!(text, "/dev/fd/{fd}").map_err(|_| ENAMETOOLONG)?;
+        if !path.is_empty() {
+            write!(text, "/{path}").map_err(|_| ENAMETOOLONG)?;
+        }
+        let data = text.as_bytes();
+        if data.len() >= out.len() {
+            return Err(ENAMETOOLONG);
+        }
+        out[..data.len()].copy_from_slice(data);
+        core::str::from_utf8(&out[..data.len()]).map_err(|_| EINVAL)
+    }
+
     pub(super) fn open_at(
         &mut self,
         fd: usize,
@@ -123,7 +189,7 @@ impl Kernel<'_> {
         out: &mut crate::syscall::Text,
     ) -> Result<bool> {
         use core::fmt::Write;
-        let index = self.tasks[task]
+        let index = self.files.views[self.tasks[task].files_id]
             .fds
             .get(fd)
             .copied()
@@ -155,7 +221,12 @@ impl Kernel<'_> {
 
     pub fn proc_fd_info(&self, i: usize, fd: usize) -> Result<(usize, usize, Option<u16>, Name)> {
         let task = &self.tasks[i];
-        let index = task.fds.get(fd).copied().flatten().ok_or(ENOENT)?;
+        let index = self.files.views[task.files_id]
+            .fds
+            .get(fd)
+            .copied()
+            .flatten()
+            .ok_or(ENOENT)?;
         let file = self.files.table[index];
         let node = match file.kind {
             Kind::Disk(n) | Kind::Terminal(n, _) | Kind::Device(n, _) => Some(n),
@@ -167,7 +238,7 @@ impl Kernel<'_> {
         {
             return Err(ENOENT);
         }
-        let cloexec = if task.cloexec & (1 << fd) != 0 {
+        let cloexec = if self.files.views[task.files_id].cloexec & (1 << fd) != 0 {
             CLOEXEC
         } else {
             0
@@ -414,12 +485,16 @@ impl Kernel<'_> {
     }
 
     pub fn at_call(&mut self, op: usize, [a, b, c, d, e, _]: [usize; 6]) -> Result<usize> {
-        if op == GETDENTS64 {
-            return self.getdents64(a as u32 as usize, b, c as u32 as usize);
+        if matches!(op, GETDENTS | GETDENTS64) {
+            return self.getdents(op, a as u32 as usize, b, c as u32 as usize);
         }
         let space = &self.tasks[self.current].space;
         let mut first = [0; MAX_PATH];
         let mut second = [0; MAX_PATH];
+        if op == LCHOWN {
+            let name = space.cstr(a, &mut first)?;
+            return self.at_metadata(FCHOWNAT, AT_FDCWD, name, [b, c, AT_SYMLINK_NOFOLLOW]);
+        }
         if op == SYMLINKAT {
             let target = space.cstr(a, &mut first)?;
             let name = space.cstr(c, &mut second)?;
@@ -495,7 +570,7 @@ impl Kernel<'_> {
         }
     }
 
-    fn getdents64(&mut self, fd: usize, addr: usize, count: usize) -> Result<usize> {
+    fn getdents(&mut self, op: usize, fd: usize, addr: usize, count: usize) -> Result<usize> {
         let idx = self.file(fd)?;
         let file = self.files.table[idx];
         if file.flags & O_PATH != 0 {
@@ -512,24 +587,30 @@ impl Kernel<'_> {
         let limit = count.min(out.len());
         let mut used = 0;
         let mut pos = file.pos;
+        // Build procfs once per batch. File descriptor and task directories
+        // may change before the next syscall, never between these records.
+        let mut entries = [0; PAGE];
+        let total = if procfs::virtual_node(n) {
+            self.proc_dir(n, file.proc_pid, &mut entries)?
+        } else {
+            0
+        };
         loop {
-            let mut record = [0; procfs::ENTRY];
             let (next, ino, name, mode) = if procfs::virtual_node(n) {
                 if !pos.is_multiple_of(procfs::ENTRY) {
                     return Err(EINVAL);
                 }
-                match self.proc_read(n, file.proc_pid, pos, &mut record)? {
-                    0 => break,
-                    procfs::ENTRY => {}
-                    _ => return Err(EIO),
+                if pos >= total {
+                    break;
                 }
+                let record = &entries[pos..pos + procfs::ENTRY];
                 let name = core::str::from_utf8(&record[2..])
                     .map_err(|_| EIO)?
                     .trim_end_matches('\0');
-                let node = self.proc_step(n, name)?;
+                let node = u16::from_le_bytes([record[0], record[1]]);
                 (
                     pos + procfs::ENTRY,
-                    u16::from_le_bytes([record[0], record[1]]),
+                    node & 0x1fff,
                     name,
                     self.fs.meta(node)?.mode,
                 )
@@ -540,7 +621,9 @@ impl Kernel<'_> {
                 };
                 (next, ino, name, vol.meta(ino)?.mode)
             };
-            // d_ino, d_off, d_reclen, d_type, d_name plus its NUL.
+            // Both native x86-64 layouts use 64-bit inode numbers and
+            // offsets. linux_dirent stores d_type in the last record byte;
+            // linux_dirent64 places it directly before the name.
             let size = (20 + name.len()).next_multiple_of(8);
             if size > limit - used {
                 if used == 0 {
@@ -552,8 +635,13 @@ impl Kernel<'_> {
             entry[..8].copy_from_slice(&u64::from(ino).to_le_bytes());
             entry[8..16].copy_from_slice(&next.to_le_bytes());
             entry[16..18].copy_from_slice(&(size as u16).to_le_bytes());
-            entry[18] = (mode >> 12) as u8;
-            entry[19..19 + name.len()].copy_from_slice(name.as_bytes());
+            let (kind, start) = if op == GETDENTS64 {
+                (18, 19)
+            } else {
+                (size - 1, 18)
+            };
+            entry[kind] = (mode >> 12) as u8;
+            entry[start..start + name.len()].copy_from_slice(name.as_bytes());
             pos = next;
             used += size;
             if used == limit {
