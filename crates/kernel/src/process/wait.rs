@@ -217,7 +217,8 @@ impl Kernel<'_> {
             }
             if options & NOWAIT == 0 {
                 match event {
-                    Event::Exit(_) => {
+                    Event::Exit(status) => {
+                        self.record_pidfd_exit(pid, status);
                         self.tasks[j] = Task::default();
                         self.tasks[i].child_ticks = self.tasks[i].child_ticks.saturating_add(user);
                         self.tasks[i].child_system =

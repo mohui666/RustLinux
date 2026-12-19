@@ -54,6 +54,45 @@ fn info(fd: usize, pid: i32) -> Result<()> {
     }
     Ok(())
 }
+fn pid_info(fd: usize, size: usize, wanted: u32) -> Result<[u32; 24]> {
+    let mut words = [u32::MAX; 24];
+    words[0] = wanted;
+    words[1] = 0;
+    let request = 0xc000_ff0b | (size << 16);
+    cvt(syscall(IOCTL, fd, request, words.as_mut_ptr() as usize))?;
+    Ok(words)
+}
+
+fn robust_list(pid: usize) -> Result<usize> {
+    let mut head = 0usize;
+    let mut size = 0usize;
+    cvt(syscall(
+        GET_ROBUST_LIST,
+        pid,
+        (&raw mut head) as usize,
+        (&raw mut size) as usize,
+    ))?;
+    Ok(size)
+}
+
+fn maps(pid: usize) -> Result<()> {
+    let mut path = [0; 24];
+    let mut start = 16;
+    path[start..start + 5].copy_from_slice(b"/maps");
+    let mut number = pid;
+    while number != 0 {
+        start -= 1;
+        path[start] = b'0' + (number % 10) as u8;
+        number /= 10;
+    }
+    path[start - 6..start].copy_from_slice(b"/proc/");
+    let name = core::str::from_utf8(&path[start - 6..21]).map_err(|_| EIO)?;
+    let fd = open(name, RDONLY)?;
+    let got = read(fd, &mut [0; 32]);
+    close(fd)?;
+    ensure!(got? > 0);
+    Ok(())
+}
 fn counter(fd: usize) -> Result<u64> {
     let mut bytes = [0; 8];
     ensure!(read(fd, &mut bytes)? == 8);
@@ -80,6 +119,14 @@ fn self_signals() -> Result<()> {
     ensure!(open_pid(i32::MAX as usize, 0) == Err(ESRCH));
     let fd = open_pid(pid, PIDFD_THREAD)?;
     info(fd, pid as i32)?;
+    ensure!(syscall(IOCTL, fd, 0xc048_ff0b, 0) == EINVAL);
+    ensure!(syscall(IOCTL, fd, 0xc048_ff0b, 1) == EFAULT);
+    ensure!(pid_info(fd, 63, 0) == Err(ENOTTY));
+    let short = pid_info(fd, 64, u32::MAX)?;
+    ensure!(short[0] == 3 && short[4..6] == [pid as u32; 2] && short[16] == u32::MAX);
+    let full = pid_info(fd, 96, u32::MAX)?;
+    ensure!(full[0] == 19 && full[6] == syscall(GETPPID, 0, 0, 0) as u32);
+    ensure!(full[7] == syscall(GETUID, 0, 0, 0) as u32 && full[18..] == [0; 6]);
     ensure!(syscall(FCNTL, fd, 3, 0) as usize == RDWR | PIDFD_THREAD);
     ensure!(send(fd, 0, 0, 0)? == 0 && send(fd, 0, 0, 2)? == 0);
     ensure!(send((-10000i32) as usize, 0, 0, 0)? == 0);
@@ -178,6 +225,11 @@ fn process() -> Result<()> {
     ensure!(wait_info(other, EXITED) == Err(ECHILD));
     ensure!(open_pid(pid, 0) == Err(ESRCH));
     info(zombie, -1)?;
+    ensure!(pid_info(zombie, 72, 0) == Err(ESRCH));
+    for held in [zombie, other, fd] {
+        let data = pid_info(held, 72, 8)?;
+        ensure!(data[0] == 8 && data[4] == 0 && data[15] == 23 << 8);
+    }
     for f in [ep, fd, zombie, gate, release, notice] {
         close(f)?;
     }
@@ -207,6 +259,8 @@ fn process() -> Result<()> {
     ensure!(ready(other, 0)? == 17 && ready(fresh as usize, 0)? == 0);
     send(fresh as usize, 9, 0, 0)?;
     ensure!(wait(second, 0)?.1 == 9);
+    ensure!(pid_info(fresh as usize, 64, 8)?[15] == 9);
+    ensure!(pid_info(other, 64, 8)?[15] == 23 << 8);
     close(fresh as usize)?;
     close(other)?;
     close(fd)
@@ -239,10 +293,14 @@ fn thread() -> Result<()> {
     ensure!(ready(copy, 0)? == 0 && send(fd, 0, 0, 0)? == 0);
     ensure!(send(copy, 0, 0, 2)? == 0);
     info(fd, tid as i32)?;
+    let details = pid_info(copy, 72, 0)?;
+    ensure!(details[4] == tid as u32 && details[5] == syscall(GETPID, 0, 0, 0) as u32);
     write(w, b"x")?;
     ensure!(ready(fd, 1500)? == 17 && ready(copy, 0)? == 17);
     ensure!(send(fd, 0, 0, 0) == Err(ESRCH));
     info(copy, -1)?;
+    let details = pid_info(copy, 72, 8)?;
+    ensure!(details[0] == 8 && details[15] == 0);
     cvt(syscall(MUNMAP, stack, PAGE, 0))?;
     for f in [r, w, fd, copy] {
         close(f)?;
@@ -274,8 +332,13 @@ fn unprivileged() -> Result<()> {
     close(report)?;
     let fd = open_pid(child, 0)?;
     ensure!(syscall(PIDFD_GETFD, fd, shared, 0) == EPERM);
+    ensure!(robust_list(child) == Err(EPERM) && maps(child) == Err(EACCES));
+    let details = pid_info(fd, 72, 16)?;
+    ensure!(details[7] == 70_101 && details[9] == 70_101 && details[16] == 2);
     write(w, b"1")?;
     ensure!(read(notice, &mut [0])? == 1);
+    ensure!(robust_list(child)? == 24 && pid_info(fd, 72, 16)?[16] == 4);
+    maps(child)?;
     let copy = cvt(syscall(PIDFD_GETFD, fd, shared, 0))?;
     ensure!(counter(copy)? == 99 && counter(shared) == Err(EAGAIN));
     write(w, b"2")?;

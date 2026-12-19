@@ -123,7 +123,98 @@ fn ordering() -> Result<()> {
     check(order == [3, 2, 1, 0])
 }
 
+fn cpu_test(resource: usize, hard: bool) -> Result<()> {
+    // A short watchdog bounds the busy period even if enforcement fails.
+    let timeout = [0usize, 0, 0, 300_000];
+    cvt(syscall(SETITIMER, 0, timeout.as_ptr() as usize, 0))?;
+    let mask = 1usize << 23;
+    if !hard {
+        cvt(syscall5(
+            SIGPROCMASK,
+            0,
+            (&raw const mask) as usize,
+            0,
+            8,
+            0,
+        ))?;
+    }
+    if resource == 15 {
+        scheduler(0, 1, 10)?;
+    }
+    let one = if resource == 15 { 1_000_000usize } else { 1 };
+    let limit = [0, if hard { 0 } else { one * 2 }];
+    cvt(syscall(SETRLIMIT, resource, limit.as_ptr() as usize, 0))?;
+    if hard {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    let mut pending = 0usize;
+    while pending & mask == 0 {
+        cvt(syscall(SIGPENDING, (&raw mut pending) as usize, 8, 0))?;
+    }
+    let mut info = [0u32; 32];
+    let now = [0usize; 2];
+    let mut got = [0usize; 2];
+    cvt(syscall(GETRLIMIT, resource, got.as_mut_ptr() as usize, 0))?;
+    check(
+        cvt(syscall5(
+            SIGTIMEDWAIT,
+            (&raw const mask) as usize,
+            info.as_mut_ptr() as usize,
+            now.as_ptr() as usize,
+            8,
+            0,
+        ))? == 24,
+    )?;
+    check(got == [one, one * 2] && info[2] == 128)
+}
+
+fn runtime_reset() -> Result<()> {
+    scheduler(0, 1, 10)?;
+    let watchdog = [0usize, 0, 0, 500_000];
+    cvt(syscall(SETITIMER, 0, watchdog.as_ptr() as usize, 0))?;
+    let tick_us = 1_000_000 / HZ;
+    let limit = [tick_us * 2; 2];
+    cvt(syscall(SETRLIMIT, 15, limit.as_ptr() as usize, 0))?;
+    // Each burst consumes one clock tick. Only the intervening sleeps
+    // allow four bursts to complete under a two-tick realtime budget.
+    let cpu = || {
+        let mut now = [0usize; 2];
+        cvt(syscall(CLOCK_GETTIME, 3, now.as_mut_ptr() as usize, 0))?;
+        Ok::<_, isize>(now)
+    };
+    let sleep = [0usize, 1_000_000];
+    for _ in 0..4 {
+        let begin = cpu()?;
+        while cpu()? == begin {
+            core::hint::spin_loop();
+        }
+        cvt(syscall(NANOSLEEP, sleep.as_ptr() as usize, 0, 0))?;
+    }
+    Ok(())
+}
+
+fn limits() -> Result<()> {
+    let child = fork()?;
+    if child == 0 {
+        exit(usize::from(runtime_reset().is_err()));
+    }
+    check(wait(child, 0)? == (child, 0))?;
+    for resource in [0, 15] {
+        for hard in [false, true] {
+            let child = fork()?;
+            if child == 0 {
+                exit(usize::from(cpu_test(resource, hard).is_err()));
+            }
+            check(wait(child, 0)? == (child, if hard { 9 } else { 0 }))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn run() -> Result<()> {
+    limits()?;
     let pid = fork()?;
     if pid == 0 {
         exit(usize::from(policies().is_err()));

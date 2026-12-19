@@ -135,7 +135,7 @@ pub fn boot() -> Result<()> {
         id: crate::system::Credentials::default(),
         random: entropy.seed()?,
     };
-    let fs = crate::vfs::Vfs::new(fs, device)?;
+    let fs = crate::vfs::Vfs::new(fs, device, entropy.seed()?)?;
     let init = elf::Program::parse(&fs, executable, 0, false)?;
     let (space, frame) = elf::image(&fs, &init, None, &mut mem, &Args::shell(), &start)?;
     let mut kernel = Kernel {
@@ -544,6 +544,7 @@ impl Kernel<'_> {
                 .iter()
                 .position(|t| t.pid == group)
                 .ok_or(ESRCH)?;
+            self.record_pidfd_exit(self.tasks[i].pid, 0);
             let old = core::mem::take(&mut self.tasks[j]);
             let task = &mut self.tasks[i];
             task.pid = group;
@@ -640,6 +641,7 @@ impl Kernel<'_> {
                 .iter()
                 .position(|t| t.pid == group)
                 .ok_or(ESRCH)?;
+            self.record_pidfd_exit(tid, status);
             let retired = core::mem::take(&mut self.tasks[i]);
             let head = &mut self.tasks[leader];
             head.ticks += retired.ticks;
@@ -688,6 +690,7 @@ impl Kernel<'_> {
             }
         }
         if auto {
+            self.record_pidfd_exit(pid, status);
             self.tasks[leader] = Task::default();
         }
         Ok(())

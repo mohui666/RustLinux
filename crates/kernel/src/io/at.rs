@@ -1,4 +1,5 @@
 //! Native x86-64 directory-relative operations and batched directory reads.
+mod handles;
 mod mounts;
 mod sparse;
 mod xattr;
@@ -234,10 +235,13 @@ impl Kernel<'_> {
             ),
             Location::Missing(..) => return Err(ENOENT),
         };
+        self.finish_open(n, new, name, flags)
+    }
+    fn finish_open(&mut self, n: u16, new: bool, name: Name, flags: usize) -> Result<usize> {
         let fd = match self.open_node(n, new, flags) {
             Ok(fd) => fd,
             Err(error) => {
-                if temporary {
+                if flags & TMPFILE_BIT != 0 {
                     self.fs.reclaim(n)?;
                 }
                 return Err(error);
@@ -245,7 +249,7 @@ impl Kernel<'_> {
         };
         let index = self.file(fd)?;
         self.files.names[index] = name;
-        self.files.opened_by[index] = id;
+        self.files.opened_by[index] = self.tasks[self.current].id;
         if !new && flags & TRUNC != 0 {
             self.notify_file(index, IN_MODIFY);
         }

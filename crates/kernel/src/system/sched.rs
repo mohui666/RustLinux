@@ -23,6 +23,14 @@ fn range(policy: u32) -> Result<(u32, u32)> {
 impl Kernel<'_> {
     pub(crate) fn should_pick(&mut self) -> bool {
         let current = &mut self.tasks[self.current];
+        // RTTIME counts continuous realtime execution. Exhausting an RR
+        // slice, yielding or being preempted does not constitute a block.
+        if matches!(
+            current.state,
+            State::Io | State::Sleep(_) | State::Wait(_) | State::Vfork(_)
+        ) {
+            current.signals.rt_ticks = 0;
+        }
         let switch = current.state != State::Ready || current.counter == 0;
         if switch {
             current.schedule.turn = 0;

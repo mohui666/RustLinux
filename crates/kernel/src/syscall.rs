@@ -246,6 +246,10 @@ impl Kernel<'_> {
             IOCTL => self.ioctl(a, b, c),
             CLOSE => self.close(i, a),
             LSEEK => self.seek(a, b, c),
+            NAME_TO_HANDLE_AT | OPEN_BY_HANDLE_AT => self.handle_call(op, a, b, c, d, e),
+            FADVISE64 | READAHEAD | CACHESTAT | SYNCFS | SYNC_FILE_RANGE => {
+                self.cache_call(op, a, b, c, d)
+            }
             FALLOCATE => self.fallocate(a, b, c, d),
             DUP => self.duplicate(a, None),
             DUP2 => self.duplicate(a, Some(b)),

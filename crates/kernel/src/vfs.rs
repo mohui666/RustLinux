@@ -1,5 +1,6 @@
 //! Inode handles reserve the upper three bits for the volume index.
 //! Paths are traversed component by component, including mount crossings.
+mod handles;
 mod mounts;
 mod name;
 mod path;
@@ -69,7 +70,8 @@ impl<'a> Vfs<'a> {
         }
         [self.root_dev, RAM][volume(n)]
     }
-    pub fn new(root: Fs<'a>, device: disk::Disk) -> Result<Self> {
+    pub fn new(root: Fs<'a>, device: disk::Disk, seed: [u8; 16]) -> Result<Self> {
+        let ram_seed = u32::from_le_bytes(seed.as_chunks::<4>().0[0]) | (1 << 31);
         // SAFETY: only the boot-time VFS owns this kernel-resident RAM volume.
         let ram = unsafe { &mut *core::ptr::addr_of_mut!(RAM_DISK) };
         Ok(Self {
@@ -81,7 +83,7 @@ impl<'a> Vfs<'a> {
             },
             root_dev: HD,
             proc_point: root.lookup(ROOT, "/proc").unwrap_or(0),
-            disks: [root, Fs::format(ram)?],
+            disks: [root, Fs::format_seeded(ram, ram_seed)?],
             mounts: [Mount::default(); 2],
             next_mount: mounts::FIRST_MOUNT,
             linkable: [[0; LINK_WORDS]; 2],
@@ -200,6 +202,22 @@ impl<'a> Vfs<'a> {
         self.disks[0].validate()?;
         self.disks[1].validate()?;
         Ok(())
+    }
+    pub fn sync_volume(&mut self, node: u16) -> Result<()> {
+        if !procfs::virtual_node(node) && volume(node) == 0 {
+            self.sync()?;
+        }
+        Ok(())
+    }
+    pub fn sync_range(&mut self, node: u16, pages: core::ops::Range<usize>) -> Result<()> {
+        let dev = &mut self.device;
+        let volume = volume(node);
+        self.disks[volume].flush_data(node & MASK, pages, |block, data| {
+            if volume == 0 {
+                dev.write(block * (BLOCK / 512), data)?;
+            }
+            Ok(())
+        })
     }
     pub fn sync(&mut self) -> Result<()> {
         self.device.sync(&mut self.disks[0])?;

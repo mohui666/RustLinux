@@ -129,7 +129,10 @@ fn run() -> std::io::Result<()> {
     let mut disk = vec![0u8; SIZE];
     let shell = fs::read(&argv[1])?;
     let commands = fs::read(&argv[2])?;
-    Fs::format(&mut disk)
+    // Use an independent generation seed for each newly formatted volume.
+    use std::hash::{BuildHasher, RandomState};
+    let generation = RandomState::new().hash_one("ext2") as u32 & 0x7fff_ffff;
+    Fs::format_seeded(&mut disk, generation)
         .and_then(|mut f| populate(&mut f, &shell, &commands))
         .map_err(|e| std::io::Error::other(format!("ext2 error {e}")))?;
     use std::io::Write;

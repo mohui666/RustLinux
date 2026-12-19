@@ -43,7 +43,7 @@ impl Kernel<'_> {
             }
             Some(Event::Epoll { .. }) => self.proc_epoll(index, out),
             Some(Event::Inotify(slot)) => self.proc_inotify(slot, out),
-            Some(Event::Pid(pid)) => {
+            Some(Event::Pid(pid, _)) => {
                 let nr = if self.pidfd_task(pid).is_some() {
                     pid as isize
                 } else {

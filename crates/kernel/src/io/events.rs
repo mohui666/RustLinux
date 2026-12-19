@@ -21,7 +21,7 @@ enum Event {
     Timer(Timer),
     Inotify(usize),
     Queue(usize),
-    Pid(usize),
+    Pid(usize, Option<i32>),
     Signal { mask: u64 },
     Epoll { cursor: usize },
 }
@@ -48,7 +48,7 @@ impl Events {
             Event::Timer(_) => "[timerfd]",
             Event::Inotify(_) => "inotify",
             Event::Queue(_) => return None,
-            Event::Pid(_) => "[pidfd]",
+            Event::Pid(..) => "[pidfd]",
             Event::Signal { .. } => "[signalfd]",
             Event::Epoll { .. } => "[eventpoll]",
         })
@@ -369,7 +369,7 @@ impl Kernel<'_> {
             }
             Event::Inotify(slot) => Ok(self.files.events.monitors.ready(slot)),
             Event::Queue(slot) => Ok(self.files.events.queues.ready(slot)),
-            Event::Pid(pid) => Ok(self.pidfd_ready(pid)),
+            Event::Pid(pid, _) => Ok(self.pidfd_ready(pid)),
         }
     }
 }

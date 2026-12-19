@@ -454,6 +454,8 @@ fn main() -> io::Result<()> {
             "ok  ext2 allocation / holes / zero ranges\n",
             "ok  rseq / memory barriers\n",
             "ok  pidfd / poll / wait / signal\n",
+            "ok  ext2 file handles / generation\n",
+            "ok  file cache / range writeback / advice\n",
             "ok  native TLS / clocks / vector IO / descriptor flags\n"
         ),
     )?;

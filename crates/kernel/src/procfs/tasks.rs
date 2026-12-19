@@ -98,7 +98,10 @@ impl Kernel<'_> {
         let same_uid = [target.id.uid, target.id.euid, target.id.saved_uid] == [caller.id.fsuid; 3];
         let same_gid = [target.id.gid, target.id.egid, target.id.saved_gid] == [caller.id.fsgid; 3];
         caller.id.has(caps::SYS_PTRACE)
-            || (same_uid && same_gid && target.id.caps.permitted & !caller.id.caps.effective == 0)
+            || (!target.nondumpable
+                && same_uid
+                && same_gid
+                && target.id.caps.permitted & !caller.id.caps.effective == 0)
     }
     pub(super) fn proc_descriptor(&self, n: u16, part: &str) -> Result<u16> {
         self.proc_id(n)?;

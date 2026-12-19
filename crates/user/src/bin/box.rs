@@ -509,6 +509,8 @@ fn check() -> Result<()> {
 
 #[path = "../atcheck.rs"]
 mod atcheck;
+#[path = "../cachecheck.rs"]
+mod cachecheck;
 #[path = "../capcheck.rs"]
 mod capcheck;
 #[path = "../clockcheck.rs"]
@@ -519,6 +521,8 @@ mod eventcheck;
 mod execatcheck;
 #[path = "../futexcheck.rs"]
 mod futexcheck;
+#[path = "../handlecheck.rs"]
+mod handlecheck;
 #[path = "../inotifycheck.rs"]
 mod inotifycheck;
 #[path = "../kernelcheck.rs"]

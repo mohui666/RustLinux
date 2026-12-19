@@ -7,6 +7,7 @@ use shared::abi::*;
 mod frame;
 mod posix;
 mod queue;
+mod resource;
 mod signalfd;
 use frame::AltStack;
 use queue::{Info, Pending};
@@ -42,6 +43,7 @@ impl Kernel<'_> {
     /// POSIX interval timers belong to the process. Count user time and
     /// profiling time across all its threads, once per scheduler tick.
     pub fn process_timers(&mut self) {
+        self.check_cpu_limits();
         for leader in 0..self.tasks.len() {
             let task = &self.tasks[leader];
             if task.state == State::Free || task.tgid != task.pid {
@@ -197,6 +199,7 @@ pub struct Signals {
     wait: Option<(u64, usize)>,
     alt: AltStack,
     timers: [Interval; 3],
+    pub(crate) rt_ticks: u64,
     posix: posix::PosixTimers,
 }
 impl Default for Signals {
@@ -212,6 +215,7 @@ impl Default for Signals {
             wait: None,
             alt: AltStack::default(),
             timers: [Interval::default(); 3],
+            rt_ticks: 0,
             posix: posix::PosixTimers::default(),
         }
     }
@@ -269,6 +273,9 @@ impl Signals {
         first(self.pending.bits & allowed).or_else(|| first(self.shared_bits & allowed))
     }
     fn next(&self) -> Option<usize> {
+        if (self.pending.bits | self.shared_bits) & bit(9) != 0 {
+            return Some(9);
+        }
         self.takeable(!self.mask & !self.wait_mask())
     }
     fn restore_wait_mask(&mut self) {

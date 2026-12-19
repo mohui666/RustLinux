@@ -1,4 +1,5 @@
 mod at;
+mod cache;
 mod descriptors;
 mod events;
 pub(crate) use events::inotify;
@@ -74,6 +75,7 @@ pub struct Files {
     pub(crate) names: [crate::vfs::Name; FILES],
     opened_by: [crate::system::Credentials; FILES],
     table: [File; FILES],
+    advice: [cache::Advice; FILES],
     pipes: [Pipe; PIPES],
     locks: locks::Locks,
     events: events::Events,
@@ -85,6 +87,7 @@ impl Files {
             names: [crate::vfs::Name::EMPTY; FILES],
             opened_by: [crate::system::Credentials::default(); FILES],
             table: [File::default(); FILES],
+            advice: [cache::Advice::default(); FILES],
             pipes: [Pipe::EMPTY; PIPES],
             events: events::Events::new(),
             locks: locks::Locks::new(),
@@ -202,6 +205,7 @@ impl Kernel<'_> {
         } else {
             Kind::Disk(n)
         };
+        self.files.advice[idx] = cache::Advice::default();
         self.files.table[idx] = File {
             kind,
             flags: if path_only {
@@ -481,6 +485,9 @@ impl Kernel<'_> {
             Kind::Disk(n) => {
                 let pos = f.pos;
                 let size = self.read_disk(n, pos, &mut buf[..len])?;
+                if size != 0 {
+                    self.files.advice[idx].read(&self.fs, n, pos, size);
+                }
                 self.files.table[idx].pos += size;
                 size
             }
@@ -668,7 +675,7 @@ impl Kernel<'_> {
             return self.socket_ioctl(s, req, ptr);
         }
         if self.files.table[idx].kind == Kind::Event {
-            return self.inotify_ioctl(idx, req, ptr);
+            return self.event_ioctl(idx, req, ptr);
         }
         if !matches!(
             self.files.table[idx].kind,

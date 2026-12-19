@@ -105,3 +105,42 @@ fn owner_ids_use_linux_ext2_high_words_and_survive_remount() -> Result<()> {
     assert_eq!((fs.meta(new)?.uid, fs.meta(new)?.gid), (0, 0));
     Ok(())
 }
+
+#[test]
+fn inode_generations_survive_unlink_reuse_and_remount() -> Result<()> {
+    let mut first = vec![0; RAM_SIZE];
+    let mut second = vec![0; RAM_SIZE];
+    let mut a = Fs::format_seeded(&mut first, 123)?;
+    let mut b = Fs::format_seeded(&mut second, 456)?;
+    let n = a.create(ROOT, "original", FILE | 0o600)?;
+    let m = b.create(ROOT, "second", FILE | 0o600)?;
+    assert_eq!(m, n);
+    let key = a.file_handle(n)?;
+    assert_eq!(b.decode_handle(key), Err(ESTALE));
+    assert_eq!(a.decode_handle([key[0], key[1] + 1]), Err(ESTALE));
+    assert_eq!(a.decode_handle([u32::MAX, key[1]]), Err(ESTALE));
+    a.link_inode(n, ROOT, "hard")?;
+    a.unlink(ROOT, "original", Remove::File)?;
+    assert_eq!(a.decode_handle(key)?, n);
+    assert_eq!(a.aliases(n).next().ok_or(ENOENT)??, (ROOT, "hard"));
+    a.rename(ROOT, "hard", ROOT, "moved")?;
+    let mut a = Fs::mount(&mut first)?;
+    assert_eq!(a.decode_handle(key)?, n);
+    assert_eq!(a.aliases(n).next().ok_or(ENOENT)??, (ROOT, "moved"));
+    let mut bytes = [0u8; 4];
+    a.raw_read(TABLE + (usize::from(n) - 1) * 128 + 100, &mut bytes)?;
+    assert_eq!(u32::from_le_bytes(bytes), key[1]);
+    a.unlink(ROOT, "moved", Remove::File)?;
+    assert_eq!(a.decode_handle(key), Err(ESTALE));
+    a.reclaim(n)?;
+    let mut a = Fs::mount(&mut first)?;
+    assert_eq!(a.decode_handle(key), Err(ESTALE));
+    let fresh = a.create(ROOT, "replacement", FILE | 0o600)?;
+    assert_eq!(fresh, n);
+    let new_key = a.file_handle(fresh)?;
+    assert_ne!(new_key, key);
+    let a = Fs::mount(&mut first)?;
+    assert_eq!(a.decode_handle(key), Err(ESTALE));
+    assert_eq!(a.decode_handle(new_key)?, fresh);
+    Ok(())
+}

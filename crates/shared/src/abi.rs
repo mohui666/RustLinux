@@ -176,6 +176,7 @@ native_calls! {
     IOPL = 172,
     IOPERM = 173,
     GETTID = 186,
+    READAHEAD = 187,
     SETXATTR = 188,
     LSETXATTR = 189,
     FSETXATTR = 190,
@@ -197,6 +198,7 @@ native_calls! {
     GETDENTS64 = 217,
     SET_TID_ADDRESS = 218,
     SEMTIMEDOP = 220,
+    FADVISE64 = 221,
     TIMER_CREATE = 222,
     TIMER_SETTIME = 223,
     TIMER_GETTIME = 224,
@@ -241,6 +243,7 @@ native_calls! {
     GET_ROBUST_LIST = 274,
     SPLICE = 275,
     TEE = 276,
+    SYNC_FILE_RANGE = 277,
     VMSPLICE = 278,
     UTIMENSAT = 280,
     EPOLL_PWAIT = 281,
@@ -262,7 +265,10 @@ native_calls! {
     TGSIGQUEUEINFO = 297,
     RECVMMSG = 299,
     PRLIMIT64 = 302,
+    NAME_TO_HANDLE_AT = 303,
+    OPEN_BY_HANDLE_AT = 304,
     CLOCK_ADJTIME = 305,
+    SYNCFS = 306,
     SENDMMSG = 307,
     GETCPU = 309,
     SCHED_SETATTR = 314,
@@ -286,6 +292,7 @@ native_calls! {
     FACCESSAT2 = 439,
     EPOLL_PWAIT2 = 441,
     FUTEX_WAITV = 449,
+    CACHESTAT = 451,
     FCHMODAT2 = 452,
     FUTEX_WAKE = 454,
     FUTEX_WAIT = 455,
@@ -358,6 +365,7 @@ pub const ESRCH: isize = -3;
 pub const EOVERFLOW: isize = -75;
 pub const EIO: isize = -5;
 pub const ENXIO: isize = -6;
+pub const ESTALE: isize = -116;
 pub const E2BIG: isize = -7;
 pub const ENOEXEC: isize = -8;
 pub const EBADF: isize = -9;

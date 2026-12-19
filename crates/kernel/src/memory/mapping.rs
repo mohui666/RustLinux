@@ -108,6 +108,77 @@ impl Memory {
         }
         Ok(())
     }
+    pub fn flush_volume(&self, fs: &mut Vfs<'_>, node: u16, now: u32) -> Result<()> {
+        for page in self
+            .cache
+            .0
+            .iter()
+            .filter(|p| p.node != 0 && p.node >> 13 == node >> 13)
+        {
+            page.write(fs, now)?;
+        }
+        Ok(())
+    }
+    pub fn flush_range(
+        &self,
+        fs: &mut Vfs<'_>,
+        node: u16,
+        pages: core::ops::Range<usize>,
+        now: u32,
+    ) -> Result<()> {
+        for page in self
+            .cache
+            .0
+            .iter()
+            .filter(|p| p.node == node && pages.contains(&(p.offset / PAGE)))
+        {
+            page.write(fs, now)?;
+        }
+        Ok(())
+    }
+    pub fn cache_stats(
+        &self,
+        fs: &Vfs<'_>,
+        node: u16,
+        pages: core::ops::Range<usize>,
+    ) -> Result<[u64; 5]> {
+        let (volume, ino) = fs.split(node);
+        let len = volume.len(ino)?;
+        let mut counts = [0; 5];
+        for index in pages.clone() {
+            if let Some((_, dirty)) = volume.cached_block(ino, index)? {
+                counts[0] += 1;
+                counts[1] += u64::from(dirty);
+            }
+        }
+        // A MAP_SHARED write can be newer than the volume buffer. Never
+        // count both copies or force a writeback just to query statistics.
+        for page in self
+            .cache
+            .0
+            .iter()
+            .filter(|p| p.node == node && pages.contains(&(p.offset / PAGE)))
+        {
+            let data = volume.cached_block(ino, page.offset / PAGE)?;
+            if data.is_none() {
+                counts[0] += 1;
+            }
+            if page.writable && !data.is_some_and(|(_, dirty)| dirty) {
+                let n = len.saturating_sub(page.offset).min(PAGE);
+                // SAFETY: the mapped frame is pinned by the shared cache,
+                // the size is bounded by PAGE, and the guest is stopped.
+                let bytes = unsafe { core::slice::from_raw_parts(page.frame as *const u8, n) };
+                if let Some((source, _)) = data {
+                    counts[1] += u64::from(bytes != &source[..n]);
+                } else {
+                    counts[1] += u64::from(bytes.iter().any(|b| *b != 0));
+                }
+            }
+        }
+        // There is no eviction or outstanding asynchronous writeback in
+        // the single-CPU, pinned-volume backend.
+        Ok(counts)
+    }
     pub fn flush_pages(&self, fs: &mut Vfs<'_>, node: Option<u16>, now: u32) -> Result<()> {
         for b in self
             .cache

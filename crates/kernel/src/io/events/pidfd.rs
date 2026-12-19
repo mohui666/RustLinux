@@ -1,6 +1,7 @@
 //! PID handles track identity, never the reusable task slot. The process
 //! allocator issues monotonic IDs and refuses wraparound. After reaping, an
 //! old descriptor stays readable with POLLHUP and cannot name another task.
+mod info;
 use super::*;
 use crate::{memory::Memory, process::Task};
 use ready::{HUP, RDNORM};
@@ -26,7 +27,7 @@ impl PidfdReservation {
     }
 
     pub(crate) fn install(self, kernel: &mut Kernel<'_>, pid: usize, thread: bool) {
-        kernel.install_event_at(self.fd, self.index, Event::Pid(pid), CLOEXEC);
+        kernel.install_event_at(self.fd, self.index, Event::Pid(pid, None), CLOEXEC);
         if thread {
             kernel.files.table[self.index].flags |= PIDFD_THREAD;
         }
@@ -63,7 +64,7 @@ impl Kernel<'_> {
     /// then reports ECHILD, while operations requiring a task report ESRCH.
     pub fn pidfd_target(&self, fd: usize) -> Result<(usize, bool, bool)> {
         let index = self.file(fd as u32 as usize)?;
-        let Some(Event::Pid(pid)) = self.files.events.objects[index] else {
+        let Some(Event::Pid(pid, _)) = self.files.events.objects[index] else {
             return Err(EBADF);
         };
         let flags = self.files.table[index].flags;
@@ -82,7 +83,7 @@ impl Kernel<'_> {
                 if flags & PIDFD_THREAD == 0 && t.pid != t.tgid {
                     return Err(ENOENT);
                 }
-                let fd = self.install_event(Event::Pid(pid), flags | CLOEXEC)?;
+                let fd = self.install_event(Event::Pid(pid, None), flags | CLOEXEC)?;
                 let index = self.file(fd)?;
                 self.files.table[index].flags |= flags & PIDFD_THREAD;
                 Ok(fd)

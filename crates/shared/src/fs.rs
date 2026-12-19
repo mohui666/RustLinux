@@ -1,6 +1,8 @@
 //! Single-group ext2 for the kernel and the host image builder. The two
 //! use the same 4 KiB block layout and variable-length directory records.
+mod cache;
 mod entries;
+mod handles;
 pub mod sparse;
 mod xattr;
 use crate::abi::*;
@@ -98,6 +100,9 @@ impl<'a> Fs<'a> {
         Self::mount(disk)
     }
     pub fn format(disk: &'a mut [u8]) -> Result<Self> {
+        Self::format_seeded(disk, 1)
+    }
+    pub fn format_seeded(disk: &'a mut [u8], generation: u32) -> Result<Self> {
         if !valid_size(disk.len()) {
             return Err(EINVAL);
         }
@@ -126,6 +131,9 @@ impl<'a> Fs<'a> {
             }
         }
         fs.init_inode(ROOT, DIR | 0o755)?;
+        // The root never gets recycled. Its generation seeds new inode slots
+        // on this volume, even across cold boots.
+        fs.put32(fs.inode(ROOT)? + handles::GENERATION, generation.max(1));
         fs.init_directory(ROOT, ROOT)?;
         Ok(fs)
     }
@@ -267,7 +275,9 @@ impl<'a> Fs<'a> {
     }
     fn init_inode(&mut self, n: u16, mode: u16) -> Result<()> {
         let off = self.inode(n)?;
+        let generation = self.new_generation(n)?;
         self.bytes(off, INODE_SIZE).fill(0);
+        self.put32(off + handles::GENERATION, generation);
         self.put16(off, mode);
         self.put16(off + 26, 1);
         if mode & 0xf000 == DIR {
@@ -880,7 +890,9 @@ impl<'a> Fs<'a> {
         if self.is_dir(n)? {
             self.put16(GROUP + 16, self.u16(GROUP + 16).checked_sub(1).ok_or(EIO)?);
         }
+        let generation = self.generation(n)?;
         self.bytes(off, INODE_SIZE).fill(0);
+        self.put32(off + handles::GENERATION, generation);
         self.release(IMAP, usize::from(n));
         Ok(())
     }
