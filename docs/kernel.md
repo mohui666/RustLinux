@@ -33,9 +33,9 @@ RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进�
 
 [ext2 读写器](../crates/shared/src/fs.rs) 与镜像制作工具共享表示，采用[单块组布局](https://www.nongnu.org/ext2-doc/ext2.html)。根盘为 128 MiB，块长 4 KiB，共 4096 个 inode。启动时读取块位图以及已分配的块。写入时用脏位图跟踪变化，刷盘只提交改过的块。目录项用变长记录，文件支持直接块、一级和二级间接块、稀疏区间、截断、硬链接及符号链接。名称最多 255 字节，系统路径缓冲区为 512 字节。[用户扩展属性](../crates/shared/src/fs/xattr.rs) 在 inode 外使用独立 ext2 属性块，按名称排序。共享块修改时先复制，删除最后一个引用时回收。仅挂载受支持的几何布局。没有日志恢复和多块组支持。
 
-[按目录描述符访问文件](../crates/kernel/src/io/at.rs)的路径遍历支持 openat2 解析限制、符号链接、挂载点和根目录边界。文件信息可用 statx 或 fstat 读取。execveat 支持相对目录和空路径执行。sendfile、splice、tee、vmsplice 与 copy_file_range 通过[内核缓冲区](../crates/kernel/src/io/transfer.rs)传递数据。[文件锁](../crates/kernel/src/io/locks.rs) 分别维护整文件锁、进程记录锁和打开文件描述锁，支持阻塞等待及 /proc/locks 查询。创建匿名临时文件后可以用 linkat 发布，renameat2 支持原子交换目录项。[inotify](../crates/kernel/src/io/events/inotify.rs) 提供文件和目录监听、重命名配对、溢出通知和卸载事件。事件等待使用 [poll、epoll、eventfd 和 timerfd](../crates/kernel/src/io/events.rs)。
+[按目录描述符访问文件](../crates/kernel/src/io/at.rs)的路径遍历支持 openat2 解析限制、符号链接、挂载点和根目录边界。文件信息可用 statx 或 fstat 读取。execveat 支持相对目录和空路径执行。sendfile、splice、tee、vmsplice 与 copy_file_range 通过[内核缓冲区](../crates/kernel/src/io/transfer.rs)传递数据。[文件锁](../crates/kernel/src/io/locks.rs) 分别维护整文件锁、进程记录锁和打开文件描述锁，支持阻塞等待及 /proc/locks 查询。创建匿名临时文件后可以用 linkat 发布，renameat2 支持原子交换目录项。[inotify](../crates/kernel/src/io/events/inotify.rs) 提供文件和目录监听、重命名配对、溢出通知和卸载事件。通过 [signalfd](../crates/kernel/src/signal/signalfd.rs) 可以按掩码读取当前任务的待处理信号。事件等待使用 [poll、epoll、eventfd 和 timerfd](../crates/kernel/src/io/events.rs)。
 
-[procfs](../crates/kernel/src/procfs.rs) 按读取时状态生成只读内容，提供 task、fd、fdinfo、maps、cmdline、environ、auxv、limits、exe、cwd 和 root 等条目。用 `cat /proc/self/status` 查看调用者，用 `cat /proc/meminfo` 观察内存或交换，用 `ls /proc/net` 查找网络表。
+[procfs](../crates/kernel/src/procfs.rs) 按读取时状态生成只读内容，提供 task、fd、fdinfo、maps、cmdline、environ、auxv、limits、exe、cwd 和 root 等条目。[挂载信息](../crates/kernel/src/vfs/mounts.rs) 中的路径按字段转义，mountinfo、fdinfo、statx 使用同一套挂载标识。可以执行 `mount /dev/ram /mnt ro` 挂载只读 ext2 卷，用 `umount /mnt` 卸载。用 `cat /proc/self/status` 查看调用者，用 `cat /proc/meminfo` 观察内存或交换，用 `ls /proc/net` 查找网络表。
 
 ## 网络数据路径
 

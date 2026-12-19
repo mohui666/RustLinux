@@ -2,6 +2,7 @@
 //! description, not by a process's fd. dup and fork therefore share counters,
 //! timer expirations, and epoll interests until the last reference is closed.
 mod epoll;
+mod fdinfo;
 pub(crate) mod inotify;
 mod ready;
 use super::*;
@@ -17,6 +18,7 @@ enum Event {
     Counter { value: u64, semaphore: bool },
     Timer(Timer),
     Inotify(usize),
+    Signal { mask: u64 },
     Epoll { cursor: usize },
 }
 
@@ -39,6 +41,7 @@ impl Events {
             Event::Counter { .. } => "[eventfd]",
             Event::Timer(_) => "[timerfd]",
             Event::Inotify(_) => "inotify",
+            Event::Signal { .. } => "[signalfd]",
             Event::Epoll { .. } => "[eventpoll]",
         })
     }
@@ -124,6 +127,9 @@ impl Kernel<'_> {
                 self.install_event(Event::Epoll { cursor: 0 }, flags)
             }
             EPOLL_CTL => self.epoll_ctl(a, b, c, d),
+            SIGNALFD | SIGNALFD4 => {
+                self.signal_fd(a as i32, b, c, if op == SIGNALFD4 { d } else { 0 })
+            }
             EVENTFD | EVENTFD2 => {
                 let flags = if op == EVENTFD2 { b } else { 0 };
                 if flags & !(EFD_SEMAPHORE | NONBLOCK | CLOEXEC) != 0 {
@@ -172,6 +178,33 @@ impl Kernel<'_> {
             self.files.views[task.files_id].cloexec |= 1 << fd;
         }
         Ok(fd)
+    }
+
+    fn signal_fd(&mut self, fd: i32, ptr: usize, size: usize, flags: usize) -> Result<usize> {
+        if size != size_of::<u64>() {
+            return Err(EINVAL);
+        }
+        let mut raw = [0; 8];
+        self.tasks[self.current].space.read(ptr, &mut raw)?;
+        if flags & !(NONBLOCK | CLOEXEC) != 0 {
+            return Err(EINVAL);
+        }
+        let mask = u64::from_le_bytes(raw) & !crate::signal::UNBLOCKABLE;
+        if fd == -1 {
+            return self.install_event(Event::Signal { mask }, flags);
+        }
+        // Only the mask can be changed. Duplicates reference the same
+        // signalfd, with per-descriptor close-on-exec state left intact.
+        let index = self.file(fd as usize)?;
+        let Some(Event::Signal { mask: saved }) = &mut self.files.events.objects[index] else {
+            return Err(EINVAL);
+        };
+        *saved = mask;
+        self.files
+            .events
+            .interests
+            .notify(index, IN | ready::RDNORM);
+        Ok(fd as usize)
     }
 
     fn timer_control(
@@ -241,6 +274,16 @@ impl Kernel<'_> {
         if let Some(Event::Inotify(slot)) = self.files.events.objects[index] {
             return self.inotify_io(slot, index, addr, count, op);
         }
+        if op == READ
+            && let Some(Event::Signal { mask }) = self.files.events.objects[index]
+        {
+            return self.read_signalfd(
+                mask,
+                addr,
+                count,
+                self.files.table[index].flags & NONBLOCK != 0,
+            );
+        }
         if count < 8 {
             return Err(EINVAL);
         }
@@ -302,6 +345,9 @@ impl Kernel<'_> {
             }
             Event::Timer(timer) => Ok(u32::from(timer.pending(timer.now(self)?) != 0) * IN),
             Event::Epoll { .. } => self.epoll_ready(index),
+            Event::Signal { mask } => {
+                Ok(u32::from(self.tasks[self.current].signalfd_ready(mask)) * (IN | ready::RDNORM))
+            }
             Event::Inotify(slot) => Ok(self.files.events.monitors.ready(slot)),
         }
     }

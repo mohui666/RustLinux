@@ -167,7 +167,8 @@ impl Kernel<'_> {
                 dir = self.proc_self(node)?;
                 continue;
             }
-            if procfs::is_link(node) {
+            // /proc/mounts is an ordinary relative symlink to self/mounts.
+            if procfs::is_link(node) && node != procfs::MOUNT_LINK {
                 if policy & NO_MAGICLINKS != 0 {
                     return Err(ELOOP);
                 }

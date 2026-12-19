@@ -7,6 +7,7 @@ use shared::abi::*;
 mod frame;
 mod posix;
 mod queue;
+mod signalfd;
 use frame::AltStack;
 use queue::{Info, Pending};
 pub const QUEUE_LEN: usize = 16;
@@ -135,7 +136,7 @@ const ONSTACK: usize = 0x0800_0000;
 const RESTART: usize = 0x1000_0000;
 const NODEFER: usize = 0x4000_0000;
 const RESETHAND: usize = 0x8000_0000;
-const UNBLOCKABLE: u64 = (1 << 8) | (1 << 18);
+pub(crate) const UNBLOCKABLE: u64 = (1 << 8) | (1 << 18);
 const STOP_MASK: u64 = 15 << 18;
 const CHILD: usize = 17;
 

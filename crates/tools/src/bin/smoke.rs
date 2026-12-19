@@ -318,7 +318,49 @@ fn coverage() -> io::Result<()> {
     );
     Ok(())
 }
-fn prepare_test_disk(probe: bool, alpine: Option<&std::path::Path>) -> io::Result<()> {
+// The tools run inside the guest against a separate filesystem, never the
+// mounted root. Check their output and the exit status in the same shell.
+fn ext2_fixture() -> io::Result<Vec<u8>> {
+    use shared::fs::{FILE, Fs, RAM_SIZE, ROOT};
+    let mut img = vec![0; RAM_SIZE];
+    let disk_error = |e| io::Error::other(format!("ext2 test fixture ({e})"));
+    let mut volume = Fs::format(&mut img).map_err(disk_error)?;
+    let ino = volume
+        .create(ROOT, "sample", FILE | 0o644)
+        .map_err(disk_error)?;
+    volume
+        .write(ino, 0, b"RustLinux ext2 image\n")
+        .map_err(disk_error)?;
+    volume
+        .set_xattr(ino, b"user.rustlinux", Some(b"ext2-persist"), 0)
+        .map_err(disk_error)?;
+    Ok(img)
+}
+fn check_ext2_tools(g: &mut Guest) -> io::Result<()> {
+    let output =
+        g.command("/bin/busybox sh -c '/bin/e2fsck -fn /tmp/volume.img && echo fsck-ok'")?;
+    ensure!(
+        output.ends_with("fsck-ok\n")
+            && (1..=5).all(|p| output.contains(&format!("Pass {p}:")))
+            && !output.contains("missing mtab")
+            && !output.contains("ext2fs_check_if_mount"),
+        format!("e2fsck failed: {output}")
+    )?;
+    for (op, expected) in [
+        ("cat", "RustLinux ext2 image\n"),
+        ("ea_list", "user.rustlinux (12) = \"ext2-persist\"\n"),
+    ] {
+        let output = g.command(&format!("/bin/debugfs -R '{op} /sample' /tmp/volume.img"))?;
+        ensure!(
+            output.ends_with(expected),
+            format!("debugfs {op}: {output}")
+        )?;
+    }
+    g.verify_output("rm /tmp/volume.img", "")?;
+    println!("ok: dynamic e2fsck (five passes, exit 0) and debugfs (file and xattr)");
+    Ok(())
+}
+fn prepare_test_disk(probe: bool, alpine: Option<&std::path::Path>, e2fs: bool) -> io::Result<()> {
     use shared::fs::{FILE, Fs, ROOT};
     if !probe && alpine.is_none() {
         fs::copy(out("root.img"), out("test-root.img"))?;
@@ -353,13 +395,33 @@ fn prepare_test_disk(probe: bool, alpine: Option<&std::path::Path>) -> io::Resul
         ] {
             insert(dst, fs::read(path.join(src))?)?;
         }
+        if e2fs {
+            for name in ["e2fsck", "debugfs"] {
+                insert(&format!("/bin/{name}"), fs::read(path.join(name))?)?;
+            }
+            for name in [
+                "libblkid.so.1",
+                "libcom_err.so.2",
+                "libe2p.so.2",
+                "libeconf.so.0",
+                "libext2fs.so.2",
+                "libss.so.2",
+                "libuuid.so.1",
+            ] {
+                insert(&format!("/lib/{name}"), fs::read(path.join(name))?)?;
+            }
+            insert("/tmp/volume.img", ext2_fixture()?)?;
+        }
     }
     fs::write(out("test-root.img"), disk)
 }
 fn main() -> io::Result<()> {
     let probe = std::env::args().any(|s| s == "--linux-probe");
     let alpine = std::env::var_os("RUSTLINUX_ALPINE").map(std::path::PathBuf::from);
-    prepare_test_disk(probe, alpine.as_deref())?;
+    let e2fs = alpine
+        .as_ref()
+        .is_some_and(|dir| dir.join("e2fsck").is_file());
+    prepare_test_disk(probe, alpine.as_deref(), e2fs)?;
     let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
         .local_addr()?
         .port();
@@ -387,6 +449,9 @@ fn main() -> io::Result<()> {
         )?;
         g.verify_output("/bin/busybox uname -m", "x86_64\n")?;
         println!("ok: Alpine BusyBox, static PIE and dynamic PIE with musl PT_INTERP");
+        if e2fs {
+            check_ext2_tools(&mut g)?;
+        }
     }
     g.verify_output(
         "check",
@@ -434,6 +499,8 @@ fn main() -> io::Result<()> {
             "ok  inotify / poll / rename pairs / overflow\n",
             "ok  lazy memory / remap / lock / seal / advice\n",
             "ok  temporary inodes / timestamps / exchange\n",
+            "ok  mounts / mount IDs / read-only state\n",
+            "ok  signalfd / poll\n",
             "ok  native TLS / clocks / vector IO / descriptor flags\n"
         ),
     )?;
@@ -518,11 +585,11 @@ fn main() -> io::Result<()> {
     g.verify_output("echo discard > /tmp/null", "")?;
     g.verify_output("mount /dev/ram /mnt", "")?;
     g.verify_output("echo ram > /mnt/a", "")?;
-    g.verify_output("umount /dev/ram", "")?;
+    g.verify_output("umount /mnt", "")?;
     g.verify_output("mount /dev/ram /mnt ro", "")?;
     g.verify_output("cat /mnt/a", "ram\n")?;
     g.verify_output("touch /mnt/b", "touch: read-only filesystem\n")?;
-    g.verify_output("umount /dev/ram", "")?;
+    g.verify_output("umount /mnt", "")?;
     g.verify_output("cd /home", "")?;
     g.verify_output("mkdir demo", "")?;
     g.verify_output("cd demo", "")?;

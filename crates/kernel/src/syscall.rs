@@ -149,8 +149,8 @@ impl Kernel<'_> {
             | RENAMEAT2 | STATX | OPENAT2 | FACCESSAT2 | FCHMODAT2 => self.at_call(op, args),
             POLL | EPOLL_CREATE | EPOLL_WAIT | EPOLL_CTL | PSELECT6 | PPOLL | EPOLL_PWAIT
             | EVENTFD | EVENTFD2 | EPOLL_CREATE1 | EPOLL_PWAIT2 | TIMERFD_CREATE | INOTIFY_INIT
-            | INOTIFY_ADD_WATCH | INOTIFY_RM_WATCH | INOTIFY_INIT1 | TIMERFD_SETTIME
-            | TIMERFD_GETTIME => self.event_call(op, args),
+            | INOTIFY_ADD_WATCH | INOTIFY_RM_WATCH | INOTIFY_INIT1 | TIMERFD_SETTIME | SIGNALFD
+            | SIGNALFD4 | TIMERFD_GETTIME => self.event_call(op, args),
             FLOCK => self.flock(a, b),
             FUTEX | FUTEX_WAITV | FUTEX_WAIT | FUTEX_WAKE | FUTEX_REQUEUE => self.futex(op, args),
             SET_ROBUST_LIST | GET_ROBUST_LIST => self.robust(op, a, b, c),
@@ -208,7 +208,7 @@ impl Kernel<'_> {
                     LSTAT => self.stat(Some(self.nofollow(path)?), 0, b),
                     READLINK => self.readlink(path, b, c),
                     STAT => self.stat(Some(self.resolve(path)?), 0, b),
-                    UMOUNT => self.mount(path, None, 0),
+                    UMOUNT => self.mount(path, None, b),
                     LINK | MOUNT | SYMLINK | RENAME => {
                         let mut other = [0; MAX_PATH];
                         let dest = self.tasks[i].space.cstr(b, &mut other)?;
@@ -219,7 +219,11 @@ impl Kernel<'_> {
                         } else if op == LINK {
                             self.hard_link(path, dest)
                         } else {
-                            self.mount(path, Some(dest), c)
+                            let mut kind = [0; MAX_PATH];
+                            if self.tasks[i].space.cstr(c, &mut kind)? != "ext2" {
+                                return Err(ENODEV);
+                            }
+                            self.mount(path, Some(dest), d)
                         }
                     }
                     _ => self.path_op(op, path, b, c),

@@ -1,5 +1,6 @@
 //! Inode handles reserve the upper three bits for the volume index.
 //! Paths are traversed component by component, including mount crossings.
+mod mounts;
 mod name;
 mod path;
 use crate::{
@@ -18,10 +19,22 @@ pub const MEDIA: u16 = 0xfe20;
 const MASK: u16 = 0x1fff;
 const LINK_WORDS: usize = MASK as usize / 64 + 1;
 static mut RAM_DISK: [u8; RAM_SIZE] = [0; RAM_SIZE];
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Mount {
     point: u16,
     readonly: bool,
+    id: u64,
+    source: [u8; MAX_PATH],
+}
+impl Default for Mount {
+    fn default() -> Self {
+        Self {
+            point: 0,
+            readonly: false,
+            id: 0,
+            source: [0; MAX_PATH],
+        }
+    }
 }
 pub struct Vfs<'a> {
     device: disk::Disk,
@@ -30,6 +43,7 @@ pub struct Vfs<'a> {
     proc_point: u16,
     disks: [Fs<'a>; 2],
     mounts: [Mount; 2],
+    next_mount: u64,
     // Only unlinked O_TMPFILE inodes without O_EXCL can gain a first link.
     linkable: [[u64; LINK_WORDS]; 2],
 }
@@ -49,7 +63,7 @@ fn index(dev: u16, root: u16) -> Result<usize> {
 impl<'a> Vfs<'a> {
     pub fn dev(&self, n: u16) -> u16 {
         if procfs::virtual_node(n) {
-            return 0x00ff;
+            return mounts::PROC_DEVICE;
         }
         [self.root_dev, RAM][volume(n)]
     }
@@ -67,6 +81,7 @@ impl<'a> Vfs<'a> {
             proc_point: root.lookup(ROOT, "/proc").unwrap_or(0),
             disks: [root, Fs::format(ram)?],
             mounts: [Mount::default(); 2],
+            next_mount: mounts::FIRST_MOUNT,
             linkable: [[0; LINK_WORDS]; 2],
         })
     }
@@ -111,6 +126,9 @@ impl<'a> Vfs<'a> {
         self.touch(n, now, false)
     }
     pub fn len(&self, n: u16) -> Result<usize> {
+        if n == procfs::MOUNT_LINK {
+            return Ok(procfs::MOUNT_TARGET.len());
+        }
         if procfs::virtual_node(n) {
             return Ok(0);
         }
@@ -131,6 +149,12 @@ impl<'a> Vfs<'a> {
         self.disks[volume(n)].truncate(n & MASK)
     }
     pub fn read(&self, n: u16, pos: usize, out: &mut [u8]) -> Result<usize> {
+        if n == procfs::MOUNT_LINK {
+            let bytes = procfs::MOUNT_TARGET.get(pos..).unwrap_or_default();
+            let len = bytes.len().min(out.len());
+            out[..len].copy_from_slice(&bytes[..len]);
+            return Ok(len);
+        }
         if procfs::virtual_node(n) {
             return Err(EINVAL);
         }
@@ -342,7 +366,7 @@ impl Kernel<'_> {
             return Err(EINVAL);
         }
         let mut data = [0; BLOCK];
-        let len = if procfs::is_link(n) {
+        let len = if procfs::is_link(n) && n != procfs::MOUNT_LINK {
             self.proc_readlink(n, &mut data)?.min(count)
         } else {
             self.fs.read(n, 0, &mut data[..count.min(BLOCK)])?
@@ -519,50 +543,5 @@ impl Kernel<'_> {
             self.fs.reclaim(n)?;
         }
         Ok(())
-    }
-    pub fn mount(&mut self, path: &str, target: Option<&str>, flags: usize) -> Result<usize> {
-        self.tasks[self.current].id.root()?;
-        let m = self.fs.meta(self.resolve(path)?)?;
-        if m.mode & 0xf000 != BLK {
-            return Err(ENODEV);
-        }
-        let v = index(m.device, self.fs.root_dev)?;
-        if v == 0 {
-            return Err(EBUSY);
-        }
-        if let Some(dir) = target {
-            let point = self.resolve(dir)?;
-            if !self.fs.is_dir(point)? {
-                return Err(ENOTDIR);
-            }
-            if point & MASK == ROOT || self.fs.mounts[v].point != 0 || volume(point) != 0 {
-                return Err(EBUSY);
-            }
-            self.fs.block(m.device)?.validate()?;
-            self.fs.mounts[v] = Mount {
-                point,
-                readonly: flags & 1 != 0,
-            };
-        } else {
-            if self.fs.mounts[v].point == 0 {
-                return Err(EINVAL);
-            }
-            if self.tasks.iter().any(|t| {
-                !matches!(t.state, State::Free | State::Zombie(_))
-                    && (volume(t.cwd) == v
-                        || volume(t.root) == v
-                        || volume(t.exe) == v
-                        || volume(t.space.library) == v
-                        || volume(t.space.interp) == v)
-            }) || self.files.volume_busy(v)
-                || self.mem.mapped_volume(v)
-            {
-                return Err(EBUSY);
-            }
-            self.fs.sync()?;
-            self.fs.mounts[v] = Mount::default();
-            self.notify_unmount(v);
-        }
-        Ok(0)
     }
 }

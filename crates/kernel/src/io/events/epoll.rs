@@ -130,6 +130,41 @@ impl Events {
 }
 
 impl Kernel<'_> {
+    pub(super) fn proc_epoll(
+        &self,
+        index: usize,
+        out: &mut impl core::fmt::Write,
+    ) -> core::fmt::Result {
+        for w in self
+            .files
+            .events
+            .interests
+            .entries
+            .iter()
+            .flatten()
+            .filter(|w| w.owner == index)
+        {
+            let file = self.files.table[w.target];
+            let (ino, dev) = match file.kind {
+                Kind::Terminal(n, _) | Kind::Device(n, _) | Kind::Disk(n) => self.fdinfo_node(n),
+                _ => (0, 0),
+            };
+            let mask = if w.armed {
+                w.mask | ERR | HUP
+            } else {
+                w.mask & (ONESHOT | EDGE)
+            };
+            writeln!(
+                out,
+                "tfd: {:8} events: {mask:8x} data: {:16x}  pos:{} ino:{ino:x} sdev:{dev:x}",
+                w.fd,
+                u64::from_le_bytes(w.data),
+                file.pos
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn epoll_ctl(
         &mut self,
         epfd: usize,

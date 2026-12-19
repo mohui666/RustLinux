@@ -178,6 +178,26 @@ impl Events {
 }
 
 impl Kernel<'_> {
+    pub(super) fn proc_inotify(
+        &self,
+        slot: usize,
+        out: &mut impl core::fmt::Write,
+    ) -> core::fmt::Result {
+        for w in self.files.events.monitors.slots[slot]
+            .marks
+            .iter()
+            .flatten()
+        {
+            let (ino, dev) = self.fdinfo_node(w.node);
+            writeln!(
+                out,
+                "inotify wd:{:x} ino:{ino:x} sdev:{dev:x} mask:{:x} ignored_mask:0",
+                w.wd, w.mask
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn inotify_call(&mut self, op: usize, [a, b, c, ..]: [usize; 6]) -> Result<usize> {
         if op == INOTIFY_INIT || op == INOTIFY_INIT1 {
             let flags = if op == INOTIFY_INIT1 { a } else { 0 };

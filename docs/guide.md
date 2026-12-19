@@ -77,6 +77,8 @@ netstat
 
 如已准备好来自同一 x86-64 Alpine 发行版的 `busybox.static`、`busybox` 和 `ld-musl-x86_64.so.1`，把这三个已验证的文件放在同一临时目录，然后运行 `RUSTLINUX_ALPINE=/path/to/fixtures make -j1 smoke`。额外测试会让动态版 BusyBox 通过 musl 运行 Shell 管道。默认构建不下载或分发这些文件。
 
+如果该目录含有原版 `e2fsck`，回归还要求同一发行版的 `debugfs`、`libblkid.so.1`、`libcom_err.so.2`、`libe2p.so.2`、`libeconf.so.0`、`libext2fs.so.2`、`libss.so.2` 和 `libuuid.so.1`。工具在客体内读取独立的 ext2 测试镜像。回归检查文件系统的五个检查阶段、退出状态、文件内容和扩展属性。
+
 在上游 Linux 源码树中找到 `arch/x86/entry/syscalls/syscall_64.tbl`。执行 `make smoke` 后运行 `scripts/check-uapi /path/to/syscall_64.tbl --missing`。工具核对名称、编号和三次启动的成功记录。分母包含 common 和 64 记录中的过时槽位，排除 x32。比例只描述调用入口的实测范围，无法代表系统功能完成度。
 
 ## 来源

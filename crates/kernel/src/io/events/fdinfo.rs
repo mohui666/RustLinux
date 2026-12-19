@@ -1,0 +1,55 @@
+//! Add type-specific lines to the streaming /proc/<pid>/fdinfo/<fd> view.
+//! Reading fdinfo must not consume events, expire a timer, or rearm epoll.
+use super::*;
+use core::fmt;
+
+impl Kernel<'_> {
+    pub fn proc_event_info(
+        &self,
+        task: usize,
+        fd: usize,
+        out: &mut impl fmt::Write,
+    ) -> fmt::Result {
+        let Some(index) = self.files.views[self.tasks[task].files_id]
+            .fds
+            .get(fd)
+            .copied()
+            .flatten()
+        else {
+            return Ok(());
+        };
+        match self.files.events.objects[index] {
+            Some(Event::Counter { value, semaphore }) => {
+                writeln!(out, "eventfd-count: {value:16x}")?;
+                writeln!(out, "eventfd-id: {index}")?;
+                writeln!(out, "eventfd-semaphore: {}", u8::from(semaphore))
+            }
+            Some(Event::Signal { mask }) => writeln!(out, "sigmask:\t{mask:016x}"),
+            Some(Event::Timer(timer)) => {
+                let now = timer.now(self).map_err(|_| fmt::Error)?;
+                let left = timer.next(now).unwrap_or(now) - now;
+                writeln!(out, "clockid: {}", timer.clock)?;
+                writeln!(out, "ticks: {}", timer.pending(now))?;
+                writeln!(out, "settime flags: 0{:o}", u8::from(timer.absolute))?;
+                for (name, time) in [("it_value", left), ("it_interval", timer.period)] {
+                    writeln!(
+                        out,
+                        "{name}: ({}, {})",
+                        time / NANOS_PER_SECOND,
+                        time % NANOS_PER_SECOND
+                    )?;
+                }
+                Ok(())
+            }
+            Some(Event::Epoll { .. }) => self.proc_epoll(index, out),
+            Some(Event::Inotify(slot)) => self.proc_inotify(slot, out),
+            None => Ok(()),
+        }
+    }
+
+    // fdinfo prints the kernel dev_t, with 20 bits for the minor number.
+    pub(super) fn fdinfo_node(&self, node: u16) -> (u16, u32) {
+        let dev = u32::from(self.fs.dev(node));
+        (node & 0x1fff, (dev >> 8) << 20 | (dev & 0xff))
+    }
+}

@@ -240,9 +240,17 @@ fn lifetime(fd: usize) -> Result<()> {
     ensure!(data.is_empty());
 
     // A watch is not a busy mount reference. Successful unmount removes it.
-    pair(MOUNT, "/dev/ram", BASE)?;
+    let base = cstring(BASE)?;
+    cvt(syscall5(
+        MOUNT,
+        c"/dev/ram".as_ptr() as usize,
+        base.as_ptr() as usize,
+        c"ext2".as_ptr() as usize,
+        0,
+        0,
+    ))?;
     let mount = add(fd, BASE, CREATE | ONLYDIR)?;
-    path_call(UMOUNT, "/dev/ram", 0)?;
+    path_call(UMOUNT, BASE, 0)?;
     let mut data = consume(fd, &mut buf)?;
     event(&mut data, mount, UNMOUNT, "")?;
     event(&mut data, mount, IGNORED, "")?;

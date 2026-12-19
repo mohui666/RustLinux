@@ -168,6 +168,19 @@ impl Space {
         }
         let from = self.brk.min(end).div_ceil(PAGE);
         let to = self.brk.max(end).div_ceil(PAGE);
+        // Validate the whole operation before removing any pages. A sealed
+        // page near the end must also protect the preceding part on failure.
+        for (base, pt) in self.leaves() {
+            if base >= to {
+                break;
+            }
+            for page in from.max(base)..to.min(base + 512) {
+                let p = entry(pt, page - base);
+                if p & SEALED != 0 || (p != 0 && end > self.brk) {
+                    return Ok(self.brk);
+                }
+            }
+        }
         for (base, pt) in self.leaves() {
             if base >= to {
                 break;
@@ -177,11 +190,11 @@ impl Space {
                 if p == 0 {
                     continue;
                 }
-                if end > self.brk {
-                    return Ok(self.brk);
-                }
                 mem.unmap(p);
                 set(pt, page - base, 0);
+            }
+            if from < base + 512 {
+                self.prune(mem, base);
             }
         }
         self.brk = end;

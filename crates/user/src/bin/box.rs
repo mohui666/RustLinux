@@ -305,11 +305,13 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
         "mount" if args.len() >= 2 => {
             let dest = cstring(args[1])?;
             let dev = cstring(args[0])?;
-            cvt(syscall(
+            cvt(syscall5(
                 MOUNT,
                 dev.as_ptr() as usize,
                 dest.as_ptr() as usize,
+                c"ext2".as_ptr() as usize,
                 usize::from(args.get(2) == Some(&"ro")),
+                0,
             ))?;
         }
         "umount" if args.len() == 1 => {
@@ -518,6 +520,8 @@ mod inotifycheck;
 mod kernelcheck;
 #[path = "../lockcheck.rs"]
 mod lockcheck;
+#[path = "../mountcheck.rs"]
+mod mountcheck;
 #[path = "../nativecheck.rs"]
 mod nativecheck;
 #[path = "../network.rs"]
@@ -530,6 +534,8 @@ mod prctlcheck;
 mod schedcheck;
 #[path = "../signalcheck.rs"]
 mod signalcheck;
+#[path = "../signalfdcheck.rs"]
+mod signalfdcheck;
 #[path = "../threadsignal.rs"]
 mod threadsignal;
 #[path = "../timercheck.rs"]

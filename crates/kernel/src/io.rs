@@ -719,7 +719,7 @@ impl Kernel<'_> {
                 NAME
             },
             BLOCK,
-            0x20 | usize::from(virtual_node),
+            0x20 | usize::from(self.fs.writable(n).is_err()),
         ];
         for (dest, val) in data.as_chunks_mut::<8>().0.iter_mut().zip(fields) {
             dest.copy_from_slice(&val.to_le_bytes());

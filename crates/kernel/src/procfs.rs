@@ -20,6 +20,8 @@ const NET: u16 = 0xe002;
 pub const SELF: u16 = ROOT + 11;
 pub const THREAD_SELF: u16 = ROOT + 12;
 const LOCKS: u16 = ROOT + 13;
+pub const MOUNT_LINK: u16 = ROOT + 14;
+pub const MOUNT_TARGET: &[u8] = b"self/mounts";
 const PROCESS: u16 = 0xe100;
 const TOP: &[(&str, u16)] = &[
     ("net", NET),
@@ -33,6 +35,7 @@ const TOP: &[(&str, u16)] = &[
     ("cpuinfo", ROOT + 9),
     ("interrupts", ROOT + 10),
     ("locks", LOCKS),
+    ("mounts", MOUNT_LINK),
 ];
 const NETWORK: &[&str] = &["dev", "tcp", "udp", "arp", "route", "sockstat"];
 const NET_BASE: u16 = ROOT + 32;
@@ -43,7 +46,7 @@ pub fn is_dir(n: u16) -> bool {
     n == ROOT || n == NET || (n >= PROCESS && matches!(part(n), 0 | FD_DIR | INFO_DIR | TASK_DIR))
 }
 pub fn is_link(n: u16) -> bool {
-    matches!(n, SELF | THREAD_SELF) || link(n)
+    matches!(n, SELF | THREAD_SELF | MOUNT_LINK) || link(n)
 }
 pub fn meta(n: u16) -> Meta {
     Meta {

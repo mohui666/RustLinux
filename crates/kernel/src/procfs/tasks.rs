@@ -4,8 +4,23 @@ use super::*;
 use crate::vfs::Name;
 
 pub(super) const TASK: &[&str] = &[
-    "stat", "status", "cmdline", "statm", "exe", "cwd", "root", "maps", "fd", "fdinfo", "comm",
-    "limits", "auxv", "environ", "task",
+    "stat",
+    "status",
+    "cmdline",
+    "statm",
+    "exe",
+    "cwd",
+    "root",
+    "maps",
+    "fd",
+    "fdinfo",
+    "comm",
+    "limits",
+    "auxv",
+    "environ",
+    "mounts",
+    "mountinfo",
+    "task",
 ];
 pub(super) const FD_DIR: u16 = 9;
 pub(super) const INFO_DIR: u16 = 10;
@@ -13,12 +28,14 @@ pub(super) const COMM: u16 = 11;
 pub(super) const LIMITS: u16 = 12;
 const AUXV: u16 = 13;
 const ENVIRON: u16 = 14;
-pub(super) const TASK_DIR: u16 = 15;
-const FD_LINK: u16 = 16;
+const MOUNTS: u16 = 15;
+const MOUNTINFO: u16 = 16;
+pub(super) const TASK_DIR: u16 = 17;
+const FD_LINK: u16 = TASK_DIR + 1;
 const FD_INFO: u16 = FD_LINK + FD_COUNT as u16;
 const THREAD: u16 = FD_INFO + FD_COUNT as u16;
-pub(super) const PID_STEP: u16 = THREAD + 16;
-const _: () = assert!(TASK.len() == TASK_DIR as usize && TASK_DIR < FD_LINK);
+pub(super) const PID_STEP: u16 = THREAD + FD_LINK;
+const _: () = assert!(TASK.len() == TASK_DIR as usize);
 const _: () = assert!(PROCESS as usize + crate::process::SLOTS * PID_STEP as usize <= 1 << 16);
 
 // The task/<tid> directory has its own inode and parent, and exposes
@@ -60,7 +77,11 @@ fn descriptor(n: u16, fd: usize) -> u16 {
 
 impl Kernel<'_> {
     pub(super) fn proc_access(&self, n: u16, target: &Task) -> Result<()> {
-        if matches!(part(n), 0..=2 | 4 | COMM | LIMITS | TASK_DIR) || self.inspect_task(target) {
+        if matches!(part(n), 0..=2 | 4 | COMM | LIMITS | TASK_DIR)
+            || (matches!(part(n), MOUNTS | MOUNTINFO)
+                && self.tasks[self.current].root == target.root)
+            || self.inspect_task(target)
+        {
             return Ok(());
         }
         Err(EACCES)
@@ -195,15 +216,24 @@ impl Kernel<'_> {
                 count
             }
             8 => self.proc_maps(t, offset, dst),
+            kind @ (MOUNTS | MOUNTINFO) => {
+                let mut text = Window::new(dst, offset);
+                self.proc_mounts(kind == MOUNTINFO, &mut text)?;
+                text.used
+            }
             index if index >= FD_INFO => {
                 let fd = usize::from(index - FD_INFO);
                 let (pos, flags, node, _) = self.proc_fd_info(i, fd)?;
                 let mut text = Window::new(dst, offset);
                 write!(text, "pos:\t{pos}\nflags:\t0{flags:o}\n").map_err(|_| EIO)?;
                 if let Some(n) = node {
+                    if let Some(id) = self.fs.mount_id(self.fs.dev(n)) {
+                        writeln!(text, "mnt_id:\t{id}").map_err(|_| EIO)?;
+                    }
                     writeln!(text, "ino:\t{}", n & 0x1fff).map_err(|_| EIO)?;
                 }
                 self.proc_locks(Some((i, fd)), &mut text).map_err(|_| EIO)?;
+                self.proc_event_info(i, fd, &mut text).map_err(|_| EIO)?;
                 text.used
             }
             _ => return Ok(None),

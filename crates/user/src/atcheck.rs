@@ -347,7 +347,7 @@ fn proc_files(dir: usize, file: usize, ino: u64) -> Result<()> {
     close(copy)?;
     let info = open_at(infos, id, RDONLY)?;
     let n = read(info, &mut out)?;
-    check!(out[..n].starts_with(b"pos:\t6\nflags:\t02\nino:\t"));
+    check!(out[..n].starts_with(b"pos:\t6\nflags:\t02\nmnt_id:\t1\nino:\t"));
     close(info)?;
     check!(syscall(GETDENTS64, fds, out.as_mut_ptr() as usize, out.len()) > 48);
     at(RENAMEAT, dir, c"payload", dir, p(c"renamed"), 0)?;

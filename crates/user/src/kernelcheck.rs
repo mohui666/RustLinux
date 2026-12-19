@@ -323,6 +323,10 @@ pub fn run() -> Result<()> {
     print!("ok  lazy memory / remap / lock / seal / advice\n");
     crate::pathcheck::run()?;
     print!("ok  temporary inodes / timestamps / exchange\n");
+    crate::mountcheck::run()?;
+    print!("ok  mounts / mount IDs / read-only state\n");
+    crate::signalfdcheck::run()?;
+    print!("ok  signalfd / poll\n");
     crate::nativecheck::run()?;
     print!("ok  native TLS / clocks / vector IO / descriptor flags\n");
     Ok(())

@@ -10,6 +10,9 @@ const NO_AUTOMOUNT: usize = 0x800;
 const STATX_SYNC: usize = 0x6000;
 const STATX_RESERVED: usize = 1 << 31;
 const STATX_BASIC_STATS: u32 = 0x07ff;
+const STATX_MNT_ID: u32 = 0x1000;
+const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
+const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
 const NOCTTY: usize = 0o400;
 const LARGEFILE: usize = 0o100000;
 const SYNC_FLAGS: usize = 0o4010000;
@@ -640,7 +643,8 @@ impl Kernel<'_> {
                 if c & STATX_SYNC == STATX_SYNC || d & STATX_RESERVED != 0 {
                     return Err(EINVAL);
                 }
-                let data = statx(&self.at_stat(fd, path, c)?);
+                let stat = self.at_stat(fd, path, c)?;
+                let data = statx(&stat, self.fs.stat_mount(&stat), d as u32);
                 self.tasks[self.current]
                     .space
                     .write(&mut self.mem, e, &data)?;
@@ -748,10 +752,23 @@ impl Kernel<'_> {
 }
 
 // Only advertise fields provided by this VFS. In particular, ext2 in this
-// configuration does not record birth time, subsecond precision or mount ID.
-fn statx(stat: &Stat) -> [u8; 256] {
+// configuration does not record birth time or subsecond file timestamps.
+fn statx(stat: &Stat, mount: Option<(u64, bool)>, requested: u32) -> [u8; 256] {
     let mut data = [0u8; 256];
-    data[..4].copy_from_slice(&STATX_BASIC_STATS.to_le_bytes());
+    let mut mask = STATX_BASIC_STATS;
+    if let Some((id, root)) = mount {
+        mask |= if requested & STATX_MNT_ID_UNIQUE != 0 {
+            STATX_MNT_ID_UNIQUE
+        } else {
+            STATX_MNT_ID
+        };
+        if root {
+            data[8..16].copy_from_slice(&STATX_ATTR_MOUNT_ROOT.to_le_bytes());
+        }
+        data[56..64].copy_from_slice(&STATX_ATTR_MOUNT_ROOT.to_le_bytes());
+        data[144..152].copy_from_slice(&id.to_le_bytes());
+    }
+    data[..4].copy_from_slice(&mask.to_le_bytes());
     data[4..8].copy_from_slice(&(stat.blksize as u32).to_le_bytes());
     data[16..20].copy_from_slice(&(stat.nlink as u32).to_le_bytes());
     data[20..24].copy_from_slice(&stat.uid.to_le_bytes());

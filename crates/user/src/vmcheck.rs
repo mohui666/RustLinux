@@ -117,7 +117,17 @@ fn locks() -> Result<()> {
     unmap(future, PAGE)?;
     let pid = fork()?;
     if pid == 0 {
-        let ok = syscall(MSEAL, p, PAGE, 1) == EINVAL
+        let old = syscall(BRK, 0, 0, 0) as usize;
+        let first = old.next_multiple_of(PAGE);
+        let end = first + 2 * PAGE;
+        if syscall(BRK, end, 0, 0) != end as isize {
+            exit(1);
+        }
+        store(first, 33);
+        let ok = syscall(MSEAL, first + PAGE, PAGE, 0) == 0
+            && syscall(BRK, old, 0, 0) == end as isize
+            && load(first) == 33
+            && syscall(MSEAL, p, PAGE, 1) == EINVAL
             && syscall(MSEAL, p, PAGE, 0) == 0
             && syscall(MPROTECT, p, PAGE, 1) == EPERM
             && syscall(MUNMAP, p, PAGE, 0) == EPERM

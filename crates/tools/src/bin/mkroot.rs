@@ -36,12 +36,15 @@ fn populate(fs: &mut Fs<'_>, sh: &[u8], commands: &[u8]) -> Result<()> {
         m.device = device;
         fs.update(n, m)?;
     }
-    // execveat exposes descriptor-relative scripts through /dev/fd/N.
-    // The symlink is stored on ext2; its procfs target is resolved per task.
-    let fd_link = fs.create(ROOT, "/dev/fd", LINK_MODE | 0o777)?;
-    let target = b"/proc/self/fd";
-    if fs.write(fd_link, 0, target)? != target.len() {
-        return Err(ENOSPC);
+    // procfs resolves the calling process when either link is followed.
+    for (path, target) in [
+        ("/dev/fd", "/proc/self/fd"),
+        ("/etc/mtab", "/proc/self/mounts"),
+    ] {
+        let link = fs.create(ROOT, path, LINK_MODE | 0o777)?;
+        if fs.write(link, 0, target.as_bytes())? != target.len() {
+            return Err(ENOSPC);
+        }
     }
     for (path, bytes) in [("/bin/sh", sh), ("/bin/box", commands)] {
         let n = fs.create(ROOT, path, FILE | 0o755)?;

@@ -227,9 +227,114 @@ fn timer() -> Result<()> {
     ensure!(old[1] == 1_000_000 && poll(&mut events, 0)? == 0);
     close(fd)
 }
+fn fdinfo(fd: usize, buf: &mut [u8]) -> Result<&str> {
+    let mut path = *b"/proc/self/fdinfo/00";
+    let p = path.len() - 2;
+    ensure!(fd < 100);
+    path[p] += if fd < 10 { fd } else { fd / 10 } as u8;
+    path[p + 1] += (fd % 10) as u8;
+    let end = p + 1 + usize::from(fd >= 10);
+    let info = open(core::str::from_utf8(&path[..end]).map_err(|_| EIO)?, RDONLY)?;
+    let n = read(info, buf)?;
+    close(info)?;
+    core::str::from_utf8(&buf[..n]).map_err(|_| EIO)
+}
+
+fn descriptor_info() -> Result<()> {
+    let mut buf = [0; 512];
+    let mut other = [0; 512];
+    let fd = cvt(syscall(EVENTFD2, 0x23, 1, 0))?;
+    let alias = cvt(syscall(DUP, fd, 0, 0))?;
+    let info = fdinfo(fd, &mut buf)?;
+    ensure!(info.contains("eventfd-count:               23\n"));
+    ensure!(info.contains("eventfd-semaphore: 1\n"));
+    ensure!(info.contains("eventfd-id: ") && info == fdinfo(alias, &mut other)?);
+    let ep = cvt(syscall(EPOLL_CREATE1, 0, 0, 0))?;
+    let tag = 0xdead_beef_1122_3344;
+    ctl(ep, 1, fd, ONESHOT | IN, tag)?;
+    close(fd)?;
+    let info = fdinfo(ep, &mut buf)?;
+    ensure!(info.contains("tfd: ") && info.contains("events: 40000019 data: deadbeef11223344"));
+    ensure!(next(ep, EPOLL_WAIT)? == Some((IN, tag)));
+    ensure!(fdinfo(ep, &mut buf)?.contains("events: 40000000"));
+    close(alias)?;
+    ensure!(!fdinfo(ep, &mut buf)?.contains("tfd: "));
+    close(ep)?;
+    let timer = cvt(syscall(TIMERFD_CREATE, 1, NONBLOCK, 0))?;
+    let info = fdinfo(timer, &mut buf)?;
+    ensure!(info.contains("clockid: 1\nticks: 0\nsettime flags: 00\n"));
+    ensure!(info.contains("it_value: (0, 0)\nit_interval: (0, 0)\n"));
+    let start = [0u64, 0, 0, 1];
+    cvt(syscall5(
+        TIMERFD_SETTIME,
+        timer,
+        1,
+        start.as_ptr() as usize,
+        0,
+        0,
+    ))?;
+    ensure!(fdinfo(timer, &mut buf)?.contains("ticks: 1\nsettime flags: 01\n"));
+    ensure!(read_count(timer)? == 1);
+    close(timer)?;
+    let monitor = cvt(syscall(INOTIFY_INIT, 0, 0, 0))?;
+    let wd = cvt(syscall(
+        INOTIFY_ADD_WATCH,
+        monitor,
+        c"/tmp".as_ptr() as usize,
+        0x120,
+    ))?;
+    let info = fdinfo(monitor, &mut buf)?;
+    ensure!(wd == 1 && info.contains("inotify wd:1 ino:"));
+    ensure!(info.contains(" sdev:") && info.contains(" mask:120 ignored_mask:0"));
+    cvt(syscall(INOTIFY_RM_WATCH, monitor, wd, 0))?;
+    ensure!(!fdinfo(monitor, &mut buf)?.contains("inotify wd:"));
+    close(monitor)
+}
+
+fn signal_descriptors() -> Result<()> {
+    let mask = (1u64 << 11) | (1 << 8) | (1 << 18);
+    let input = (&raw const mask) as usize;
+    ensure!(syscall(SIGNALFD, usize::MAX, input, 4) == EINVAL);
+    ensure!(syscall(SIGNALFD, usize::MAX, 0, 8) == EFAULT);
+    ensure!(syscall(SIGNALFD, usize::MAX - 1, input, 8) == EBADF);
+    ensure!(syscall5(SIGNALFD4, usize::MAX, input, 8, 1, 0) == EINVAL);
+    let counter = cvt(syscall(EVENTFD, 0, 0, 0))?;
+    ensure!(syscall(SIGNALFD, counter, input, 8) == EINVAL);
+    close(counter)?;
+    // The x86-64 syscall takes an int, so a zero-extended -1 also creates.
+    let fd = cvt(syscall5(
+        SIGNALFD4,
+        u32::MAX as usize,
+        input,
+        8,
+        NONBLOCK | CLOEXEC,
+        0,
+    ))?;
+    let mut info = [0; 512];
+    ensure!(fdinfo(fd, &mut info)?.contains("sigmask:\t0000000000000800\n"));
+    ensure!(read(fd, &mut [0; 127]) == Err(EINVAL));
+    ensure!(read(fd, &mut [0; 128]) == Err(EAGAIN));
+    ensure!(write(fd, &[0; 128]) == Err(EINVAL));
+    let alias = cvt(syscall(DUP, fd, 0, 0))?;
+    let replacement = 1u64 << 9;
+    let ptr = (&raw const replacement) as usize;
+    ensure!(cvt(syscall(SIGNALFD, alias, ptr, 8))? == alias);
+    ensure!(syscall5(SIGNALFD4, fd, input, 8, 4, 0) == EINVAL);
+    ensure!(fdinfo(fd, &mut info)?.contains("sigmask:\t0000000000000200\n"));
+    ensure!(syscall(FCNTL, fd, 1, 0) == 1 && syscall(FCNTL, alias, 1, 0) == 0);
+    ensure!(syscall(FCNTL, fd, 3, 0) as usize == RDWR | NONBLOCK);
+    close(fd)?;
+    ensure!(cvt(syscall5(SIGNALFD4, alias, input, 8, CLOEXEC, 0))? == alias);
+    ensure!(syscall(FCNTL, alias, 1, 0) == 0);
+    ensure!(read(alias, &mut [0; 128]) == Err(EAGAIN));
+    close(alias)
+}
+
 pub fn run() -> Result<()> {
     poll_pipe()?;
     counters()?;
     epoll()?;
-    timer()
+    timer()?;
+    descriptor_info()?;
+    signal_descriptors()
 }
