@@ -17,6 +17,10 @@ const NOREPLACE: usize = 0x100000;
 const MAP_LOCKED: usize = 0x2000;
 const IGNORED: usize = 0x800 | 0x1000 | 0x10000;
 const MAX_SPAN: usize = 1 << 32;
+mod cache;
+mod file;
+pub(super) use cache::Cache;
+pub(super) use file::pending;
 mod control;
 mod numa;
 mod remap;
@@ -25,27 +29,18 @@ const ANON: usize = 32;
 const STACK_HINT: usize = 0x20000;
 const NORESERVE: usize = 0x4000;
 const POPULATE: usize = 0x8000;
-const CACHE: usize = 64;
 
 #[derive(Clone, Copy)]
 struct Backing {
     node: u16,
-    name: Name,
     offset: usize,
     frame: usize,
     writable: bool,
 }
 impl Backing {
-    const EMPTY: Self = Self {
-        node: 0,
-        name: Name::EMPTY,
-        offset: 0,
-        frame: 0,
-        writable: false,
-    };
     fn read(self, fs: &Vfs<'_>) -> Result<()> {
-        // SAFETY: the retained frame lies in physical memory owned by the
-        // cache. Only kernel code runs while it is updated from the disk.
+        // SAFETY: the allocator or a live PTE owns this frame and user
+        // code is stopped while the page is populated or refreshed.
         let page = unsafe { &mut *(self.frame as *mut [u8; PAGE]) };
         let n = fs.read(self.node, self.offset, page)?;
         page[n..].fill(0);
@@ -57,7 +52,7 @@ impl Backing {
         }
         let mut data = [0u8; PAGE];
         let n = fs.read(self.node, self.offset, &mut data)?;
-        // SAFETY: all cached frames own a reference and the guest is stopped.
+        // SAFETY: a live PTE pins each frame and the guest is stopped.
         let page = unsafe { &*(self.frame as *const [u8; PAGE]) };
         if page[..n] != data[..n] {
             if fs.write(self.node, self.offset, &page[..n])? != n {
@@ -71,41 +66,18 @@ impl Backing {
         Ok(())
     }
 }
-pub(super) struct Cache([Backing; CACHE]);
-impl Cache {
-    pub(super) const fn new() -> Self {
-        Self([Backing::EMPTY; CACHE])
-    }
-}
 impl Memory {
     pub fn mapping_names(&mut self) -> impl Iterator<Item = &mut Name> {
-        self.cache
-            .0
-            .iter_mut()
-            .filter(|b| b.node != 0)
-            .map(|b| &mut b.name)
-            .chain(self.origins.names())
-    }
-    pub(super) fn mapped_file(&self, frame: usize) -> Option<(u16, usize, &Name)> {
-        self.cache
-            .0
-            .iter()
-            .find(|b| b.node != 0 && b.frame == frame)
-            .map(|b| (b.node, b.offset, &b.name))
-            .or_else(|| self.origins.file(frame))
+        self.origins.names()
     }
     pub fn mapped(&self, node: u16) -> bool {
-        node != 0 && (self.cache.0.iter().any(|b| b.node == node) || self.origins.retained(node))
+        node != 0 && self.origins.retained(node)
     }
     pub fn mapped_volume(&self, v: usize) -> bool {
-        self.cache
-            .0
-            .iter()
-            .any(|b| b.node != 0 && (b.node >> 13) as usize == v)
-            || self.origins.busy(v)
+        self.origins.busy(v)
     }
     pub fn refresh(&self, fs: &Vfs<'_>, node: u16) -> Result<()> {
-        for b in self.cache.0.iter().filter(|b| b.node == node) {
+        for b in self.cache.pages().filter(|b| b.node == node) {
             b.read(fs)?;
         }
         Ok(())
@@ -113,8 +85,7 @@ impl Memory {
     pub fn flush_volume(&self, fs: &mut Vfs<'_>, node: u16, now: u32) -> Result<()> {
         for page in self
             .cache
-            .0
-            .iter()
+            .pages()
             .filter(|p| p.node != 0 && p.node >> 13 == node >> 13)
         {
             page.write(fs, now)?;
@@ -130,8 +101,7 @@ impl Memory {
     ) -> Result<()> {
         for page in self
             .cache
-            .0
-            .iter()
+            .pages()
             .filter(|p| p.node == node && pages.contains(&(p.offset / PAGE)))
         {
             page.write(fs, now)?;
@@ -157,8 +127,7 @@ impl Memory {
         // count both copies or force a writeback just to query statistics.
         for page in self
             .cache
-            .0
-            .iter()
+            .pages()
             .filter(|p| p.node == node && pages.contains(&(p.offset / PAGE)))
         {
             let data = volume.cached_block(ino, page.offset / PAGE)?;
@@ -167,7 +136,7 @@ impl Memory {
             }
             if page.writable && !data.is_some_and(|(_, dirty)| dirty) {
                 let n = len.saturating_sub(page.offset).min(PAGE);
-                // SAFETY: the mapped frame is pinned by the shared cache,
+                // SAFETY: the mapped frame is pinned by a live PTE,
                 // the size is bounded by PAGE, and the guest is stopped.
                 let bytes = unsafe { core::slice::from_raw_parts(page.frame as *const u8, n) };
                 if let Some((source, _)) = data {
@@ -184,64 +153,12 @@ impl Memory {
     pub fn flush_pages(&self, fs: &mut Vfs<'_>, node: Option<u16>, now: u32) -> Result<()> {
         for b in self
             .cache
-            .0
-            .iter()
+            .pages()
             .filter(|b| b.node != 0 && node.is_none_or(|n| b.node == n))
         {
             b.write(fs, now)?;
         }
         Ok(())
-    }
-    fn file_page(
-        &mut self,
-        fs: &Vfs<'_>,
-        node: u16,
-        name: &Name,
-        offset: usize,
-        shared: bool,
-        writable: bool,
-    ) -> Result<usize> {
-        if shared
-            && let Some(back) = self
-                .cache
-                .0
-                .iter_mut()
-                .find(|b| b.node == node && b.offset == offset)
-        {
-            // A shared frame can be reached through several hard links.
-            // Suppress ambiguous paths while retaining inode and offset.
-            if back.name != *name {
-                back.name = Name::EMPTY;
-            }
-            back.writable |= writable;
-            let frame = back.frame;
-            *self.count(frame) += 1;
-            return Ok(frame);
-        }
-        let frame = self.alloc()?;
-        let back = Backing {
-            node,
-            name: *name,
-            offset,
-            frame,
-            writable,
-        };
-        if let Err(e) = back.read(fs) {
-            self.release(frame);
-            return Err(e);
-        }
-        if shared {
-            let Some(slot) = self.cache.0.iter_mut().find(|b| b.node == 0) else {
-                self.release(frame);
-                return Err(ENOMEM);
-            };
-            *slot = back;
-            *self.count(frame) += 1;
-        } else if let Err(e) = self.origins.remember(frame, node, *name, offset) {
-            self.release(frame);
-            return Err(e);
-        }
-        Ok(frame)
     }
     pub fn references(&self, p: usize) -> usize {
         self.refs[(p - FIRST) / PAGE] as usize
@@ -391,7 +308,10 @@ impl Space {
             result |= NX;
         }
         if prot & 2 != 0 {
-            if p & SWAPPED != 0 || p & VALID != 0 && p & SHARED == 0 && mem.references(p & ADDR) > 1
+            if p & SWAPPED != 0
+                || p & VALID != 0
+                    && p & SHARED == 0
+                    && (mem.references(p & ADDR) > 1 || mem.cache.contains(p & ADDR))
             {
                 result |= COW;
             } else {
@@ -418,14 +338,14 @@ impl Space {
             if secret::marked(p) && prot & 4 != 0 {
                 return Err(EACCES);
             }
-            if p & (VALID | SWAPPED | ZERO) == 0 && !secret::marked(p) {
+            if p == 0 {
                 return Err(ENOMEM);
             }
             // COW copies retain file provenance. Consult the current mount
             // on both private and shared mappings, including PROT_NONE.
             if prot & 4 != 0
-                && p & (MAPPED | VALID) == MAPPED | VALID
-                && let Some((node, ..)) = mem.mapped_file(p & ADDR)
+                && p & MAPPED != 0
+                && let Some((node, ..)) = mem.origins.file(self.attributes(i))
                 && fs.options(node).noexec()
             {
                 return Err(EACCES);
@@ -448,19 +368,22 @@ impl Kernel<'_> {
         self.shared_writer(|n| (n >> 13) as usize == volume)
     }
     fn shared_writer(&self, selected: impl Fn(u16) -> bool) -> bool {
-        let cache = &self.mem.cache.0;
-        if !cache.iter().any(|b| b.writable && selected(b.node)) {
+        if !self.mem.origins.any(&selected) {
             return false;
         }
         self.tasks.iter().any(|task| {
-            task.space.leaves().any(|(_, pt)| {
-                (0..512).any(|j| {
-                    let p = entry(pt, j);
-                    p & (VALID | SHARED | READ_ONLY) == VALID | SHARED
-                        && cache
-                            .iter()
-                            .any(|b| b.writable && selected(b.node) && b.frame == p & ADDR)
-                })
+            task.space.leaves().any(|(base, pt)| {
+                let attrs = task.space.attribute_table(base);
+                attrs != 0
+                    && (0..512).any(|j| {
+                        let p = entry(pt, j);
+                        p & (MAPPED | SHARED | READ_ONLY) == MAPPED | SHARED
+                            && self
+                                .mem
+                                .origins
+                                .file(entry(attrs, j))
+                                .is_some_and(|(node, ..)| selected(node))
+                    })
             })
         })
     }
@@ -473,17 +396,6 @@ impl Kernel<'_> {
             if self.unused(node) {
                 self.notify_unlinked(node);
                 self.fs.reclaim(node)?;
-            }
-        }
-        for i in 0..CACHE {
-            let b = self.mem.cache.0[i];
-            if b.frame != 0 && self.mem.references(b.frame) == 1 {
-                self.mem.cache.0[i] = Backing::EMPTY;
-                self.mem.release(b.frame);
-                if self.unused(b.node) {
-                    self.notify_unlinked(b.node);
-                    self.fs.reclaim(b.node)?;
-                }
             }
         }
         self.reap_detached();
@@ -664,25 +576,23 @@ impl Kernel<'_> {
             (n, mode & 3 == RDWR && write.is_ok())
         };
         let locked = flags & MAP_LOCKED != 0 || space.lock_future;
-        let lazy = node == 0
-            && !shared
+        let lazy = !shared
+            && uring.is_none()
             && flags & POPULATE == 0
             && (!locked || (space.lock_onfault && flags & MAP_LOCKED == 0));
         if locked {
             self.can_lock(len.div_ceil(PAGE), space.bounds(addr, len)?)?;
         }
+        if fixed {
+            self.flush_maps()?;
+        }
+        if node != 0 {
+            return self.map_regular(addr, args, node, writable, locked);
+        }
         if !lazy && len > COUNT * PAGE {
             return Err(ENOMEM);
         }
-        if fixed || node != 0 {
-            self.flush_maps()?;
-        }
         let space = &self.tasks[i].space;
-        let name = if node == 0 {
-            Name::EMPTY
-        } else {
-            self.files.names[self.files.views[self.tasks[i].files_id].fds[fd].ok_or(EBADF)?]
-        };
         space.reserve(&mut self.mem, addr, len)?;
         let range = space.bounds(addr, len)?;
         // Prepare materialized pages off to the side. A bad fd, short file
@@ -694,11 +604,8 @@ impl Kernel<'_> {
                     let frame = frames[j];
                     *self.mem.count(frame) += 1;
                     Ok(frame)
-                } else if node == 0 {
-                    self.mem.alloc()
                 } else {
-                    self.mem
-                        .file_page(&self.fs, node, &name, offset + j * PAGE, shared, writable)
+                    self.mem.alloc()
                 };
                 match result {
                     Ok(frame) => staged[j] = frame,
@@ -723,9 +630,6 @@ impl Kernel<'_> {
         }
         if shared {
             flags |= SHARED;
-            if !writable {
-                flags |= READ_ONLY;
-            }
         }
         for (j, idx) in range.enumerate() {
             let p = flags | if lazy { ZERO } else { VALID | staged[j] };
@@ -736,9 +640,6 @@ impl Kernel<'_> {
         if fixed {
             self.uffd_unmap(addr, len);
             self.reap_mappings()?;
-        }
-        if node != 0 {
-            self.fs.access_time(node, self.now() as u32)?;
         }
         Ok(addr)
     }

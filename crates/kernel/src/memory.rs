@@ -48,7 +48,9 @@ pub struct Memory {
     origins: origin::Origins,
     secrets: secret::Secrets,
     vdso: [usize; 2],
-    refs: [u16; COUNT],
+    // A single cached page can have more aliases than there are physical
+    // frames. All leaf tables together hold at most COUNT * 512 entries.
+    refs: [u32; COUNT],
     generation: [u32; COUNT],
     pub copies: usize,
     pub swap: crate::swap::Swap,
@@ -97,13 +99,13 @@ impl Memory {
         }
         Ok(p)
     }
-    fn count(&mut self, p: usize) -> &mut u16 {
+    fn count(&mut self, p: usize) -> &mut u32 {
         &mut self.refs[(p - FIRST) / PAGE]
     }
     fn release(&mut self, p: usize) {
         *self.count(p) -= 1;
         if *self.count(p) == 0 {
-            self.origins.release(p);
+            self.cache.forget(p);
             self.free += 1;
         }
     }
@@ -306,7 +308,7 @@ impl Space {
                         || p & (WRITE | COW) == 0
                         || (p & mapping::MAPPED == 0 && page * PAGE >= self.brk)
                         || mem.references(p & ADDR) != 1
-                        || mem.origins.file(p & ADDR).is_some()
+                        || origin::key(self.attributes(page)) != 0
                     {
                         continue;
                     }
@@ -347,6 +349,9 @@ impl Space {
         let va = va / PAGE * PAGE;
         let i = self.index(va)?;
         let p = self.pte(i);
+        if mapping::pending(p) {
+            return self.populate_file(mem, fs, i);
+        }
         if p & SWAPPED != 0 {
             let frame = mem.alloc()?;
             if let Err(e) = mem.swap.load((p & ADDR) / PAGE, frame) {
@@ -381,7 +386,7 @@ impl Space {
         if pte & ZERO != 0 && (STACK..self.stack_floor).contains(&va) {
             return Err(EFAULT);
         }
-        if pte & SWAPPED != 0 || self.is_library(va) && pte == 0 {
+        if mapping::pending(pte) || pte & SWAPPED != 0 || self.is_library(va) && pte == 0 {
             self.missing.set(Some(va));
             return Err(EFAULT);
         }
@@ -430,10 +435,13 @@ impl Space {
             unsafe {
                 ptr::copy_nonoverlapping(phys as *const u8, new as *mut u8, PAGE);
             }
-            mem.origins.duplicate(phys, new);
             mem.release(phys);
             mem.copies += 1;
             phys = new;
+        } else {
+            // With no other alias a private writer can reuse this frame.
+            // Remove it from the inode cache before allowing modifications.
+            mem.cache.forget(phys);
         }
         self.set_pte(i, phys | (pte & !(COW | ADDR)) | WRITE | PRIVATE);
         Ok(())
@@ -448,6 +456,9 @@ impl Space {
         let p = self.pte(self.index(addr)?);
         if p == 0 && self.zero(addr) {
             return Ok((self.root, addr));
+        }
+        if mapping::pending(p) {
+            self.demand(addr, p)?;
         }
         if secret::marked(p) || p & USER == 0 || p & (VALID | SWAPPED | ZERO) == 0 {
             return Err(EFAULT);

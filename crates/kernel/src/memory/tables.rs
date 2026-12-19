@@ -171,14 +171,15 @@ impl Space {
         for (base, pt) in self.leaves() {
             for j in 0..SLOTS {
                 let p = entry(pt, j);
-                if (p & (VALID | SWAPPED | ZERO) != 0 || secret::marked(p))
-                    && !heap.contains(&(base + j))
-                {
+                if p != 0 && !heap.contains(&(base + j)) {
                     counters[3] += 1;
                 }
                 if p & VALID != 0 {
                     counters[0] += 1;
-                    if secret::marked(p) || mem.references(p & ADDR) > 1 {
+                    if secret::marked(p)
+                        || mem.cache.contains(p & ADDR)
+                        || mem.references(p & ADDR) > 1
+                    {
                         counters[2] += 1;
                     }
                 } else if p & SWAPPED != 0 {
@@ -247,6 +248,10 @@ impl Space {
                 let mut pte = entry(pt, j);
                 let flags = if attrs == 0 { 0 } else { entry(attrs, j) };
                 if pte == 0 || flags & OMIT != 0 {
+                    continue;
+                }
+                if mapping::pending(pte) {
+                    set(dest, j, pte & !LOCKED);
                     continue;
                 }
                 if secret::marked(pte) {

@@ -12,7 +12,7 @@ impl Space {
             }
             if p & (SHARED | SEGMENT) != 0
                 || secret::marked(p)
-                || (p & VALID != 0 && mem.origins.file(p & ADDR).is_some())
+                || mem.origins.file(self.attributes(va / PAGE)).is_some()
             {
                 return Err(EOPNOTSUPP);
             }

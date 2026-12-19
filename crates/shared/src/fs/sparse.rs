@@ -89,13 +89,28 @@ impl Fs<'_> {
         self.remove_file_caps(n)?;
         let size = self.len(n)?;
         let blocks = range.start / BLOCK..range.end.div_ceil(BLOCK);
-        if op != RangeOp::Punch {
-            // A valid mounted image has matching free counts and bitmaps.
-            // No operation can interleave while this volume is borrowed.
-            if self.range_cost(n, blocks.clone())? > self.counts()[1] {
-                return Err(ENOSPC);
-            }
+        let cost = if op == RangeOp::Punch {
+            0
+        } else {
+            self.range_cost(n, blocks.clone())?
+        };
+        if cost > self.counts()[1] {
+            return Err(ENOSPC);
         }
+        let before = self.allocated(n)?;
+        self.reserve_range(n, cost)?;
+        let result = self.apply_range(n, range, op, size, blocks);
+        self.end_reservation(n, before, cost)?;
+        result
+    }
+    fn apply_range(
+        &mut self,
+        n: u16,
+        range: Range<usize>,
+        op: RangeOp,
+        size: usize,
+        blocks: Range<usize>,
+    ) -> Result<()> {
         for index in blocks {
             let start = index * BLOCK;
             if op == RangeOp::Punch && start >= size {

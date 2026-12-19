@@ -3,6 +3,7 @@
 mod chain;
 mod control;
 mod enter;
+mod network;
 mod pages;
 mod pipe;
 mod register;
@@ -19,6 +20,53 @@ const SUBMIT_ALL: u32 = 1 << 7;
 const SINGLE_ISSUER: u32 = 1 << 12;
 const TIME_EXPIRED: isize = -62;
 const CANCELLED: isize = -125;
+
+struct DirectSlot {
+    place: usize,
+    result: usize,
+}
+
+impl Kernel<'_> {
+    // Reserve a free or explicit slot before an open or accept mutates
+    // anything. Commit immediately on the same CPU without yielding.
+    fn uring_destination(&self, slot: usize, dest: usize) -> Result<Option<DirectSlot>> {
+        let ring = &self.files.events.uring.rings[slot];
+        if dest == 0 {
+            Ok(None)
+        } else if dest == u32::MAX as usize {
+            let place = ring.fixed[..ring.count]
+                .iter()
+                .position(Option::is_none)
+                .ok_or(ENFILE)?;
+            Ok(Some(DirectSlot {
+                place,
+                result: place,
+            }))
+        } else if dest <= ring.count {
+            Ok(Some(DirectSlot {
+                place: dest - 1,
+                result: 0,
+            }))
+        } else {
+            Err(EBADF)
+        }
+    }
+
+    fn publish_uring_file(
+        &mut self,
+        slot: usize,
+        destination: Option<DirectSlot>,
+        file: usize,
+    ) -> usize {
+        let Some(dest) = destination else {
+            return file;
+        };
+        if let Some(old) = self.files.events.uring.rings[slot].fixed[dest.place].replace(file) {
+            let _ = self.put_file(old, None);
+        }
+        dest.result
+    }
+}
 
 struct Ring {
     id: usize,

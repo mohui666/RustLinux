@@ -5,6 +5,7 @@ mod cache;
 mod entries;
 pub mod file_caps;
 mod handles;
+pub mod quota;
 pub mod sparse;
 mod xattr;
 use crate::abi::*;
@@ -80,6 +81,7 @@ pub struct Fs<'a> {
     disk: &'a mut [u8],
     dirty: [u64; BLOCKS / 64],
     next_block: usize,
+    quotas: quota::State,
 }
 
 fn valid_size(bytes: usize) -> bool {
@@ -120,6 +122,7 @@ impl<'a> Fs<'a> {
             disk,
             dirty: [u64::MAX; BLOCKS / 64],
             next_block: FIRST,
+            quotas: quota::State::default(),
         };
         let blocks = fs.disk.len() / BLOCK;
         fs.put32(SUPER + 4, blocks as u32);
@@ -151,6 +154,7 @@ impl<'a> Fs<'a> {
             disk,
             dirty: [0; BLOCKS / 64],
             next_block: FIRST,
+            quotas: quota::State::default(),
         };
         fs.validate()?;
         Ok(fs)
@@ -294,6 +298,26 @@ impl<'a> Fs<'a> {
         }
         Ok(())
     }
+    fn new_inode(&mut self, mode: u16, owner: [u32; 2]) -> Result<u16> {
+        let n = self.allocate(IMAP)? as u16;
+        if let Err(error) = self.init_inode(n, mode) {
+            self.release(IMAP, usize::from(n));
+            return Err(error);
+        }
+        let at = self.inode(n)?;
+        self.set_owner(at, owner);
+        if let Err(error) = self.charge_inode(n, [0, 1]) {
+            self.release_inode(n)?;
+            return Err(error);
+        }
+        Ok(n)
+    }
+    fn set_owner(&mut self, at: usize, [uid, gid]: [u32; 2]) {
+        self.put16(at + 2, uid as u16);
+        self.put16(at + 24, gid as u16);
+        self.put16(at + 120, (uid >> 16) as u16);
+        self.put16(at + 122, (gid >> 16) as u16);
+    }
     pub fn mode(&self, n: u16) -> Result<u16> {
         Ok(self.u16(self.inode(n)?))
     }
@@ -335,15 +359,13 @@ impl<'a> Fs<'a> {
         if (m.mode ^ self.u16(o)) & 0o777 != 0 {
             self.chmod_acl(n, m.mode)?;
         }
+        self.transfer_owner(n, [m.uid, m.gid])?;
         self.put16(o, m.mode);
-        self.put16(o + 2, m.uid as u16);
+        self.set_owner(o, [m.uid, m.gid]);
         self.put32(o + 8, m.accessed);
         self.put32(o + 12, m.changed);
         self.put32(o + 16, m.time);
-        self.put16(o + 24, m.gid as u16);
         self.put32(o + 32, m.flags);
-        self.put16(o + 120, (m.uid >> 16) as u16);
-        self.put16(o + 122, (m.gid >> 16) as u16);
         if matches!(m.mode & 0xf000, CHAR | BLK) {
             self.put16(o + 40, m.device);
         }
@@ -369,6 +391,10 @@ impl<'a> Fs<'a> {
             .checked_add(SECTORS as u32)
             .ok_or(EIO)?;
         let block = self.allocate(BMAP)?;
+        if let Err(error) = self.charge_blocks(inode, 1) {
+            self.release(BMAP, block);
+            return Err(error);
+        }
         self.bytes(block * BLOCK, BLOCK).fill(0);
         self.put32(slot, block as u32);
         self.put32(inode + 28, sectors);
@@ -381,6 +407,7 @@ impl<'a> Fs<'a> {
                 .word(inode + 28)
                 .checked_sub(SECTORS as u32)
                 .ok_or(EIO)?;
+            self.charge_blocks(inode, -1)?;
             self.release(BMAP, zone);
             self.put32(slot, 0);
             self.put32(inode + 28, sectors);
@@ -395,6 +422,9 @@ impl<'a> Fs<'a> {
         Ok(n)
     }
     pub fn raw_write(&mut self, pos: usize, buf: &[u8]) -> Result<usize> {
+        if self.quotas_enabled() {
+            return Err(EBUSY);
+        }
         let n = buf.len().min(self.disk.len().saturating_sub(pos));
         if n > 0 {
             self.disk[pos..pos + n].copy_from_slice(&buf[..n]);
@@ -587,7 +617,7 @@ impl<'a> Fs<'a> {
             let chunk = (BLOCK - offset).min(data.len() - done);
             let zone = match self.grow(n, (pos + done) / BLOCK) {
                 Ok(zone) => zone,
-                Err(ENOSPC | EFBIG) if done != 0 => break,
+                Err(ENOSPC | EFBIG | EDQUOT) if done != 0 => break,
                 Err(err) => return Err(err),
             };
             self.bytes(zone + offset, chunk)
@@ -784,12 +814,21 @@ impl<'a> Fs<'a> {
         self.create_masked(cwd, path, mode, 0)
     }
     pub fn create_masked(&mut self, cwd: u16, path: &str, mode: u16, umask: u16) -> Result<u16> {
+        self.create_owned(cwd, path, mode, umask, [0; 2])
+    }
+    pub fn create_owned(
+        &mut self,
+        cwd: u16,
+        path: &str,
+        mode: u16,
+        umask: u16,
+        owner: [u32; 2],
+    ) -> Result<u16> {
         let (dir, name) = self.vacant(cwd, path)?;
         if mode & 0xf000 == DIR && self.meta(dir)?.links == u16::MAX {
             return Err(EMLINK);
         }
-        let n = self.allocate(IMAP)? as u16;
-        self.init_inode(n, mode)?;
+        let n = self.new_inode(mode, owner)?;
         let directory = self.is_dir(n)?;
         let result = if directory {
             self.init_directory(n, dir)
@@ -912,6 +951,10 @@ impl<'a> Fs<'a> {
         if matches!(self.mode(n)? & 0xf000, FILE | DIR | LINK_MODE) {
             self.truncate(n)?;
         }
+        self.charge_inode(n, [0, -1])?;
+        self.release_inode(n)
+    }
+    fn release_inode(&mut self, n: u16) -> Result<()> {
         let off = self.inode(n)?;
         if self.is_dir(n)? {
             self.put16(GROUP + 16, self.u16(GROUP + 16).checked_sub(1).ok_or(EIO)?);

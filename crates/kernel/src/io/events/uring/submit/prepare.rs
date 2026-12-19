@@ -34,6 +34,7 @@ impl Kernel<'_> {
                     delayed |= match wait {
                         Await::Immediate(_) => false,
                         Await::Pipe(io) => !io.nowait,
+                        Await::Socket(io) => !io.nowait,
                         _ => true,
                     };
                     if delayed {
@@ -59,12 +60,17 @@ impl Kernel<'_> {
         let len = length as u32 as usize;
         let opt = length >> 32;
         let rw = matches!(op, READ_BYTES | WRITE_BYTES | READ_VECTOR | WRITE_VECTOR);
-        if !supported(op)
-            || flags & !FIXED != 0
-            || (word as u32 >> 16 != 0 && !rw)
+        if !supported(op) || flags & !FIXED != 0 || attr != 0 || attrmask != 0 {
+            return Err(EOPNOTSUPP);
+        }
+        if network::supported(op) {
+            return Ok(match self.prepare_network(slot, sqe)? {
+                Some(wait) => Work::Wait(wait),
+                None => Work::Sync(sqe),
+            });
+        }
+        if (word as u32 >> 16 != 0 && !rw)
             || (extra != 0 && op != CLOSE_FILE && !filesystem::direct(op))
-            || attr != 0
-            || attrmask != 0
         {
             return Err(EOPNOTSUPP);
         }

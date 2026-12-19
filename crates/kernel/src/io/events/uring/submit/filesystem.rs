@@ -17,7 +17,6 @@ const LINK: usize = 39;
 const INSTALL: usize = 54;
 const TRUNCATE: usize = 55;
 const NEW_PIPE: usize = 62;
-const AUTO: usize = u32::MAX as usize;
 
 pub(super) fn direct(op: usize) -> bool {
     matches!(op, OPEN | OPEN_HOW)
@@ -75,23 +74,10 @@ impl Kernel<'_> {
         if flags & CLOEXEC != 0 {
             return Err(EINVAL);
         }
-        let ring = &self.files.events.uring.rings[slot];
-        let place = if dest == AUTO {
-            ring.fixed[..ring.count]
-                .iter()
-                .position(Option::is_none)
-                .ok_or(ENFILE)?
-        } else if dest <= ring.count {
-            dest - 1
-        } else {
-            return Err(EBADF);
-        };
+        let destination = self.uring_destination(slot, dest)?;
         let fd = self.at_call(op, args)?;
         let index = self.take_descriptor(self.current, fd)?;
-        if let Some(old) = self.files.events.uring.rings[slot].fixed[place].replace(index) {
-            let _ = self.put_file(old, None);
-        }
-        Ok(if dest == AUTO { place } else { 0 })
+        Ok(self.publish_uring_file(slot, destination, index))
     }
 
     pub(super) fn uring_filesystem(

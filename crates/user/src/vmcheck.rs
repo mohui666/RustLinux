@@ -93,8 +93,36 @@ fn file_pages() -> Result<()> {
     store(shared, 42);
     cvt(syscall(MSYNC, shared, PAGE, 4))?;
     check!(syscall(MSYNC, shared, PAGE, 5) == EINVAL && load(private) == 77);
-    path_call(UNLINK, path, 0)?;
+    let remap = |addr, len, prot, page| syscall5(REMAP_FILE_PAGES, addr, len, prot, page, 0);
+    check!(remap(private, PAGE, 0, 1) == EINVAL && remap(shared, PAGE, 1, 0) == EINVAL);
+    cvt(syscall(FTRUNCATE, fd, 2 * PAGE, 0))?;
+    let alias = cvt(syscall6(MMAP, [0, 3 * PAGE, 3, 1, fd, 0]))?;
+    store(alias + PAGE, 53);
+    check!(remap(alias + 1, PAGE + 3, 0, 1) == 0 && load(alias) == 53);
+    store(alias, 67);
+    check!(load(alias + PAGE) == 67 && load(shared) == 42);
+    let mut byte = 0u8;
+    check!(syscall5(PREAD64, fd, (&raw mut byte) as usize, 1, PAGE, 0) == 1 && byte == 67);
+    cvt(syscall(FTRUNCATE, fd, 4, 0))?;
+    check!(syscall(GETTIMEOFDAY, alias, 0, 0) == EFAULT);
+    let pid = fork()?;
+    if pid == 0 {
+        let _ = load(alias + PAGE);
+        exit(1);
+    }
+    check!(wait(pid, 0)?.1 & 127 == 7);
+    cvt(syscall(FTRUNCATE, fd, PAGE + 1, 0))?;
+    check!(load(alias) == 0 && load(alias + PAGE) == 0 && load(alias + PAGE + 1) == 0);
     close(fd)?;
+    // Reopening the same inode may recycle an fd slot, but it cannot
+    // merge two distinct open descriptions into one remappable region.
+    let other = open(path, RDWR)?;
+    cvt(syscall6(MMAP, [alias + 2 * PAGE, PAGE, 3, 0x11, other, 0]))?;
+    check!(remap(alias + PAGE, 2 * PAGE, 0, 0) == EINVAL);
+    path_call(UNLINK, path, 0)?;
+    close(other)?;
+    check!(remap(alias, PAGE, 0, 0) == 0 && load(alias) == 42);
+    unmap(alias, 3 * PAGE)?;
     unmap(shared, PAGE)?;
     cvt(syscall(MADVISE, private, PAGE, 4))?;
     check!(load(private) == 42);

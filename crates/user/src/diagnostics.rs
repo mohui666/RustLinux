@@ -35,6 +35,7 @@ mod perfcheck;
 mod pidfdcheck;
 mod prctlcheck;
 mod processvmcheck;
+mod quotacheck;
 mod resourcecheck;
 mod rseqcheck;
 mod schedcheck;

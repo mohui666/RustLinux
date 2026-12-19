@@ -398,7 +398,11 @@ impl Kernel<'_> {
                     task.trace.original = task.frame.rax;
                     if self.permit_syscall()? {
                         crate::system::caps::take_grant();
+                        let now = self.now() as u64;
+                        let privileged = self.tasks[i].id.has(crate::system::caps::SYS_RESOURCE);
+                        self.fs.quota_context(now, privileged);
                         self.dispatch();
+                        self.fs.quota_context(now, false);
                         let used = crate::system::caps::take_grant();
                         if used && self.tasks[i].alive() {
                             self.tasks[i].superpriv = true;
@@ -421,7 +425,10 @@ impl Kernel<'_> {
                         task.fault_signal(11, address);
                         continue;
                     }
-                    if self.handle_secret_fault(i, address) || self.handle_uffd_fault(i, address) {
+                    if self.handle_secret_fault(i, address)
+                        || self.handle_uffd_fault(i, address)
+                        || self.handle_file_fault(i, address)
+                    {
                         continue;
                     }
                     let task = &mut self.tasks[i];

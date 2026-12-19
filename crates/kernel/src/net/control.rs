@@ -158,6 +158,7 @@ impl Kernel<'_> {
         to: Option<&Address>,
         ptr: usize,
         len: usize,
+        identity: Option<[u32; 3]>,
     ) -> Result<Option<(usize, Rights)>> {
         let Socket::Unix(h) = socket else {
             return if len == 0 { Ok(None) } else { Err(EOPNOTSUPP) };
@@ -171,11 +172,11 @@ impl Kernel<'_> {
             _ => self.net.tracker.datagram_target(h),
         };
         let task = &self.tasks[self.current];
-        let sender = self.net.tracker.want_sender(h, target).then_some([
-            task.tgid as u32,
-            task.id.uid,
-            task.id.gid,
-        ]);
+        let sender = self
+            .net
+            .tracker
+            .want_sender(h, target)
+            .then_some(identity.unwrap_or([task.tgid as u32, task.id.uid, task.id.gid]));
         if len == 0 && sender.is_none() {
             return Ok(None);
         }

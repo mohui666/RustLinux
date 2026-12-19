@@ -191,6 +191,7 @@ impl Kernel<'_> {
         }
         self.unmount_accounting(v)?;
         self.fs.sync()?;
+        self.fs.disks[v].stop_quotas();
         self.fs.mounts[v] = Mount::default();
         self.notify_unmount(v);
         Ok(0)

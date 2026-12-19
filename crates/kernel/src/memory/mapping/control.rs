@@ -35,7 +35,9 @@ impl Space {
     }
     fn populate(&mut self, mem: &mut Memory, fs: &Vfs<'_>, idx: usize, limit: u64) -> Result<()> {
         let p = self.pte(idx);
-        if secret::marked(p) && p & VALID == 0 {
+        if pending(p) {
+            self.populate_file(mem, fs, idx)?;
+        } else if secret::marked(p) && p & VALID == 0 {
             self.set_pte(idx, mem.populate_secret(p, limit)?);
         } else if p & ZERO != 0 {
             self.populate_zero(mem, idx)?;
@@ -133,6 +135,12 @@ impl Kernel<'_> {
         let space = &self.tasks[i].space;
         for j in range {
             let p = space.pte(j);
+            if origin::key(space.attributes(j)) != 0 {
+                if p & VALID != 0 {
+                    space.discard_file(&mut self.mem, j, p);
+                }
+                continue;
+            }
             if secret::marked(p) && p & VALID != 0 {
                 // Drop this PTE's translation. The shared object still
                 // holds its backing and the same page can fault back in.
@@ -145,17 +153,7 @@ impl Kernel<'_> {
             }
             let flags = (p & !(ADDR | VALID | SWAPPED | COW | PRIVATE))
                 | if p & COW != 0 { WRITE } else { 0 };
-            let new = if p & VALID != 0
-                && let Some((node, offset, name)) = self.mem.origins.file(p & ADDR)
-            {
-                let name = *name;
-                self.mem
-                    .file_page(&self.fs, node, &name, offset, false, true)?
-                    | flags
-                    | VALID
-            } else {
-                flags | ZERO
-            };
+            let new = flags | ZERO;
             space.set_pte(j, new);
             self.mem.unmap(p);
         }
@@ -187,7 +185,7 @@ impl Kernel<'_> {
                     && range.clone().any(|j| {
                         let p = space.pte(j);
                         p & SHARED != 0
-                            || p & VALID != 0 && self.mem.origins.file(p & ADDR).is_some()
+                            || origin::key(space.attributes(j)) != 0
                             || p & MAPPED == 0 && !space.zero(j * PAGE)
                     })
                 {
@@ -250,7 +248,16 @@ impl Kernel<'_> {
             for pos in (0..range.len()).step_by(buf.len()) {
                 let size = buf.len().min(range.len() - pos);
                 for (j, v) in buf[..size].iter_mut().enumerate() {
-                    *v = u8::from(space.pte(range.start + pos + j) & VALID != 0);
+                    let page = range.start + pos + j;
+                    let p = space.pte(page);
+                    *v =
+                        u8::from(
+                            p & VALID != 0
+                                || pending(p)
+                                    && self.mem.origins.file(space.attributes(page)).is_some_and(
+                                        |(n, o, _)| self.mem.cache.find(n, o).is_some(),
+                                    ),
+                        );
                 }
                 space.write(&mut self.mem, flags + pos, &buf[..size])?;
             }

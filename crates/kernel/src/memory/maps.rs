@@ -188,7 +188,7 @@ impl Space {
         for (base, pt) in self.leaves() {
             for j in 0..512 {
                 let pte = entry(pt, j);
-                if pte & (VALID | SWAPPED | ZERO) == 0 && !secret::marked(pte) {
+                if pte == 0 {
                     continue;
                 }
                 let start = (base + j) * PAGE;
@@ -206,8 +206,7 @@ impl Space {
                     let (slot, offset) = mem.secret_backing(pte);
                     (Source::Secret(mem.secret_stat(slot).ino), offset)
                 } else if pte & mapping::MAPPED != 0 {
-                    if pte & VALID != 0
-                        && let Some((node, offset, name)) = mem.mapped_file(pte & ADDR)
+                    if let Some((node, offset, name)) = mem.origins.file(self.attributes(base + j))
                     {
                         (Source::File(node, name), offset)
                     } else {

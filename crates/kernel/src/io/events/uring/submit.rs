@@ -25,6 +25,7 @@ const WRITE_BYTES: usize = 23;
 
 pub(super) fn supported(op: usize) -> bool {
     filesystem::supported(op)
+        || network::supported(op)
         || matches!(
             op,
             NOP | READ_VECTOR
@@ -209,6 +210,7 @@ impl Kernel<'_> {
                     uring.next = uring.next.wrapping_add(1).max(1);
                     let mut p = Pending {
                         owner: self.current,
+                        pkru: self.tasks[self.current].pkru(),
                         slot,
                         data: entry.data,
                         op: entry.op,
@@ -255,6 +257,7 @@ impl Kernel<'_> {
         let opt = length >> 32;
         let n = match op {
             op if filesystem::supported(op) => self.uring_filesystem(slot, sqe)?,
+            network::CREATE => self.uring_socket(slot, sqe)?,
             CLOSE_FILE => {
                 if extra == 0 {
                     let idx = self.file(fd)?;

@@ -300,6 +300,8 @@ impl Kernel<'_> {
                 Ok(0)
             }
             ACCT => self.account(a),
+            QUOTACTL | QUOTACTL_FD => self.quota_call(op, [a, b, c, d]),
+            REMAP_FILE_PAGES => self.remap_file_pages(args),
             PKEY_MPROTECT | PKEY_ALLOC | PKEY_FREE => self.pkey_call(op, args),
             BRK => self.resize_break(a),
             GETCWD => {

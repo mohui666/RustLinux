@@ -26,7 +26,29 @@ const INITIAL: usize = 1 << FIRST_KEY;
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static ACCESS: AtomicU32 = AtomicU32::new(0);
 
+// io_uring may service a request while another task is running, including
+// another thread sharing the same page table. Restore the original copy
+// permissions on every return, including delayed faults and cancellation.
+pub(crate) struct AccessGuard {
+    active: usize,
+    rights: u32,
+}
+impl Drop for AccessGuard {
+    fn drop(&mut self) {
+        ACCESS.store(self.rights, Relaxed);
+        ACTIVE.store(self.active, Relaxed);
+    }
+}
+
 impl Space {
+    pub(crate) fn scoped_pkru(&self, value: u32) -> AccessGuard {
+        let saved = AccessGuard {
+            active: ACTIVE.load(Relaxed),
+            rights: ACCESS.load(Relaxed),
+        };
+        self.activate_pkru(value);
+        saved
+    }
     pub fn activate_pkru(&self, pkru: u32) {
         ACCESS.store(pkru, Relaxed);
         ACTIVE.store(core::ptr::from_ref(self).addr(), Relaxed);

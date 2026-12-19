@@ -47,7 +47,7 @@ impl Kernel<'_> {
             let [seconds, micros] = raw.map(i64::from_le_bytes);
             self.net.tracker.timeouts(socket)?[i] = duration(seconds, micros)?;
         } else {
-            let room = self.output_room(value, len, 16)?;
+            let room = self.output_room(self.current, value, len, 16)?;
             let ticks = self.net.tracker.timeouts(socket)?[i].unwrap_or_default();
             let raw = [ticks / HZ, (ticks % HZ) * USEC_PER_TICK].map(usize::to_le_bytes);
             let space = &mut self.tasks[self.current].space;

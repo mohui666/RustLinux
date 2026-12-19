@@ -188,6 +188,51 @@ pub fn run() -> Result<()> {
     let file = installed as usize;
     ensure!(syscall(FCNTL, file, 1, 0) == 1 && syscall(LSEEK, file, 0, 2) == 17);
     close(file)?;
+
+    // Connect a direct socket to a pending accept. An explicit DONTWAIT
+    // completes immediately. A queued receive pins the original endpoint
+    // across both cancellation and subsequent descriptor number reuse.
+    let address = b"\x01\0\0uring";
+    let listener = net::socket(net::AF_UNIX, net::STREAM, 0)?;
+    net::bind(listener, address)?;
+    net::listen(listener, 1)?;
+    let create = (net::AF_UNIX << 32) | 45;
+    submit([create, net::STREAM, 0, 0, 60, 1 << 32, 0, 0]);
+    let accept = (listener << 32) | 13;
+    push(accept, 0, (CLOEXEC | NONBLOCK) << 32, 61);
+    submit([
+        16 | 0x100,
+        address.len(),
+        address.as_ptr() as usize,
+        0,
+        62,
+        0,
+        0,
+        0,
+    ]);
+    ensure!(enter(fd, 3, 3) == 3 && pop() == (60, 0) && pop() == (62, 0));
+    let (tag, server) = pop();
+    ensure!(tag == 61 && server >= 0);
+    let server = server as usize;
+    ensure!(syscall(FCNTL, server, 1, 0) == 1);
+    let recv = (server << 32) | 27;
+    push(recv, ptr, (0x40 << 32) | 3, 63);
+    push(recv, ptr, 3, 64);
+    push(14, 64, 0, 65);
+    ensure!(
+        enter(fd, 3, 3) == 3 && [pop(), pop(), pop()] == [(63, EAGAIN as i32), (64, -125), (65, 0)]
+    );
+    push(recv, ptr, 3, 66);
+    ensure!(enter(fd, 1, 0) == 1);
+    close(server)?;
+    let replacement = cvt(syscall(DUP, listener, 0, 0))?;
+    ensure!(replacement == server);
+    push(26 | 0x100, b"xyz".as_ptr() as usize, 3, 67);
+    push(34 | 0x100, 0, 1, 68);
+    ensure!(enter(fd, 2, 3) == 2 && pop() == (67, 3) && pop() == (68, 0));
+    ensure!(pop() == (66, 3) && out == *b"xyz");
+    close(replacement)?;
+    close(listener)?;
     ensure!(register(fd, 3, 0, 0) == 0);
     let submitted = load(tail);
     store(array + (submitted as usize & 3) * 4, 9);

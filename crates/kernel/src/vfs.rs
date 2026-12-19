@@ -133,9 +133,24 @@ impl<'a> Vfs<'a> {
     pub fn split(&self, n: u16) -> (&Fs<'a>, u16) {
         (&self.disks[volume(n)], n & MASK)
     }
+    pub fn quota_context(&mut self, now: u64, privileged: bool) {
+        for disk in &mut self.disks[..2] {
+            disk.quota_context(now, privileged);
+        }
+    }
+    pub fn quota_mount(&self, dev: u16) -> Result<u16> {
+        let root = encode(index(dev, self.root_dev)?, ROOT);
+        self.mount_id(dev).ok_or(ENODEV)?;
+        Ok(root)
+    }
+    fn quota_file(&self, node: u16) -> bool {
+        !procfs::virtual_node(node) && self.disks[volume(node)].quota_file(node & MASK)
+    }
     pub fn writable(&self, n: u16) -> Result<()> {
         if self.options(n).readonly() {
             Err(EROFS)
+        } else if self.quota_file(n) {
+            Err(EPERM)
         } else {
             Ok(())
         }
@@ -384,10 +399,10 @@ impl Kernel<'_> {
         let parent = self.fs.meta(d)?;
         let (mode, gid) = self.creation_mode(parent, mode);
         let v = volume(d);
-        let umask = self.tasks[self.current].id.mask;
+        let id = self.tasks[self.current].id;
         let n = encode(
             v,
-            self.fs.disks[v].create_masked(d & MASK, name, mode, umask)?,
+            self.fs.disks[v].create_owned(d & MASK, name, mode, id.mask, [id.fsuid, gid])?,
         );
         self.init_metadata(n, device, gid, parent.flags)?;
         self.fs.touch(d, self.now() as u32, true)?;
@@ -405,7 +420,7 @@ impl Kernel<'_> {
         self.fs.allow_write(dir, true)?;
         let v = volume(dir);
         let (mode, gid) = self.creation_mode(parent, FILE | (mode as u16 & 0o7777));
-        let n = encode(v, self.fs.disks[v].tmpfile(mode)?);
+        let n = encode(v, self.fs.disks[v].tmpfile_owned(mode, [id.fsuid, gid])?);
         if let Err(error) = self.fs.disks[v]
             .inherit_acl(dir & MASK, n & MASK, id.mask)
             .and_then(|()| self.init_metadata(n, 0, gid, parent.flags))

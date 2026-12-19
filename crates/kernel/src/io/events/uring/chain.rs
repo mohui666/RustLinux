@@ -70,6 +70,7 @@ pub(super) enum Await {
         mask: u32,
     },
     Pipe(pipe::PipeIo),
+    Socket(network::SocketIo),
     Timer {
         deadline: Deadline,
         start: u32,
@@ -82,6 +83,7 @@ impl Await {
         match self {
             Await::Poll { target, .. } => Some(target),
             Await::Pipe(io) => Some(io.target),
+            Await::Socket(io) => Some(io.target),
             _ => None,
         }
     }
@@ -99,6 +101,7 @@ impl Await {
 #[derive(Clone, Copy)]
 pub(super) struct Pending {
     pub owner: usize,
+    pub pkru: u32,
     pub slot: usize,
     pub data: usize,
     pub op: usize,
@@ -131,9 +134,11 @@ impl Pending {
         }
     }
 
-    pub fn poll(self, kernel: &mut Kernel<'_>) -> Option<isize> {
+    pub fn poll(&mut self, kernel: &mut Kernel<'_>) -> Option<isize> {
+        let _rights = kernel.tasks[self.owner].space.scoped_pkru(self.pkru);
         Some(match self.wait {
             Await::Immediate(n) => n,
+            Await::Socket(ref mut io) => return io.retry(kernel, self.owner, self.slot),
             Await::Pipe(io) => match io.retry(kernel, self.owner) {
                 Ok(n) => n as isize,
                 Err(EAGAIN) if !io.nowait => return None,
@@ -225,7 +230,7 @@ impl Kernel<'_> {
         while self.files.events.uring.active != 0 {
             let before = self.files.events.uring.active;
             for pos in 0..IN_FLIGHT {
-                let Some(p) = self.files.events.uring.waits[pos] else {
+                let Some(mut p) = self.files.events.uring.waits[pos] else {
                     continue;
                 };
                 if p.after != 0 {
@@ -235,6 +240,8 @@ impl Kernel<'_> {
                     self.finish_uring(pos, CANCELLED, End::Expired);
                 } else if let Some(n) = p.poll(self) {
                     self.finish_uring(pos, n, End::Normal);
+                } else if matches!(p.wait, Await::Socket(_)) {
+                    self.files.events.uring.waits[pos] = Some(p);
                 }
             }
             if self.files.events.uring.active == before {

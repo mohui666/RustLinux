@@ -7,6 +7,7 @@ pub(crate) use events::{PendingFault, PerfStats, inotify};
 mod landlock;
 mod locks;
 mod process_vm;
+mod quota;
 mod secret;
 use descriptors::View;
 mod transfer;
@@ -184,10 +185,16 @@ impl Kernel<'_> {
         Ok(())
     }
     pub(crate) fn fd_limit(&self) -> usize {
-        (self.tasks[self.current].limits[7][0] as usize).min(FD_COUNT)
+        self.fd_limit_for(self.current)
+    }
+    fn fd_limit_for(&self, owner: usize) -> usize {
+        (self.tasks[owner].limits[7][0] as usize).min(FD_COUNT)
     }
     fn free_fd(&self) -> Result<usize> {
-        self.files.views[self.tasks[self.current].files_id].fds[..self.fd_limit()]
+        self.free_fd_for(self.current)
+    }
+    fn free_fd_for(&self, owner: usize) -> Result<usize> {
+        self.files.views[self.tasks[owner].files_id].fds[..self.fd_limit_for(owner)]
             .iter()
             .position(Option::is_none)
             .ok_or(EMFILE)
@@ -253,6 +260,7 @@ impl Kernel<'_> {
                 self.fs.allow_write(n, flags & (APPEND | TRUNC) == APPEND)?;
                 if flags & TRUNC != 0 {
                     self.fs.truncate(n)?;
+                    self.invalidate_mappings(n, 0);
                     self.mem.refresh(&self.fs, n)?;
                     let mut m = m;
                     if !self.tasks[i].id.has(caps::FSETID) {
@@ -352,6 +360,7 @@ impl Kernel<'_> {
                 inotify::IN_CLOSE_WRITE
             };
             self.notify_file(idx, mask);
+            self.mem.detach_origin(idx);
             self.release_uring(idx);
             self.release_fanotify(idx);
             self.release_perf(idx);
@@ -963,6 +972,7 @@ impl Kernel<'_> {
         }
         self.flush_maps()?;
         self.fs.resize(n, len)?;
+        self.invalidate_mappings(n, len);
         self.mem.refresh(&self.fs, n)?;
         if !self.tasks[self.current].id.has(caps::FSETID) {
             clear_setid(&mut meta);
@@ -1187,15 +1197,18 @@ impl Kernel<'_> {
         }
         Ok(index as u8)
     }
-    pub fn socket_slots(&self, count: usize) -> Result<()> {
-        if self.files.views[self.tasks[self.current].files_id].fds[..self.fd_limit()]
-            .iter()
-            .filter(|slot| slot.is_none())
-            .count()
-            < count
-            || self.files.table.iter().filter(|f| f.refs == 0).count() < count
+    pub fn socket_slots(&self, owner: usize, count: usize, direct: bool) -> Result<()> {
+        if !direct
+            && self.files.views[self.tasks[owner].files_id].fds[..self.fd_limit_for(owner)]
+                .iter()
+                .filter(|slot| slot.is_none())
+                .count()
+                < count
         {
             return Err(EMFILE);
+        }
+        if self.files.table.iter().filter(|f| f.refs == 0).count() < count {
+            return Err(ENFILE);
         }
         Ok(())
     }
@@ -1209,18 +1222,33 @@ impl Kernel<'_> {
             | (u128::from(flags & CLOEXEC != 0) << fd);
         Ok(())
     }
-    pub fn install_socket(&mut self, s: crate::net::Socket) -> Result<usize> {
-        let fd = self.free_fd()?;
+    pub fn install_socket(
+        &mut self,
+        owner: usize,
+        s: crate::net::Socket,
+        flags: usize,
+        direct: bool,
+    ) -> Result<usize> {
+        let fd = if direct {
+            None
+        } else {
+            Some(self.free_fd_for(owner)?)
+        };
         let idx = self.files.available()?;
-        self.files.unix_domains[idx] = self.tasks[self.current].landlock;
+        self.files.unix_domains[idx] = self.tasks[owner].landlock;
         self.files.table[idx] = File {
             kind: Kind::Socket(s),
-            flags: RDWR,
+            flags: RDWR | (flags & NONBLOCK),
             proc_pid: 0,
             refs: 1,
             pos: 0,
         };
-        self.files.views[self.tasks[self.current].files_id].fds[fd] = Some(idx);
+        let Some(fd) = fd else {
+            return Ok(idx);
+        };
+        let view = &mut self.files.views[self.tasks[owner].files_id];
+        view.fds[fd] = Some(idx);
+        view.cloexec = (view.cloexec & !(1 << fd)) | (u128::from(flags & CLOEXEC != 0) << fd);
         Ok(fd)
     }
     pub fn socket_fd(&self, fd: usize) -> Result<(crate::net::Socket, usize)> {

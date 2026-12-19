@@ -1,4 +1,4 @@
-//! Fork advice and NUMA policy belong to mappings, including nonresident
+//! File origins, fork advice and NUMA policy belong to mappings, including nonresident
 //! pages. A leaf table needs a companion page only while it has attributes.
 //! The directory entry is shared whenever the page tables are shared.
 use super::*;
@@ -24,6 +24,9 @@ pub(super) fn companion(pde: usize) -> usize {
 pub(super) fn release(mem: &mut Memory, pde: usize) {
     let table = companion(pde);
     if table != 0 {
+        for j in 0..512 {
+            mem.origins.release(entry(table, j));
+        }
         mem.release(table);
     }
 }
@@ -108,6 +111,7 @@ impl Space {
             let table = self.attribute_table(base);
             if table != 0 {
                 for page in base.max(range.start)..(base + 512).min(range.end) {
+                    mem.origins.release(entry(table, page & 511));
                     set(table, page & 511, 0);
                 }
             }
@@ -133,6 +137,7 @@ impl Space {
             for j in 0..512 {
                 let attr = entry(table, j);
                 if attr & OMIT == 0 {
+                    mem.origins.retain(attr);
                     set(dest, j, attr);
                 }
             }

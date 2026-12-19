@@ -230,7 +230,7 @@ impl Task {
         let protection = sig == 11 && self.frame.vector == 14;
         let code = if protection && self.frame.error & 32 != 0 {
             4 // SEGV_PKUERR
-        } else if protection && self.frame.error & 1 != 0 {
+        } else if sig == 7 || (protection && self.frame.error & 1 != 0) {
             2
         } else {
             1

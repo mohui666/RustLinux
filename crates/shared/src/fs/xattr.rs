@@ -269,6 +269,7 @@ impl Fs<'_> {
             .word(inode + 28)
             .checked_sub(SECTORS as u32)
             .ok_or(EIO)?;
+        self.charge_blocks(inode, -1)?;
         self.put32(at + 4, refs - 1);
         self.put32(inode + 28, sectors);
         self.put32(slot, 0);

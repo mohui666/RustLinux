@@ -26,6 +26,7 @@ struct Message {
     name_len: usize,
     flags: usize,
     send: bool,
+    identity: Option<[u32; 3]>,
 }
 impl Message {
     fn import(
@@ -77,6 +78,7 @@ impl Message {
                     name_len: if send { len } else { addr + 8 },
                     flags: count,
                     send,
+                    identity: None,
                 };
                 (message, word(2), word(3))
             }
@@ -217,9 +219,9 @@ impl Kernel<'_> {
             if !stream && length > PAYLOAD {
                 return Err(EMSGSIZE);
             }
-            self.send_vectors(socket, &request, parts)
+            self.send_vectors(self.current, socket, &request, parts)
         } else {
-            self.receive_vectors(socket, &request, parts, length, stream)
+            self.receive_vectors(self.current, socket, &request, parts, length, stream)
         };
         self.net.poll(self.ticks);
         if result == Err(EPIPE) && request.flags & MSG_NOSIGNAL != 0 {
@@ -229,12 +231,46 @@ impl Kernel<'_> {
         Ok((n, request.send && n < length))
     }
 
-    fn send_vectors(&mut self, s: Socket, msg: &Message, parts: &[Buffer]) -> Result<usize> {
+    // Connected io_uring operations have neither ancillary pointers nor
+    // destination addresses. Copy the submitter's credentials for PASSCRED.
+    pub(crate) fn uring_bytes(
+        &mut self,
+        owner: usize,
+        s: Socket,
+        base: usize,
+        len: usize,
+        flags: usize,
+        identity: Option<[u32; 3]>,
+    ) -> Result<usize> {
+        let msg = Message {
+            flags,
+            identity,
+            ..Message::default()
+        };
+        let parts = [Buffer { base, len }];
+        let stream = self.net.kind(s)? == STREAM;
+        if identity.is_some() {
+            if !stream && len > PAYLOAD {
+                return Err(EMSGSIZE);
+            }
+            self.send_vectors(owner, s, &msg, &parts)
+        } else {
+            self.receive_vectors(owner, s, &msg, &parts, len, stream)
+        }
+    }
+
+    fn send_vectors(
+        &mut self,
+        owner: usize,
+        s: Socket,
+        msg: &Message,
+        parts: &[Buffer],
+    ) -> Result<usize> {
         let mut buf = [0; PAYLOAD];
         let mut used = 0;
         for part in parts {
             let n = part.len.min(buf.len() - used);
-            self.tasks[self.current]
+            self.tasks[owner]
                 .space
                 .read(part.base, &mut buf[used..used + n])?;
             used += n;
@@ -247,7 +283,8 @@ impl Kernel<'_> {
         } else {
             Some(self.net_addr(s, msg.name, msg.name_len, false)?)
         };
-        let transfer = self.outgoing_rights(s, to.as_ref(), msg.control, msg.control_len)?;
+        let transfer =
+            self.outgoing_rights(s, to.as_ref(), msg.control, msg.control_len, msg.identity)?;
         let n = self.net.send(s, to, &buf[..used], transfer)?;
         if let Some((_, rights)) = transfer
             && (n > 0 || self.net.kind(s)? == DGRAM)
@@ -259,13 +296,13 @@ impl Kernel<'_> {
 
     fn receive_vectors(
         &mut self,
+        i: usize,
         s: Socket,
         msg: &Message,
         parts: &[Buffer],
         length: usize,
         stream: bool,
     ) -> Result<usize> {
-        let i = self.current;
         let mut buf = [0; PAYLOAD];
         let limit = if stream {
             self.net.control_limit(s, length.min(PAYLOAD))
@@ -278,7 +315,7 @@ impl Kernel<'_> {
         let (available, from) = self.net.receive(s, &mut buf[..limit], Receive::Peek)?;
         let copied = available.min(length);
         let room = if msg.name != 0 {
-            Some(self.output_room(msg.name, msg.name_len, ADDRESS_SIZE)?)
+            Some(self.output_room(i, msg.name, msg.name_len, ADDRESS_SIZE)?)
         } else {
             None
         };
@@ -338,7 +375,7 @@ impl Kernel<'_> {
             )?;
         }
         if let Some(cap) = room {
-            self.write_address(from, msg.name, msg.name_len, cap)?;
+            self.write_address(i, from, msg.name, msg.name_len, cap)?;
         }
         Ok(if !stream && msg.flags & MSG_TRUNC != 0 {
             available
@@ -379,7 +416,7 @@ impl Kernel<'_> {
         if self.net.kind(socket)? != STREAM {
             return Err(EOPNOTSUPP);
         }
-        let transfer = self.outgoing_rights(socket, None, 0, 0)?;
+        let transfer = self.outgoing_rights(socket, None, 0, 0, None)?;
         self.net.send(socket, None, data, transfer)
     }
 }

@@ -5,11 +5,13 @@ impl Fs<'_> {
     /// Allocate a live regular inode without adding a directory entry.
     /// Its first link publishes it, otherwise the final close reclaims it.
     pub fn tmpfile(&mut self, mode: u16) -> Result<u16> {
+        self.tmpfile_owned(mode, [0; 2])
+    }
+    pub fn tmpfile_owned(&mut self, mode: u16, owner: [u32; 2]) -> Result<u16> {
         if mode & 0xf000 != FILE {
             return Err(EINVAL);
         }
-        let n = self.allocate(IMAP)? as u16;
-        self.init_inode(n, mode)?;
+        let n = self.new_inode(mode, owner)?;
         self.links(n, -1)?;
         Ok(n)
     }

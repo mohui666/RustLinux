@@ -46,6 +46,7 @@ impl Kernel<'_> {
 
     pub fn reap_detached(&mut self) {
         if self.fs.detached(RAM_ROOT) && !self.volume_busy(1) {
+            self.fs.disks[1].stop_quotas();
             self.fs.mounts[1] = Mount::default();
             self.notify_unmount(1);
         }

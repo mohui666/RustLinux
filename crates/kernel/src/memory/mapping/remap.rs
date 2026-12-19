@@ -39,9 +39,7 @@ impl Kernel<'_> {
                 return Err(EFAULT);
             }
             if alias && p & SHARED == 0
-                || leave
-                    && (p & SHARED != 0
-                        || p & VALID != 0 && self.mem.origins.file(p & ADDR).is_some())
+                || leave && (p & SHARED != 0 || origin::key(space.attributes(j)) != 0)
             {
                 return Err(EINVAL);
             }
@@ -84,21 +82,17 @@ impl Kernel<'_> {
         } else {
             None
         };
-        let backing = if tail & VALID != 0 {
-            self.mem
-                .mapped_file(tail & ADDR)
-                .map(|(n, o, name)| (n, o, *name))
-        } else {
-            None
-        };
+        let tail_attrs = space.attributes(src.end - 1);
+        let file = origin::key(tail_attrs) != 0;
         if growth != 0
-            && tail & NX == 0
-            && let Some((node, ..)) = backing
-            && self.fs.options(node).noexec()
+            && let Some((node, ..)) = self.mem.origins.file(tail_attrs)
         {
-            return Err(EPERM);
+            origin::check_pages(origin::page(tail_attrs) + 1, growth)?;
+            if tail & NX == 0 && self.fs.options(node).noexec() {
+                return Err(EPERM);
+            }
         }
-        let lazy = secret.is_some() || tail & (SHARED | LOCKED) == 0 && backing.is_none();
+        let lazy = file || secret.is_some() || tail & (SHARED | LOCKED) == 0;
         if !lazy && growth > COUNT {
             return Err(ENOMEM);
         }
@@ -106,7 +100,6 @@ impl Kernel<'_> {
         let space = &self.tasks[i].space;
         let dst = space.bounds(dest, new)?;
         space.reserve(&mut self.mem, dest, new)?;
-        let tail_attrs = space.attributes(src.end - 1);
         if let Err(error) = space.reserve_attributes(&mut self.mem, dst.clone(), |page| {
             let source = (src.start + page - dst.start).min(src.end - 1);
             space.attributes(source) != 0
@@ -117,18 +110,7 @@ impl Kernel<'_> {
         let mut staged = [0usize; COUNT];
         if !lazy {
             for j in 0..growth {
-                let frame = if let Some((n, off, name)) = backing {
-                    self.mem.file_page(
-                        &self.fs,
-                        n,
-                        &name,
-                        off + (j + 1) * PAGE,
-                        tail & SHARED != 0,
-                        tail & READ_ONLY == 0,
-                    )
-                } else {
-                    self.mem.alloc()
-                };
+                let frame = self.mem.alloc();
                 match frame {
                     Ok(page) => staged[j] = page,
                     Err(e) => {
@@ -146,17 +128,19 @@ impl Kernel<'_> {
         if dest != addr {
             for (old_idx, new_idx) in src.clone().zip(dst.clone()) {
                 let p = space.pte(old_idx);
-                space.set_attributes(new_idx, space.attributes(old_idx));
+                space.replace_attributes(&mut self.mem, new_idx, space.attributes(old_idx));
                 if alias && secret::marked(p) {
                     let (slot, _) = self.mem.secret_backing(p);
                     self.mem.hold_secret(slot, 1);
                 } else if alias {
-                    *self.mem.count(p & ADDR) += 1;
+                    if p & VALID != 0 {
+                        *self.mem.count(p & ADDR) += 1;
+                    }
                 } else if leave {
                     let flags = p & (USER | WRITE | NX | MAPPED | pkeys::MASK);
                     space.set_pte(old_idx, flags | ZERO | if p & COW != 0 { WRITE } else { 0 });
                 } else {
-                    space.set_attributes(old_idx, 0);
+                    space.replace_attributes(&mut self.mem, old_idx, 0);
                     space.set_pte(old_idx, 0);
                 }
                 self.mem.unmap(space.pte(new_idx));
@@ -174,13 +158,23 @@ impl Kernel<'_> {
                 | if let Some((slot, offset)) = secret {
                     self.mem.hold_secret(slot, 1);
                     secret::placeholder(slot, offset + (j + 1) * PAGE)
+                } else if file {
+                    0
                 } else if lazy {
                     ZERO
                 } else {
                     staged[j] | VALID
                 };
-            space.set_attributes(idx, tail_attrs);
+            let attr = if file {
+                origin::at(tail_attrs, origin::page(tail_attrs) + j + 1)
+            } else {
+                tail_attrs
+            };
+            space.replace_attributes(&mut self.mem, idx, attr);
             space.set_pte(idx, p);
+            if file && p & LOCKED != 0 {
+                let _ = space.populate_file(&mut self.mem, &self.fs, idx);
+            }
         }
         space.trim_attributes(&mut self.mem, dst);
         if !alias && !leave && addr != dest {

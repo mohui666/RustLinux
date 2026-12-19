@@ -43,7 +43,7 @@ impl Kernel<'_> {
             }
             if p & SHARED != 0
                 || (p & MAPPED == 0 && !space.zero(page * PAGE))
-                || (p & VALID != 0 && self.mem.origins.file(p & ADDR).is_some())
+                || origin::key(space.attributes(page)) != 0
             {
                 return Err(EOPNOTSUPP);
             }

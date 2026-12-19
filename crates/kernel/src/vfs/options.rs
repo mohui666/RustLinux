@@ -159,7 +159,7 @@ impl Vfs<'_> {
 
     pub fn access_time(&mut self, node: u16, now: u32) -> Result<()> {
         let flags = self.options(node);
-        if flags.readonly() || flags.0 & NOATIME != 0 {
+        if flags.readonly() || flags.0 & NOATIME != 0 || self.quota_file(node) {
             return Ok(());
         }
         let mut m = self.meta(node)?;
