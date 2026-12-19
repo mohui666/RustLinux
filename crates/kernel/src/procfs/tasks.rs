@@ -189,7 +189,7 @@ impl Kernel<'_> {
             self.in_root(node)?;
         } else if name.parent != 0 {
             self.in_root(name.parent)?;
-        } else {
+        } else if !crate::vfs::memfd(node) {
             return Err(ENOENT);
         }
         Ok((node, name))

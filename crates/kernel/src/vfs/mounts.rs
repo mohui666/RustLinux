@@ -8,7 +8,10 @@ pub(super) const PROC_DEVICE: u16 = 0x00ff;
 pub const UNIQUE_ID_BASE: u64 = 1 << 31;
 const ROOT_ID: u64 = 1;
 const PROC_ID: u64 = 2;
-pub(super) const FIRST_MOUNT: u64 = PROC_ID + 1;
+// The anonymous mount has a stable identity for statx and fdinfo, but
+// no mountpoint in any namespace.
+const ANON_ID: u64 = PROC_ID + 1;
+pub(super) const FIRST_MOUNT: u64 = ANON_ID + 1;
 
 #[derive(Clone, Copy)]
 pub struct MountView<'a> {
@@ -47,6 +50,7 @@ impl Vfs<'_> {
     pub fn mount_id(&self, device: u16) -> Option<u64> {
         match device {
             d if d == self.root_dev => Some(ROOT_ID),
+            ANON_DEVICE => Some(ANON_ID),
             PROC_DEVICE if self.proc_point != 0 => Some(PROC_ID),
             RAM if self.mounts[1].point != 0 => Some(self.mounts[1].id),
             _ => None,

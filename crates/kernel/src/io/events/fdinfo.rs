@@ -42,6 +42,7 @@ impl Kernel<'_> {
                 Ok(())
             }
             Some(Event::Epoll { .. }) => self.proc_epoll(index, out),
+            Some(Event::Uring(slot)) => self.files.events.uring.info(slot, out),
             Some(Event::Inotify(slot)) => self.proc_inotify(slot, out),
             Some(Event::Pid(pid, _)) => {
                 let nr = if self.pidfd_task(pid).is_some() {

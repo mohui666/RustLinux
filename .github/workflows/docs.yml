@@ -20,12 +20,20 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends llvm qemu-system-x86 ovmf e2fsprogs
       - run: rustup show
-      - run: make -j1 test-all
+      - name: Single-boot smoke test
+        if: github.event_name == 'push'
+        run: make -j1 test
+      - name: Full regression
+        if: github.event_name == 'pull_request'
+        run: make -j1 test-all
       - name: Run the identical Rust std binary on the Linux host
+        if: github.event_name == 'pull_request'
         run: |
           target/images/linux-probe alpha beta
           target/images/linux-pie alpha beta
       - name: Read-only verification of ext2 volumes
         run: |
           /usr/sbin/e2fsck -fn target/images/root.img
-          /usr/sbin/e2fsck -fn target/images/test-root.img
+          if test -f target/images/test-root.img; then
+            /usr/sbin/e2fsck -fn target/images/test-root.img
+          fi

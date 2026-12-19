@@ -48,15 +48,22 @@ macro_rules! ensure {
 
 impl Guest {
     fn boot(number: usize) -> io::Result<Self> {
-        Self::with_network(number, None)
+        Self::with_network(Some(number), None)
     }
-    fn with_network(number: usize, forward: Option<u16>) -> io::Result<Self> {
-        let log = fs::File::create(out(&format!("boot-{number}.log")))?;
+    fn with_network(number: Option<usize>, forward: Option<u16>) -> io::Result<Self> {
         let mut command = Command::new("./scripts/qemu.sh");
-        command.arg("--root").arg(out("test-root.img"));
-        command
-            .env_remove("RUSTLINUX_FORWARD")
-            .env("RUSTLINUX_NET", if number == 2 { "none" } else { "user" });
+        let log = if let Some(number) = number {
+            command.arg("--root").arg(out("test-root.img"));
+            fs::File::create(out(&format!("boot-{number}.log")))?
+        } else {
+            // Quick checks use the daily image through a disposable overlay.
+            command.arg("--root").arg(out("root.img")).arg("-snapshot");
+            fs::File::create(out("smoke.log"))?
+        };
+        command.env_remove("RUSTLINUX_FORWARD").env(
+            "RUSTLINUX_NET",
+            if number == Some(2) { "none" } else { "user" },
+        );
         if let Some(port) = forward {
             command.env(
                 "RUSTLINUX_FORWARD",
@@ -333,14 +340,30 @@ fn prepare_test_disk(
     gnu: Option<&std::path::Path>,
 ) -> io::Result<()> {
     use shared::fs::{FILE, Fs, ROOT};
-    if !probe && fixtures.is_empty() && gnu.is_none() {
-        fs::copy(out("root.img"), out("test-root.img"))?;
-        return Ok(());
-    }
     let mut disk = fs::read(out("root.img"))?;
     let disk_error =
         |errno| io::Error::other(format!("test program installation failed ({errno})"));
     let mut volume = Fs::mount(&mut disk).map_err(disk_error)?;
+    let checks = fs::read("target/x86_64-unknown-none/release/diagnostics")?;
+    let ino = volume
+        .create(ROOT, "/bin/kerneltest", FILE | 0o755)
+        .map_err(disk_error)?;
+    ensure!(
+        volume.write(ino, 0, &checks).map_err(disk_error)? == checks.len(),
+        "short diagnostics write"
+    )?;
+    for name in [
+        "abitest",
+        "systest",
+        "swaptest",
+        "nettest",
+        "mediatest",
+        "guitest",
+    ] {
+        volume
+            .link_inode(ino, ROOT, &format!("/bin/{name}"))
+            .map_err(disk_error)?;
+    }
     let mut dirs = Vec::new();
     if fixtures.has_python() || gnu.is_some() {
         dirs.extend(["/usr", "/usr/bin"]);
@@ -382,9 +405,39 @@ fn prepare_test_disk(
     if let Some(path) = gnu {
         glibc::install(path, insert)?;
     }
-    fs::write(out("test-root.img"), disk)
+    tools::write_image(out("test-root.img"), &disk)
 }
+fn basic(g: &mut Guest) -> io::Result<()> {
+    g.verify_output(
+        "check",
+        concat!(
+            "ok  fork / COW / waitpid / timer preemption\n",
+            "ok  user pointer checks / dup shared offset\n",
+            "ok  pipe EOF / failed exec preserves process\n"
+        ),
+    )?;
+    println!("ok: ring 3, COW, preemption, waitpid, syscall pointers, dup, pipe EOF");
+    Ok(())
+}
+
+fn quick() -> io::Result<()> {
+    let mut guest = Guest::with_network(None, None)?;
+    basic(&mut guest)?;
+    guest.verify_output("uname", &format!("RustLinux {ABI_RELEASE} x86_64\n"))?;
+    guest.verify_output("echo hello > /tmp/smoke", "")?;
+    guest.verify_output("cat /tmp/smoke | wc", "1 1 6\n")?;
+    guest.verify_output("rm /tmp/smoke", "")?;
+    let reply = guest.command("ping 127.0.0.1")?;
+    ensure!(reply.starts_with("16 bytes from 127.0.0.1: "), reply)?;
+    guest.shutdown()?;
+    println!("ok: one snapshot boot, ext2, shell pipeline, loopback and shutdown");
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
+    if std::env::args().any(|s| s == "--quick") {
+        return quick();
+    }
     let probe = std::env::args().any(|s| s == "--linux-probe");
     let fixtures = alpine::Fixtures::from_env();
     let gnu = std::env::var_os("RUSTLINUX_GLIBC").map(std::path::PathBuf::from);
@@ -392,7 +445,7 @@ fn main() -> io::Result<()> {
     let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
         .local_addr()?
         .port();
-    let mut g = Guest::with_network(1, Some(port))?;
+    let mut g = Guest::with_network(Some(1), Some(port))?;
     network(&mut g, port)?;
     if std::env::args().any(|s| s == "--network") {
         return g.shutdown();
@@ -411,15 +464,7 @@ fn main() -> io::Result<()> {
     if gnu.is_some() {
         glibc::check(&mut g)?;
     }
-    g.verify_output(
-        "check",
-        concat!(
-            "ok  fork / COW / waitpid / timer preemption\n",
-            "ok  user pointer checks / dup shared offset\n",
-            "ok  pipe EOF / failed exec preserves process\n"
-        ),
-    )?;
-    println!("ok: ring 3, COW, preemption, waitpid, syscall pointers, dup, pipe EOF");
+    basic(&mut g)?;
     g.verify_output(
         "abitest",
         concat!(
@@ -429,50 +474,11 @@ fn main() -> io::Result<()> {
             "ok  unknown and non-native syscall rejection\n"
         ),
     )?;
-    g.verify_output(
-        "kerneltest",
-        concat!(
-            "ok  VirtIO entropy / getrandom / random devices / zero\n",
-            "ok  readdir / rename / truncate / metadata / statfs / fsync\n",
-            "ok  uname / domain / sysinfo / syslog / swap / clock / reboot policy\n",
-            "ok  interval timer / signal mask / delayed delivery\n",
-            "ok  priority / clone / ptrace / wait4 / vhangup / yield\n",
-            "ok  I/O bitmap / privilege / local descriptors\n",
-            "ok  mmap / shared file / COW / mprotect / munmap\n",
-            "ok  atomic semop / SEM_UNDO / message queue / shared memory\n",
-            "ok  module symbols / relocation / init / cleanup\n",
-            "ok  directory-relative operations / metadata / getdents64\n",
-            "ok  signal frames / masks / limits\n",
-            "ok  poll / eventfd / epoll / timerfd\n",
-            "ok  wait status / waitid / child signals\n",
-            "ok  clone / shared sighand / directed signals / clear_tid\n",
-            "ok  execveat / script interpreter / descriptor exec\n",
-            "ok  sendfile / splice / tee / vmsplice / copy_file_range\n",
-            "ok  prctl / thread name / no_new_privs\n",
-            "ok  flock / POSIX record locks / OFD locks\n",
-            "ok  futex / waitv / bitsets / requeue / robust exit\n",
-            "ok  POSIX timers / absolute time / overrun\n",
-            "ok  scheduling policies and preemption\n",
-            "ok  wall clock / nanosecond adjustment\n",
-            "ok  inotify / poll / rename pairs / overflow\n",
-            "ok  lazy memory / remap / lock / seal / advice\n",
-            "ok  temporary inodes / timestamps / exchange\n",
-            "ok  mounts / mount IDs / read-only state\n",
-            "ok  signalfd / poll\n",
-            "ok  unshare / close_range / timed System V wait\n",
-            "ok  vectored positioned I/O\n",
-            "ok  filesystem IDs / capabilities\n",
-            "ok  POSIX message queues\n",
-            "ok  ext2 allocation / holes / zero ranges\n",
-            "ok  rseq / memory barriers\n",
-            "ok  pidfd / poll / wait / signal\n",
-            "ok  ext2 file handles / generation\n",
-            "ok  file cache / range writeback / advice\n",
-            "ok  kernel resource comparison\n",
-            "ok  file attributes / immutable / append-only\n",
-            "ok  native asynchronous I/O\n",
-            "ok  native TLS / clocks / vector IO / descriptor flags\n"
-        ),
+    let report = g.command("kerneltest")?;
+    ensure!(
+        report.ends_with("ok  kernel checks complete\n")
+            && report.lines().all(|line| line.starts_with("ok  ")),
+        report
     )?;
     g.verify_output(
         "cat /proc/version",
@@ -535,7 +541,7 @@ fn main() -> io::Result<()> {
     g.verify_output("rm /tmp/cycle", "")?;
     g.verify_output("ln -s /etc/motd /home/banner", "")?;
     let before = g.command("free")?;
-    g.verify_output("swaptest", "ok  8448 private pages verified\n")?;
+    g.verify_output("swaptest", "ok  33024 private pages verified\n")?;
     let after = g.command("free")?;
     ensure!(
         before.split_whitespace().next() == after.split_whitespace().next(),

@@ -39,14 +39,25 @@ impl Kernel<'_> {
         [fd, addr, count, offset, ..]: [usize; 6],
         flags: usize,
     ) -> Result<usize> {
+        self.io_by_index(op, [self.file(fd)?, addr, count, offset, fd], flags)
+    }
+
+    // Registered io_uring files retain the description itself. No user
+    // descriptor slot needs to be borrowed or overwritten for a request.
+    pub(super) fn io_by_index(
+        &mut self,
+        op: usize,
+        [index, addr, count, offset, fd]: [usize; 5],
+        flags: usize,
+    ) -> Result<usize> {
         let v2 = matches!(op, PREADV2 | PWRITEV2);
-        let positioned = !(matches!(op, READV | WRITEV) || (v2 && offset == usize::MAX));
+        let positioned =
+            !(matches!(op, READ | WRITE | READV | WRITEV) || (v2 && offset == usize::MAX));
         if positioned && offset > isize::MAX as usize {
             return Err(EINVAL);
         }
-        let index = self.file(fd)?;
         let file = self.files.table[index];
-        let writing = matches!(op, WRITEV | PWRITE64 | PWRITEV | PWRITEV2);
+        let writing = matches!(op, WRITE | WRITEV | PWRITE64 | PWRITEV | PWRITEV2);
         if file.flags & O_PATH != 0 || file.flags & 3 == if writing { RDONLY } else { WRONLY } {
             return Err(EBADF);
         }
@@ -85,13 +96,13 @@ impl Kernel<'_> {
             active.flags |= NONBLOCK;
         }
         let result = match op {
-            PREAD64 | PWRITE64 => {
+            READ | WRITE | PREAD64 | PWRITE64 => {
                 let mut v = [0; 16];
                 v[..8].copy_from_slice(&addr.to_le_bytes());
                 v[8..].copy_from_slice(&count.to_le_bytes());
-                self.transfer_vectors(fd, &[v], writing, nosignal)
+                self.transfer_vectors(index, &[v], writing, nosignal)
             }
-            _ => self.scatter_gather(fd, addr, count, writing, nosignal),
+            _ => self.scatter_gather(index, addr, count, writing, nosignal),
         };
         let active = &mut self.files.table[index];
         if positioned {
@@ -104,14 +115,15 @@ impl Kernel<'_> {
             && flags & (RWF_SYNC | RWF_DSYNC) != 0
             && matches!(file.kind, Kind::Disk(_) | Kind::Device(_, _))
         {
-            self.file_op(FSYNC, fd, 0, 0)?;
+            self.flush_maps()?;
+            self.fs.sync()?;
         }
         Ok(n)
     }
 
     fn scatter_gather(
         &mut self,
-        fd: usize,
+        index: usize,
         addr: usize,
         count: usize,
         writing: bool,
@@ -126,12 +138,12 @@ impl Kernel<'_> {
         self.tasks[task]
             .space
             .read(addr, vectors.as_flattened_mut())?;
-        self.transfer_vectors(fd, vectors, writing, nosignal)
+        self.transfer_vectors(index, vectors, writing, nosignal)
     }
 
     fn transfer_vectors(
         &mut self,
-        fd: usize,
+        index: usize,
         vectors: &[[u8; 16]],
         writing: bool,
         nosignal: bool,
@@ -148,7 +160,7 @@ impl Kernel<'_> {
         if bytes == 0 {
             return Ok(0);
         }
-        let file = self.files.table[self.file(fd)?];
+        let file = self.files.table[index];
         if let Kind::Writer(pipe) = file.kind {
             return self.pipe_writev(pipe, vectors, bytes, file.flags & NONBLOCK != 0, nosignal);
         }
@@ -160,9 +172,9 @@ impl Kernel<'_> {
             while left != 0 {
                 let size = if chunked { left.min(CHUNK) } else { left };
                 let result = if writing {
-                    self.write(fd, ptr, size)
+                    self.write_description(index, ptr, size)
                 } else {
-                    self.read(fd, ptr, size)
+                    self.read_description(index, ptr, size)
                 };
                 if total != 0 && self.tasks[task].state == State::Io {
                     self.tasks[task].state = State::Ready;

@@ -20,7 +20,7 @@ const DIRECT: usize = 12;
 const FANOUT: usize = BLOCK / 4;
 pub const MAX_FILE: usize = SIZE;
 const _: () = assert!((DIRECT + FANOUT + FANOUT * FANOUT) * BLOCK >= MAX_FILE);
-const INODES: usize = 4096;
+pub const INODES: usize = 4096;
 const RESERVED: usize = 10;
 const INODE_SIZE: usize = 128;
 const GROUP: usize = BLOCK;

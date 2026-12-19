@@ -30,7 +30,13 @@ fn execute(fd: usize, path: &CStr, flags: usize, script: bool) -> isize {
         flags,
     )
 }
-fn output(fd: usize, path: &CStr, flags: usize, script: bool, data: &mut [u8]) -> Result<usize> {
+pub(crate) fn output(
+    fd: usize,
+    path: &CStr,
+    flags: usize,
+    script: bool,
+    data: &mut [u8],
+) -> Result<usize> {
     let mut pair = [0i32; 2];
     cvt(syscall(PIPE2, pair.as_mut_ptr() as usize, CLOEXEC, 0))?;
     let [r, w] = pair.map(|n| n as usize);

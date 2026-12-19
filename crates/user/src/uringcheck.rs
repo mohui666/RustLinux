@@ -1,0 +1,102 @@
+//! One small ring exercises the three native syscalls and mmap lifecycle.
+use user::*;
+
+macro_rules! ensure {
+    ($ok:expr) => {
+        if !($ok) {
+            user::error!("uringcheck failed on line {}\n", line!());
+            return Err(EIO);
+        }
+    };
+}
+
+fn register(fd: usize, op: usize, ptr: usize, n: usize) -> isize {
+    syscall5(IO_URING_REGISTER, fd, op, ptr, n, 0)
+}
+
+fn enter(fd: usize, count: usize, min: usize) -> isize {
+    syscall6(IO_URING_ENTER, [fd, count, min, 1, 0, 0])
+}
+
+pub fn run() -> Result<()> {
+    let mut p = [0u32; 30];
+    p[2] = 1 << 12; // SINGLE_ISSUER
+    let fd = cvt(syscall(IO_URING_SETUP, 4, p.as_mut_ptr() as usize, 0))?;
+    ensure!(p[0] == 4 && p[1] == 8 && p[5] & 1 != 0 && syscall(FCNTL, fd, 1, 0) == 1);
+    let map = |off| cvt(syscall6(MMAP, [0, PAGE, 3, 1, fd, off]));
+    let sq = map(0)?;
+    let cq = map(0x0800_0000)?;
+    let sqes = map(0x1000_0000)?;
+    ensure!(map(PAGE) == Err(EINVAL));
+    let mut probe = [0u8; 16 + 24 * 8];
+    ensure!(register(fd, 8, probe.as_mut_ptr() as usize, 24) == 0);
+    ensure!(probe[1] == 24 && probe[18] == 1 && probe[18 + 4 * 8] == 0 && probe[18 + 23 * 8] == 1);
+    let child = fork()?;
+    if child == 0 {
+        exit(usize::from(enter(fd, 0, 0) != EEXIST || close(fd).is_err()));
+    }
+    ensure!(wait(child, 0)?.1 == 0);
+    let name = "/tmp/uringcheck";
+    let file = open(name, CREAT | RDWR | EXCL)?;
+    path_call(UNLINK, name, 0)?;
+    let files = [file as i32];
+    ensure!(register(fd, 2, files.as_ptr() as usize, 1) == 0);
+    close(file)?;
+    let counter = cvt(syscall(EVENTFD2, 0, NONBLOCK, 0))?;
+    ensure!(counter == file && register(fd, 4, (&raw const counter) as usize, 1) == 0);
+
+    // SAFETY: setup provided offsets inside the three live shared pages.
+    // All accesses use the x86-64 ABI's alignment and volatile publication.
+    let load = |addr| unsafe { core::ptr::read_volatile(addr as *const u32) };
+    // SAFETY: only aligned consumer and producer fields in live mappings are written.
+    let store = |addr, v| unsafe { core::ptr::write_volatile(addr as *mut u32, v) };
+    let tail = sq + p[11] as usize;
+    let head = cq + p[20] as usize;
+    let array = sq + p[16] as usize;
+    let push = |op, addr, len, data| {
+        let next = load(tail);
+        let i = (next & 3) as usize;
+        let request = [op, 0, addr, len, data, 0, 0, 0];
+        // SAFETY: i is one of four 64-byte SQEs inside the mapped page.
+        unsafe { core::ptr::write_volatile((sqes + i * 64) as *mut [usize; 8], request) };
+        store(array + 4 * i, i as u32);
+        store(tail, next.wrapping_add(1));
+    };
+    let pop = || {
+        let next = load(head);
+        let addr = cq + p[25] as usize + (next & 7) as usize * 16;
+        // SAFETY: masked CQ head selects one of eight 16-byte records.
+        let cqe = unsafe { core::ptr::read_volatile(addr as *const [usize; 2]) };
+        store(head, next.wrapping_add(1));
+        (cqe[0], cqe[1] as i32)
+    };
+    let mut out = [0u8; 3];
+    let vec = [out.as_mut_ptr() as usize, out.len()];
+    push(0, 0, 0, 11);
+    push(0x100 | 23, b"abc".as_ptr() as usize, 3, 12);
+    push(0x100 | 3, 0, 0, 13);
+    push(0x100 | 1, vec.as_ptr() as usize, 1, 14);
+    ensure!(enter(fd, 4, 4) == 4 && out == *b"abc");
+    ensure!([pop(), pop(), pop(), pop()] == [(11, 0), (12, 3), (13, 0), (14, 3)]);
+    let mut count = [0; 8];
+    ensure!(read(counter, &mut count)? == 8 && usize::from_le_bytes(count) > 0);
+    ensure!(register(fd, 5, 0, 0) == 0 && register(fd, 3, 0, 0) == 0);
+    push(6 | (counter << 32), 0, 1 << 32, 15);
+    push(7, 15, 0, 16);
+    ensure!(enter(fd, 2, 2) == 2 && pop() == (15, -125) && pop() == (16, 0));
+    let delay = [0usize, 1_000_000];
+    push(11, delay.as_ptr() as usize, 1, 17);
+    ensure!(enter(fd, 1, 1) == 1 && pop() == (17, -62));
+    push(255, 0, 0, 18);
+    ensure!(enter(fd, 1, 1) == 1 && pop() == (18, EOPNOTSUPP as i32));
+    store(array, 9);
+    store(tail, 9);
+    ensure!(enter(fd, 1, 0) == 0 && load(sq + p[15] as usize) == 1);
+    close(counter)?;
+    close(fd)?;
+    ensure!(load(head) == 8 && load(sq + p[10] as usize) == 9);
+    for addr in [sq, cq, sqes] {
+        cvt(syscall(MUNMAP, addr, PAGE, 0))?;
+    }
+    Ok(())
+}

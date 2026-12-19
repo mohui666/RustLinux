@@ -4,6 +4,7 @@ mod handles;
 mod mounts;
 mod name;
 mod path;
+mod seals;
 use crate::{
     disk,
     io::inotify::{IN_ATTRIB, IN_CREATE, IN_DELETE},
@@ -14,6 +15,8 @@ use crate::{
 pub use mounts::{MountView, UNIQUE_ID_BASE};
 pub use name::Name;
 pub use path::{IN_ROOT, Location};
+use seals::ANON_DEVICE;
+pub use seals::memfd;
 use shared::{abi::*, fs::*};
 
 pub const RAM: u16 = 0x0101;
@@ -44,7 +47,8 @@ pub struct Vfs<'a> {
     media: Option<disk::Disk>,
     pub root_dev: u16,
     proc_point: u16,
-    disks: [Fs<'a>; 2],
+    disks: [Fs<'a>; 3],
+    seals: [u8; INODES + 1],
     mounts: [Mount; 2],
     next_mount: u64,
     // Only unlinked O_TMPFILE inodes without O_EXCL can gain a first link.
@@ -68,10 +72,20 @@ impl<'a> Vfs<'a> {
         if procfs::virtual_node(n) {
             return mounts::PROC_DEVICE;
         }
-        [self.root_dev, RAM][volume(n)]
+        [self.root_dev, RAM, ANON_DEVICE][volume(n)]
     }
     pub fn new(root: Fs<'a>, device: disk::Disk, seed: [u8; 16]) -> Result<Self> {
+        use crate::handoff::{ARENA_END, ROOT_END};
         let ram_seed = u32::from_le_bytes(seed.as_chunks::<4>().0[0]) | (1 << 31);
+        let anon_seed = u32::from_le_bytes(seed.as_chunks::<4>().0[1]);
+        // SAFETY: UEFI reserved this independent, identity-mapped region past
+        // the root disk cache. Only this VFS instance owns it until shutdown.
+        let anon = unsafe {
+            let base = ROOT_END as *mut u8;
+            let len = ARENA_END - ROOT_END;
+            core::ptr::write_bytes(base, 0, len);
+            core::slice::from_raw_parts_mut(base, len)
+        };
         // SAFETY: only the boot-time VFS owns this kernel-resident RAM volume.
         let ram = unsafe { &mut *core::ptr::addr_of_mut!(RAM_DISK) };
         Ok(Self {
@@ -83,7 +97,12 @@ impl<'a> Vfs<'a> {
             },
             root_dev: HD,
             proc_point: root.lookup(ROOT, "/proc").unwrap_or(0),
-            disks: [root, Fs::format_seeded(ram, ram_seed)?],
+            disks: [
+                root,
+                Fs::format_seeded(ram, ram_seed)?,
+                Fs::format_seeded(anon, anon_seed)?,
+            ],
+            seals: [0; INODES + 1],
             mounts: [Mount::default(); 2],
             next_mount: mounts::FIRST_MOUNT,
             linkable: [[0; LINK_WORDS]; 2],
@@ -101,7 +120,7 @@ impl<'a> Vfs<'a> {
         (&self.disks[volume(n)], n & MASK)
     }
     pub fn writable(&self, n: u16) -> Result<()> {
-        if procfs::virtual_node(n) || self.mounts[volume(n)].readonly {
+        if procfs::virtual_node(n) || (!memfd(n) && self.mounts[volume(n)].readonly) {
             Err(EROFS)
         } else {
             Ok(())
@@ -125,6 +144,7 @@ impl<'a> Vfs<'a> {
     }
     pub fn update(&mut self, n: u16, m: Meta) -> Result<()> {
         self.writable(n)?;
+        self.seal_mode(n, m.mode)?;
         self.disks[volume(n)].update(n & MASK, m)
     }
     pub fn set_xattr(
@@ -156,6 +176,7 @@ impl<'a> Vfs<'a> {
     }
     pub fn resize(&mut self, n: u16, len: usize) -> Result<()> {
         self.allow_write(n, false)?;
+        self.seal_resize(n, len)?;
         self.disks[volume(n)].resize(n & MASK, len)
     }
     pub fn change_range(
@@ -168,8 +189,7 @@ impl<'a> Vfs<'a> {
         self.disks[volume(n)].change_range(n & MASK, range, op)
     }
     pub fn truncate(&mut self, n: u16) -> Result<()> {
-        self.allow_write(n, false)?;
-        self.disks[volume(n)].truncate(n & MASK)
+        self.resize(n, 0)
     }
     pub fn read(&self, n: u16, pos: usize, out: &mut [u8]) -> Result<usize> {
         if n == procfs::MOUNT_LINK {
@@ -189,6 +209,7 @@ impl<'a> Vfs<'a> {
     }
     pub fn may_publish(&self, n: u16) -> bool {
         !procfs::virtual_node(n)
+            && !memfd(n)
             && self.linkable[volume(n)][usize::from(n & MASK) / 64] & (1 << (n % 64)) != 0
     }
     fn set_publish(&mut self, n: u16, allow: bool) {
@@ -205,12 +226,17 @@ impl<'a> Vfs<'a> {
             return Ok(());
         }
         self.disks[volume(n)].reclaim(n & MASK)?;
-        self.set_publish(n, false);
+        if memfd(n) {
+            self.seals[usize::from(n & MASK)] = 0;
+        } else {
+            self.set_publish(n, false);
+        }
         Ok(())
     }
     pub fn setup(&mut self) -> Result<()> {
-        self.disks[0].validate()?;
-        self.disks[1].validate()?;
+        for disk in &self.disks {
+            disk.validate()?;
+        }
         Ok(())
     }
     pub fn sync_volume(&mut self, node: u16) -> Result<()> {
@@ -438,6 +464,9 @@ impl Kernel<'_> {
     }
     pub fn link_at(&mut self, n: u16, dir: u16, new: &str) -> Result<usize> {
         let (d, name) = self.parent_at(dir, new)?;
+        if memfd(n) {
+            return Err(EXDEV);
+        }
         if self.fs.meta(n)?.links == 0 && !self.fs.may_publish(n) {
             return Err(ENOENT);
         }

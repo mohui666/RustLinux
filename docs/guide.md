@@ -66,16 +66,18 @@ netstat
 | 命令 | 验证内容 |
 | --- | --- |
 | `make check` | 布局、文档、主线约束、格式、Clippy、共享库与工具测试 |
-| `make smoke` | 三次真实引导，测试用户进程、根盘持久化、系统调用、交换和双向网络 |
-| `make -j1 test-all` | 串行执行上述检查，再用 Python 3 标准库和 QMP 驱动键鼠，比较帧缓冲并验证关机 |
+| `make smoke` | 用日常根盘的临时快照启动一次，检查进程、写时复制、文件、管道、回环通信和关机 |
+| `make -j1 test-all` | 宿主检查、三个独立引导与一次图形引导，验证调用覆盖、持久化、换页、网络、介质、键鼠和画面 |
 
-日志在 `target/images/boot-*.log`。验收镜像包含调用覆盖统计，正常启动会重新生成日常使用的镜像。各子系统的限制见[内核设计](kernel.md)。
+日常用 `make -j1 test`。普通推送使用相同流程，拉取请求运行完整验收。只有完整验收会编译[诊断程序](../crates/user/src/diagnostics.rs)，将它与两个标准库程序装入临时测试盘。日常镜像只保留小型 `check` 命令。两种镜像都以稀疏文件保存，空闲空间无需预先占满宿主磁盘。
+
+单次启动日志在 `target/images/smoke.log`，完整验收日志在 `target/images/boot-*.log`。验收镜像包含调用覆盖统计，正常启动会重新生成日常使用的镜像。各子系统的限制见[内核设计](kernel.md)。
 
 ### 对照 Linux 用户态
 
-`make smoke` 独立编译[标准库测试程序](../crates/user/linux/probe.rs)，同时测试固定地址和静态 PIE 两种 ELF64。它只使用 Rust 标准库，覆盖启动参数、环境、时钟、分配、跨页读写、目录项、删除后仍打开的文件以及 Unix 套接字。程序还创建三个工作线程，通过屏障、互斥锁和条件变量协调工作，检查 TLS 隔离并等待全部线程退出。另一组线程通过 IPv4 回环地址收发跨页的 TCP 数据，再验证 UDP 往返。程序只写入测试盘。Linux 宿主可运行 `target/images/linux-probe alpha beta` 和 `target/images/linux-pie alpha beta` 进行对照。持续集成运行相同文件。
+`make -j1 test-all` 独立编译[标准库测试程序](../crates/user/linux/probe.rs)，同时测试固定地址和静态 PIE 两种 ELF64。它只使用 Rust 标准库，覆盖启动参数、环境、时钟、分配、跨页读写、目录项、删除后仍打开的文件以及 Unix 套接字。程序还创建三个工作线程，通过屏障、互斥锁和条件变量协调工作，检查 TLS 隔离并等待全部线程退出。另一组线程通过 IPv4 回环地址收发跨页的 TCP 数据，再验证 UDP 往返。程序只写入测试盘。Linux 宿主可运行 `target/images/linux-probe alpha beta` 和 `target/images/linux-pie alpha beta` 进行对照。持续集成运行相同文件。
 
-如已准备好来自同一 x86-64 Alpine 发行版的 `busybox.static`、`busybox` 和 `ld-musl-x86_64.so.1`，把这三个已验证的文件放在同一临时目录，然后运行 `RUSTLINUX_ALPINE=/path/to/fixtures make -j1 smoke`。额外测试会让动态版 BusyBox 通过 musl 运行 Shell 管道。默认构建不下载或分发这些文件。
+如已准备好来自同一 x86-64 Alpine 发行版的 `busybox.static`、`busybox` 和 `ld-musl-x86_64.so.1`，把这三个已验证的文件放在同一临时目录，然后运行 `RUSTLINUX_ALPINE=/path/to/fixtures make -j1 test-all`。额外测试会让动态版 BusyBox 通过 musl 运行 Shell 管道。默认构建不下载或分发这些文件。
 
 如果该目录含有原版 `e2fsck`，回归还要求同一发行版的 `debugfs`、`libblkid.so.1`、`libcom_err.so.2`、`libe2p.so.2`、`libeconf.so.0`、`libext2fs.so.2`、`libss.so.2` 和 `libuuid.so.1`。工具在客体内读取独立的 ext2 测试镜像。回归检查文件系统的五个检查阶段、退出状态、文件内容和扩展属性。
 
@@ -91,9 +93,9 @@ netstat
 
 库名取自所测试的 Alpine 软件包。临时目录内的共享库按 SONAME 命名。
 
-通过 `RUSTLINUX_GLIBC=/path/to/gnu make -j1 smoke` 可独立或同时测试 glibc。把来自同一套 Debian amd64 包的 `hello`、`dash`、`ls`、`cat`、`cp`、`wc`、`stat` 与 `ld-linux-x86-64.so.2`、`libc.so.6`、`libselinux.so.1`、`libcap.so.2`、`libpcre2-8.so.0`、`libacl.so.1`、`libattr.so.1` 放在临时目录。测试盘会保留解释器绝对路径与 Debian 多架构目录布局，启动后检查 Shell 的 PATH 查找和补全、命令退出码、管道、目录查询、文件复制和内容比对。
+通过 `RUSTLINUX_GLIBC=/path/to/gnu make -j1 test-all` 可独立或同时测试 glibc。把来自同一套 Debian amd64 包的 `hello`、`dash`、`ls`、`cat`、`cp`、`wc`、`stat` 与 `ld-linux-x86-64.so.2`、`libc.so.6`、`libselinux.so.1`、`libcap.so.2`、`libpcre2-8.so.0`、`libacl.so.1`、`libattr.so.1` 放在临时目录。测试盘会保留解释器绝对路径与 Debian 多架构目录布局，启动后检查 Shell 的 PATH 查找和补全、命令退出码、管道、目录查询、文件复制和内容比对。
 
-在上游 Linux 源码树中找到 `arch/x86/entry/syscalls/syscall_64.tbl`。执行 `make smoke` 后运行 `scripts/check-uapi /path/to/syscall_64.tbl --missing`。工具核对名称、编号和三次启动的成功记录。分母包含 common 和 64 记录中的过时槽位，排除 x32。比例只描述调用入口的实测范围，无法代表系统功能完成度。
+在上游 Linux 源码树中找到 `arch/x86/entry/syscalls/syscall_64.tbl`。执行 `make -j1 test-all` 后运行 `scripts/check-uapi /path/to/syscall_64.tbl --missing`。工具核对名称、编号和三次启动的成功记录。分母包含 common 和 64 记录中的过时槽位，排除 x32。比例只描述调用入口的实测范围，无法代表系统功能完成度。
 
 ## 来源
 

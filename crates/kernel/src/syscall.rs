@@ -103,6 +103,9 @@ impl Kernel<'_> {
             ADJTIMEX => self.adjtimex(a),
             SWAPON | SWAPOFF => self.swap_control(op, a),
             REBOOT => self.reboot(a, b, c),
+            SECCOMP => self.seccomp(a, b, c),
+            MEMFD_CREATE => self.memfd_create(a, b),
+            IO_URING_SETUP | IO_URING_ENTER | IO_URING_REGISTER => self.uring_call(op, args),
             KCMP => self.kcmp(a, b, c, d, e),
             IO_SETUP | IO_DESTROY | IO_GETEVENTS | IO_SUBMIT | IO_CANCEL | IO_PGETEVENTS => {
                 self.aio_call(op, args)

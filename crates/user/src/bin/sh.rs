@@ -5,12 +5,12 @@ use user::*;
 
 const HELP: &str = "RustLinux shell\n\
   cd  help  clear  history  wait  exit  shutdown  umask\n\
-  id  date  env  chmod  chown  chroot  mount  umount  mknod  abitest\n\
-  ln -s  readlink  hostname  domainname  groups  systest  kerneltest  swaptest  fg PID  bg PID\n\
+  id  date  env  chmod  chown  chroot  mount  umount  mknod\n\
+  ln -s  readlink  hostname  domainname  groups  fg PID  bg PID\n\
   ls  pwd  mkdir  rmdir  touch  stat  cat  cp  mv  df  truncate  ln  rm  sync\n\
   echo  wc  head  yes  ps  kill  sleep  uptime  free  uname  check\n\
   swapon  swapoff  dmesg\n\
-  ifconfig  netstat  ping IP  tcp/udp IP PORT TEXT  tcpecho PORT  nettest\n\
+  ifconfig  netstat  ping IP  tcp/udp IP PORT TEXT  tcpecho PORT\n\
   Pipes |   Redirect < > >>   Background &   Recall Up   Stop Ctrl-C\n\
   Try: echo hello > /home/note\n\
        cat /home/note | wc\n\

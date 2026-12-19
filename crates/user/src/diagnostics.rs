@@ -1,0 +1,66 @@
+//! Only installed on the temporary full-regression disk.
+#![no_std]
+#![no_main]
+
+use user::*;
+
+mod aio_check;
+mod atcheck;
+mod attrcheck;
+mod cachecheck;
+mod capcheck;
+mod clockcheck;
+mod eventcheck;
+mod execatcheck;
+mod futexcheck;
+mod handlecheck;
+mod inotifycheck;
+mod kcmpcheck;
+mod kernelcheck;
+mod lockcheck;
+mod memfdcheck;
+mod mountcheck;
+mod mqcheck;
+mod nativecheck;
+mod netcheck;
+mod pathcheck;
+mod pidfdcheck;
+mod prctlcheck;
+mod resourcecheck;
+mod rseqcheck;
+mod schedcheck;
+mod seccompcheck;
+mod signalcheck;
+mod signalfdcheck;
+mod sparsecheck;
+mod threadsignal;
+mod timercheck;
+mod transfercheck;
+mod uringcheck;
+mod vectorcheck;
+mod verify;
+mod vmcheck;
+mod waitcheck;
+mod xattrcheck;
+
+user::commands!(run);
+
+fn run(command: &str, args: &[&str]) -> Result<()> {
+    match command {
+        "kerneltest" if args == ["proc-startup"] => atcheck::proc_startup()?,
+        "kerneltest" if args.first() == Some(&"mapped-exe") => {
+            execatcheck::mapped(args.get(1).copied().ok_or(EINVAL)?)?
+        }
+        "kerneltest" if args == ["xattr-create"] => xattrcheck::run()?,
+        "kerneltest" if args == ["xattr-verify"] => xattrcheck::verify()?,
+        "kerneltest" => kernelcheck::run()?,
+        "mediatest" => kernelcheck::media()?,
+        "guitest" => kernelcheck::display()?,
+        "nettest" => netcheck::verify()?,
+        "systest" => verify::system_interfaces()?,
+        "swaptest" => verify::swaptest()?,
+        "abitest" => verify::process_and_files()?,
+        _ => return Err(EINVAL),
+    }
+    Ok(())
+}

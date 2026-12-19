@@ -172,11 +172,18 @@ fn channel() -> Result<(usize, usize)> {
     Ok((pair[0] as usize, pair[1] as usize))
 }
 pub fn swaptest() -> Result<()> {
-    // Three private heaps remain live until the parent has seen all three
-    // ready bytes. 33 MiB is larger than the guest's frame pool.
+    // Keep each heap below the kernel's identity mapping. Fill slightly
+    // more than the whole page pool and validate every word after swapping.
+    let mut info = [0usize; 14];
+    cvt(syscall(SYSINFO, info.as_mut_ptr() as usize, 0, 0))?;
+    const WORKERS: usize = 8;
+    let pages = (info[4] / PAGE + 256).div_ceil(WORKERS);
+    if info[9] < 256 * PAGE || info[13] != 1 {
+        return Err(ENOMEM);
+    }
     let (ready, notify) = channel()?;
     let (gate, release) = channel()?;
-    let mut pids = [0; 3];
+    let mut pids = [0; WORKERS];
     for (index, pid) in pids.iter_mut().enumerate() {
         *pid = fork()?;
         if *pid != 0 {
@@ -185,12 +192,14 @@ pub fn swaptest() -> Result<()> {
         close(ready)?;
         close(release)?;
         let base = cvt(syscall(BRK, 0, 0, 0))?;
-        let pages = 2816;
-        cvt(syscall(BRK, base + pages * PAGE, 0, 0))?;
+        let end = base + pages * PAGE;
+        if cvt(syscall(BRK, end, 0, 0))? != end {
+            exit(2);
+        }
         for i in 0..pages {
             // SAFETY: brk reserved each aligned page in this process.
             unsafe {
-                ((base + i * PAGE) as *mut usize).write_volatile((index + 1) * 4096 + i);
+                ((base + i * PAGE) as *mut usize).write_volatile((index + 1) * pages + i);
             }
         }
         write(notify, b"r")?;
@@ -201,7 +210,7 @@ pub fn swaptest() -> Result<()> {
         for i in 0..pages {
             // SAFETY: the heap remains allocated until exit.
             if unsafe { ((base + i * PAGE) as *const usize).read_volatile() }
-                != (index + 1) * 4096 + i
+                != (index + 1) * pages + i
             {
                 exit(4);
             }
@@ -215,7 +224,7 @@ pub fn swaptest() -> Result<()> {
             return Err(EIO);
         }
     }
-    write(release, b"go!")?;
+    write(release, &[b'g'; WORKERS])?;
     close(release)?;
     close(ready)?;
     for pid in pids {
@@ -223,7 +232,7 @@ pub fn swaptest() -> Result<()> {
             return Err(EIO);
         }
     }
-    print!("ok  8448 private pages verified\n");
+    print!("ok  {} private pages verified\n", pages * WORKERS);
     Ok(())
 }
 pub fn system_interfaces() -> Result<()> {

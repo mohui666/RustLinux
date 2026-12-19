@@ -5,8 +5,8 @@ RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进�
 ## 从固件到命令行
 
 1. [构建脚本](../scripts/build.sh) 将 ELF64 内核的可加载内容和字库嵌进 `BOOTX64.EFI`，再用 [mkboot](../crates/tools/src/bin/mkboot.rs) 构造 FAT 格式的 EFI 启动卷。
-2. [UEFI 入口](../crates/kernel/boot/uefi.rs) 读取时间和可选的 [GOP 屏幕参数](https://uefi.org/specs/UEFI/2.10/12_Protocols_Console_Support.html#graphics-output-protocol)，为内核和页池预留物理地址 32 至 76 MiB，随后 128 MiB 作为根盘缓存，使用内存映射键[退出引导服务](https://uefi.org/specs/UEFI/2.10/07_Services_Boot_Services.html#efi-boot-services-exitbootservices)。随后切换页表和内核栈，跳到 `0x2010000`。图形窗口没有运行宿主终端程序。
-3. [内核](../crates/kernel/src/main.rs) 安装异常、陷阱与 TSS，借助 HPET 校准本地 APIC 的 100 Hz 定时器。Q35 提供一颗虚拟 CPU 与 384 MiB 内存。实现依赖固定 PCI 插槽和内存布局，启动脚本是设备配置的权威入口。
+2. [UEFI 入口](../crates/kernel/boot/uefi.rs) 读取时间和可选的 [GOP 屏幕参数](https://uefi.org/specs/UEFI/2.10/12_Protocols_Console_Support.html#graphics-output-protocol)，为内核和页池预留物理地址 32 至 176 MiB，随后 128 MiB 作为根盘缓存、32 MiB 作为匿名文件卷，使用内存映射键[退出引导服务](https://uefi.org/specs/UEFI/2.10/07_Services_Boot_Services.html#efi-boot-services-exitbootservices)。随后切换页表和内核栈，跳到 `0x2010000`。图形窗口没有运行宿主终端程序。
+3. [内核](../crates/kernel/src/main.rs) 安装异常、陷阱与 TSS，借助 HPET 校准本地 APIC 的 100 Hz 定时器。Q35 提供一颗虚拟 CPU 与 512 MiB 内存。实现依赖固定 PCI 插槽和内存布局，启动脚本是设备配置的权威入口。
 4. [VirtIO PCI](../crates/kernel/src/virtio.rs) 使用现代设备能力和分离式队列，按 [VirtIO 规范](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html) 发布描述符并回收已用缓冲区。磁盘、网卡、键盘、指针、随机数设备与宿主控制台共用这层传输。[随机数驱动](../crates/kernel/src/entropy.rs) 通过 VirtIO RNG 从 QEMU 获取数据，供 `getrandom`、`/dev/random` 和 `/dev/urandom` 读取。设备超时会返回错误。图形显示由固件交接的线性帧缓冲提供。
 5. [ELF 加载器](../crates/kernel/src/elf.rs) 校验架构和段范围，加载 `/bin/sh` 为 PID 1，返回用户态。Shell、工具和自测都受同一套地址检查约束。
 
@@ -25,17 +25,21 @@ RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进�
 - [kcmp](../crates/kernel/src/debug/kcmp.rs) 对本进程和满足跟踪权限的直接子进程比较文件、地址空间、描述符表、目录上下文、信号处理表、信号量撤销记录以及 epoll 目标。尚无独立的 KCMP_IO 调度上下文。
 - [单核调度](../crates/kernel/src/system/sched.rs) 按策略和优先级选择就绪线程，区分 FIFO、RR、普通、批处理和空闲任务。支持设置调度参数、查询 CPU 亲和性和在派生时重置策略。[实时时钟](../crates/kernel/src/system/clock.rs) 的调整独立于单调时钟。[CPU 和实时运行时间限制](../crates/kernel/src/signal/resource.rs) 分别处理软限信号和硬限终止。定时中断仍按 100 Hz 产生。
 - [权限](../crates/kernel/src/system/caps.rs) 区分实际、有效、保存和文件系统身份，按线程维护有效、许可、可继承、边界和环境能力集。文件访问、调度、时钟、模块与网络按操作检查能力。exec 处理 setuid、setgid 和 no_new_privs。暂不支持文件能力和用户命名空间。
+- [seccomp](../crates/kernel/src/process/seccomp.rs) 在系统调用分派前执行严格模式或经验证的经典 BPF 过滤器。新策略需要 no_new_privs 或管理能力，可同步到同组线程，在 fork 和 exec 后保留。全机使用固定的 64 个过滤器槽和 4096 条指令空间。用户通知监听器和 ptrace 过滤事件尚未实现。
 - [信号](../crates/kernel/src/signal.rs) 使用 64 位掩码、进程和线程待处理队列、备用栈及原生信号帧，保存通用与浮点寄存器。进程定时器按线程组累计，定向投递仍使用线程 ID。[POSIX 定时器](../crates/kernel/src/signal/posix.rs) 支持绝对和相对到期时间、线程投递和超限计数。[调试接口](../crates/kernel/src/debug.rs) 面向受控子进程，并处理长模式下的权限和描述符操作。
 - [可重启序列](../crates/kernel/src/system/rseq.rs) 通过辅助向量公布注册区大小和对齐要求。抢占切换及信号投递会检查临界区并按注册的中止地址恢复执行。内存屏障按当前单核执行环境实现。
 - [futex](../crates/kernel/src/futex.rs) 支持等待、位集、批量唤醒、重排队、向量等待和线程退出时清理普通 robust list。共享映射按物理页代次和偏移识别锁，私有映射使用页表根和虚拟地址。实现依赖单核内核态串行执行，优先级继承锁暂未提供。
 - [Linux AIO](../crates/kernel/src/io/events/aio.rs) 使用映射到进程的完成环。定位读写、向量 I/O 和同步操作可在提交时完成。POLL 持有原始打开文件的引用，等待就绪或取消后写入完成环并按需通知 eventfd。允许应用直接消费完成项，支持带超时和临时信号掩码的等待。当前最多 16 个上下文、128 个等待就绪的请求，未实现独立磁盘工作线程或按 I/O 优先级调度。
+- [io_uring](../crates/kernel/src/io/events/uring.rs) 在用户进程映射提交队列、完成队列和请求项。注册文件引用打开的文件对象，描述符编号复用不会改变请求目标。可查询操作支持情况，支持 eventfd 通知。普通文件操作在提交线程内执行，等待就绪和超时的请求可以延迟完成。当前最多 8 个环，未提供 SQPOLL 线程。
 - [POSIX 消息队列](../crates/kernel/src/io/events/mqueue.rs) 按优先级投递，相同优先级按先进先出处理。消息按需分配页，队列名被删除时已打开的描述符仍可用。支持超时、信号通知及 poll、epoll 就绪事件。当前最多有 16 个队列。
 - [System V IPC](../crates/kernel/src/ipc.rs) 通过独立系统调用提供信号量组、消息队列和共享内存。semtimedop 在调度唤醒后继续使用原来的截止时间，操作向量整体生效。标识符含代次，进程退出时处理 SEM_UNDO。消息类型与共享内存地址使用完整的 64 位。控制块按原生 x86-64 布局传递，未实现全部控制命令与命名空间。
 - [模块](../crates/kernel/src/modules.rs) 为可信的客体管理员提供四个 16 KiB 模块槽和原生入口，支持创建、初始化、符号查询及卸载。模块运行在内核权限，只用于可信代码的实验。
 
 ## 内存和磁盘
 
-[四级页表](../crates/kernel/src/memory/tables.rs) 在 x86-64 的低半规范地址空间内按需分配，页长 4 KiB。用户地址从 64 KiB 开始，32 至 44 MiB 留给内核入口、代码和栈，用户栈的顶部在 `0x7fff_ff00_0000`。主线程栈预留 8 MiB 虚拟空间，只有初始参数和后续实际访问的页占用物理内存。栈软限制约束新页分配。物理页池共 32 MiB。遍历时跳过空目录，解除显式映射后回收空表。fork 共享只读页，第一次私有写入触发复制。[显式映射](../crates/kernel/src/memory/mapping.rs) 支持匿名与文件页、共享和私有映射、保护变更及解除映射。匿名私有映射默认在首次访问时分配物理页。每次映射最多 4 GiB，共享页和文件页在建立映射时填充。私有文件映射保留文件来源直到最后一页解除，以便丢弃修改后重读。支持[驻留查询、锁页、密封和访问建议](../crates/kernel/src/memory/mapping/control.rs)，以及[调整大小、移动和共享别名](../crates/kernel/src/memory/mapping/remap.rs)。专用交换盘共 8 MiB，第一个槽位保存位图及签名。
+[四级页表](../crates/kernel/src/memory/tables.rs) 在 x86-64 的低半规范地址空间内按需分配，页长 4 KiB。用户地址从 64 KiB 开始，32 至 48 MiB 留给内核入口、代码和栈，用户栈的顶部在 `0x7fff_ff00_0000`。主线程栈预留 8 MiB 虚拟空间，只有初始参数和后续实际访问的页占用物理内存。栈软限制约束新页分配。物理页池共 128 MiB。遍历时跳过空目录，解除显式映射后回收空表。fork 共享只读页，第一次私有写入触发复制。[显式映射](../crates/kernel/src/memory/mapping.rs) 支持匿名与文件页、共享和私有映射、保护变更及解除映射。匿名私有映射默认在首次访问时分配物理页。每次映射最多 4 GiB，共享页和文件页在建立映射时填充。私有文件映射保留文件来源直到最后一页解除，以便丢弃修改后重读。支持[驻留查询、锁页、密封和访问建议](../crates/kernel/src/memory/mapping/control.rs)，以及[调整大小、移动和共享别名](../crates/kernel/src/memory/mapping/remap.rs)。专用交换盘共 8 MiB，第一个槽位保存位图及签名。
+
+[memfd](../crates/kernel/src/io/at/memfd.rs) 使用独立的 32 MiB 内存卷，文件未链接到可见目录。创建和复制文件描述符、增减长度、写入与共享映射受到[文件封印](../crates/kernel/src/vfs/seals.rs)约束。已有的可写映射可在设置 FUTURE_WRITE 后继续写回。暂不支持大页匿名文件。
 
 [ext2 读写器](../crates/shared/src/fs.rs) 与镜像制作工具共享表示，采用[单块组布局](https://www.nongnu.org/ext2-doc/ext2.html)。根盘为 128 MiB，块长 4 KiB，共 4096 个 inode。启动时读取块位图以及已分配的块。写入时用脏位图跟踪变化，刷盘只提交改过的块。[按范围回写](../crates/shared/src/fs/cache.rs) 只提交范围内的数据块，写失败的块保留脏状态。syncfs 针对所属文件系统。cachestat 计算实际分配的块及共享映射中的修改。整个卷常驻内存，预读和 fadvise 只能影响访问预取和回写，不能驱逐固定的卷缓存。目录项用变长记录，文件支持直接块、一级和二级间接块、稀疏区间、截断、硬链接及符号链接。[稀疏文件操作](../crates/shared/src/fs/sparse.rs) 支持查找数据与空洞、分配块、打洞和区域清零。对需要在文件末尾之后保留未初始化块的 KEEP_SIZE 请求返回不支持。文件身份按 ext2 的 Linux 布局保存 UID、GID 的高低字段。名称最多 255 字节，系统路径缓冲区为 512 字节。[用户扩展属性](../crates/shared/src/fs/xattr.rs) 在 inode 外使用独立 ext2 属性块，按名称排序。共享块修改时先复制，删除最后一个引用时回收。仅挂载受支持的几何布局。没有日志恢复和多块组支持。
 

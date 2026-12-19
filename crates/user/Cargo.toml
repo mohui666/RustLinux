@@ -8,5 +8,13 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+diagnostics = []
+
+[[bin]]
+name = "diagnostics"
+path = "src/diagnostics.rs"
+required-features = ["diagnostics"]
+
 [dependencies]
 shared = { path = "../shared" }

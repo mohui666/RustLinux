@@ -36,6 +36,7 @@ shutdown
 | 在当前终端使用临时根盘 | `./run --fresh` |
 | 启动图形窗口并保留文件 | `./run --gui` |
 | 只用回环通信 | `./run --offline --fresh` |
+| 日常检查和单次启动 | `make -j1 test` |
 | 验证宿主工具、系统调用、磁盘、网络、键鼠和画面 | `make -j1 test-all` |
 
 主线持久盘位于 `disks/main/`。构建只在 `target/` 生成系统镜像。详见[磁盘说明](docs/guide.md#根盘与数据)。

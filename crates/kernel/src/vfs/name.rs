@@ -31,6 +31,16 @@ impl Name {
         value.bytes[..name.len()].copy_from_slice(name.as_bytes());
         Ok(value)
     }
+    pub fn memory(label: &[u8]) -> Result<Self> {
+        let len = u8::try_from(label.len()).map_err(|_| EINVAL)?;
+        let mut value = Self {
+            len,
+            deleted: true,
+            ..Self::EMPTY
+        };
+        value.bytes[..label.len()].copy_from_slice(label);
+        Ok(value)
+    }
     pub fn anonymous(parent: u16, node: u16) -> Self {
         let mut name = Self {
             parent,
@@ -111,10 +121,14 @@ impl Kernel<'_> {
         if self.fs.is_dir(node)? {
             return self.dir_path(node, out);
         }
-        if name.parent == 0 {
+        let mut len = if memfd(node) && name.deleted {
+            *out.first_mut().ok_or(ENAMETOOLONG)? = b'/';
+            1
+        } else if name.parent == 0 {
             return Err(ENOENT);
-        }
-        let mut len = self.dir_path(name.parent, out)?;
+        } else {
+            self.dir_path(name.parent, out)?
+        };
         let mark: &[u8] = if name.deleted { b" (deleted)" } else { b"" };
         let slash: &[u8] = if len == 1 { b"" } else { b"/" };
         for part in [slash, name.bytes(), mark] {

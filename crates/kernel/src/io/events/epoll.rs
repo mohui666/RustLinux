@@ -277,6 +277,7 @@ impl Kernel<'_> {
     // drain before a later refill, even if no epoll_wait ran between them.
     pub fn refresh_event_edges(&mut self) {
         self.poll_aio();
+        self.poll_uring();
         if self.files.events.interests.edges == 0 {
             return;
         }

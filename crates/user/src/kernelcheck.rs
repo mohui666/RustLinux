@@ -2,7 +2,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 use user::*;
 
-fn check(ok: bool) -> Result<()> {
+pub(crate) fn check(ok: bool) -> Result<()> {
     if ok { Ok(()) } else { Err(EIO) }
 }
 fn call(n: usize, a: usize, b: usize, c: usize) -> Result<usize> {
@@ -291,68 +291,49 @@ pub fn run() -> Result<()> {
     mapping()?;
     communication()?;
     modules()?;
-    crate::atcheck::run()?;
-    print!("ok  directory-relative operations / metadata / getdents64\n");
-    crate::signalcheck::run()?;
-    print!("ok  signal frames / masks / limits\n");
-    crate::eventcheck::run()?;
-    print!("ok  poll / eventfd / epoll / timerfd\n");
-    crate::waitcheck::run()?;
-    print!("ok  wait status / waitid / child signals\n");
-    crate::threadsignal::run()?;
-    print!("ok  clone / shared sighand / directed signals / clear_tid\n");
-    crate::execatcheck::run()?;
-    print!("ok  execveat / script interpreter / descriptor exec\n");
-    crate::transfercheck::run()?;
-    print!("ok  sendfile / splice / tee / vmsplice / copy_file_range\n");
-    crate::prctlcheck::run()?;
-    print!("ok  prctl / thread name / no_new_privs\n");
-    crate::lockcheck::run()?;
-    print!("ok  flock / POSIX record locks / OFD locks\n");
-    crate::futexcheck::run()?;
-    print!("ok  futex / waitv / bitsets / requeue / robust exit\n");
-    crate::timercheck::run()?;
-    print!("ok  POSIX timers / absolute time / overrun\n");
-    crate::schedcheck::run()?;
-    print!("ok  scheduling policies and preemption\n");
-    crate::clockcheck::run()?;
-    print!("ok  wall clock / nanosecond adjustment\n");
-    crate::inotifycheck::run()?;
-    print!("ok  inotify / poll / rename pairs / overflow\n");
-    crate::vmcheck::run()?;
-    print!("ok  lazy memory / remap / lock / seal / advice\n");
-    crate::pathcheck::run()?;
-    print!("ok  temporary inodes / timestamps / exchange\n");
-    crate::mountcheck::run()?;
-    print!("ok  mounts / mount IDs / read-only state\n");
-    crate::signalfdcheck::run()?;
-    print!("ok  signalfd / poll\n");
-    crate::resourcecheck::run()?;
-    print!("ok  unshare / close_range / timed System V wait\n");
-    crate::vectorcheck::run()?;
-    print!("ok  vectored positioned I/O\n");
-    crate::capcheck::run()?;
-    print!("ok  filesystem IDs / capabilities\n");
-    crate::mqcheck::run()?;
-    print!("ok  POSIX message queues\n");
-    crate::sparsecheck::run()?;
-    print!("ok  ext2 allocation / holes / zero ranges\n");
-    crate::rseqcheck::run()?;
-    print!("ok  rseq / memory barriers\n");
-    crate::pidfdcheck::run()?;
-    print!("ok  pidfd / poll / wait / signal\n");
-    crate::handlecheck::run()?;
-    print!("ok  ext2 file handles / generation\n");
-    crate::cachecheck::run()?;
-    print!("ok  file cache / range writeback / advice\n");
-    crate::kcmpcheck::run()?;
-    print!("ok  kernel resource comparison\n");
-    crate::attrcheck::run()?;
-    print!("ok  file attributes / immutable / append-only\n");
-    crate::aio_check::run()?;
-    print!("ok  native asynchronous I/O\n");
-    crate::nativecheck::run()?;
-    print!("ok  native TLS / clocks / vector IO / descriptor flags\n");
+    // Keep the list in the guest. Only failing modules need diagnostics.
+    macro_rules! checks {
+        ($($module:ident),+ $(,)?) => {
+            $(crate::$module::run().inspect_err(|_| error!("failed {}\n", stringify!($module)))?;)+
+        };
+    }
+    checks!(
+        atcheck,
+        signalcheck,
+        eventcheck,
+        waitcheck,
+        threadsignal,
+        execatcheck,
+        transfercheck,
+        prctlcheck,
+        lockcheck,
+        futexcheck,
+        timercheck,
+        schedcheck,
+        clockcheck,
+        inotifycheck,
+        vmcheck,
+        pathcheck,
+        mountcheck,
+        signalfdcheck,
+        resourcecheck,
+        vectorcheck,
+        capcheck,
+        mqcheck,
+        sparsecheck,
+        rseqcheck,
+        pidfdcheck,
+        handlecheck,
+        cachecheck,
+        kcmpcheck,
+        attrcheck,
+        aio_check,
+        seccompcheck,
+        memfdcheck,
+        uringcheck,
+        nativecheck,
+    );
+    print!("ok  kernel checks complete\n");
     Ok(())
 }
 

@@ -1,6 +1,7 @@
 //! Standard signals coalesce. Real-time signals retain their sender and
 //! value in arrival order, with lower signal numbers taking priority.
 use super::*;
+const SIGSYS: usize = 31;
 
 #[derive(Clone, Copy)]
 enum Recipients {
@@ -46,6 +47,10 @@ impl Info {
         data[8..12].copy_from_slice(&self.code.to_le_bytes());
         if self.fault {
             data[16..24].copy_from_slice(&self.value.to_le_bytes());
+            if sig == SIGSYS {
+                data[24..28].copy_from_slice(&self.pid.to_le_bytes());
+                data[28..32].copy_from_slice(&self.uid.to_le_bytes());
+            }
         } else {
             data[16..20].copy_from_slice(&self.pid.to_le_bytes());
             data[20..24].copy_from_slice(&self.uid.to_le_bytes());
@@ -187,14 +192,37 @@ impl Task {
             self.wake_for_signal(sig);
         }
     }
-    pub fn fault_signal(&mut self, sig: usize, addr: usize) {
-        if !(1..=31).contains(&sig) {
-            return;
-        }
+    // Synchronous faults must be delivered even with a blocked or
+    // ignored disposition. Replace any coalesced asynchronous instance.
+    fn force_signal(&mut self, sig: usize, info: Info) {
         let action = &mut self.signals.actions[sig - 1];
         if action.handler == 1 || self.signals.mask & bit(sig) != 0 {
             *action = Action::default();
             self.signals.mask &= !bit(sig);
+        }
+        self.signals.pending.clear(sig);
+        if self.enqueue(sig, info).is_err() {
+            self.post(9);
+        }
+    }
+    pub fn seccomp_trap(&mut self, data: u32, arch: u32) {
+        // Reuse the two 32-bit payload words for si_syscall and si_arch.
+        self.force_signal(
+            SIGSYS,
+            Info {
+                code: 1,
+                errno: data as i32,
+                value: self.frame.rip,
+                pid: self.frame.rax as u32,
+                uid: arch,
+                fault: true,
+                ..Info::default()
+            },
+        );
+    }
+    pub fn fault_signal(&mut self, sig: usize, addr: usize) {
+        if !(1..=31).contains(&sig) {
+            return;
         }
         let code = if sig == 11 && self.frame.vector == 14 && self.frame.error & 1 != 0 {
             2
@@ -207,10 +235,7 @@ impl Task {
             fault: true,
             ..Info::default()
         };
-        // Standard synchronous faults use a fixed slot in Pending.
-        if self.enqueue(sig, info).is_err() {
-            self.post(9);
-        }
+        self.force_signal(sig, info);
     }
     fn job_control(&mut self, sig: usize) {
         if sig == 18 || sig == 9 {
@@ -287,8 +312,10 @@ impl Task {
                 self.frame.rax = self
                     .batch
                     .take()
-                    .filter(|batch| batch.completed != 0)
-                    .map_or(EINTR as usize, |batch| batch.completed);
+                    .map(|batch| batch.completed)
+                    .or_else(|| self.uring_wait.take().map(|(_, submitted)| submitted))
+                    .filter(|&completed| completed != 0)
+                    .unwrap_or(EINTR as usize);
                 self.interrupt_wait();
             }
         }

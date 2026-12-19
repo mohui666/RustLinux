@@ -11,7 +11,13 @@ impl Info {
         words[1] = self.errno.to_le_bytes();
         words[2] = self.code.to_le_bytes();
         if self.fault {
-            raw[72..80].copy_from_slice(&self.value.to_le_bytes());
+            if sig == 31 {
+                words[21] = self.pid.to_le_bytes();
+                words[24] = self.uid.to_le_bytes();
+                raw[88..96].copy_from_slice(&self.value.to_le_bytes());
+            } else {
+                raw[72..80].copy_from_slice(&self.value.to_le_bytes());
+            }
             return raw;
         }
         if self.timer {

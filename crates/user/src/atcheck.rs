@@ -239,22 +239,10 @@ fn startup_data(process: usize) -> Result<()> {
         }
     }
     check!(found == 15);
-    // Re-exec this multicall binary via its procfs inode. A pipe captures
-    // both regions byte-for-byte, including their distinct NUL terminators.
-    let mut pair = [0i32; 2];
-    cvt(syscall(PIPE2, pair.as_mut_ptr() as usize, CLOEXEC, 0))?;
-    let [r, w] = pair.map(|fd| fd as usize);
+    // Execute this inode again with a replacement argv and environment.
     let pid = fork()?;
     if pid == 0 {
-        if syscall(DUP2, w, 1, 0) != 1 {
-            exit(120);
-        }
-        let args = [
-            p(c"cat"),
-            p(c"/proc/self/cmdline"),
-            p(c"/proc/self/environ"),
-            0,
-        ];
+        let args = [p(c"kerneltest"), p(c"proc-startup"), 0];
         let env = [p(c"PROBE=procfs"), p(c"VALUE=second"), 0];
         syscall(
             EXECVE,
@@ -264,21 +252,26 @@ fn startup_data(process: usize) -> Result<()> {
         );
         exit(121);
     }
-    close(w)?;
-    let mut size = 0;
-    while size < data.len() {
-        let chunk = read(r, &mut data[size..])?;
-        if chunk == 0 {
-            break;
-        }
-        size += chunk;
-    }
-    close(r)?;
     check!(wait(pid, 0)?.1 == 0);
-    check!(
-        &data[..size]
-            == b"cat\0/proc/self/cmdline\0/proc/self/environ\0PROBE=procfs\0VALUE=second\0"
-    );
+    Ok(())
+}
+pub fn proc_startup() -> Result<()> {
+    for (name, expected) in [
+        (
+            "/proc/self/cmdline",
+            b"kerneltest\0proc-startup\0".as_slice(),
+        ),
+        (
+            "/proc/self/environ",
+            b"PROBE=procfs\0VALUE=second\0".as_slice(),
+        ),
+    ] {
+        let fd = open(name, RDONLY)?;
+        let mut data = [0; 64];
+        let n = read(fd, &mut data)?;
+        check!(&data[..n] == expected && read(fd, &mut data)? == 0);
+        close(fd)?;
+    }
     Ok(())
 }
 fn proc_files(dir: usize, file: usize, ino: u64) -> Result<()> {

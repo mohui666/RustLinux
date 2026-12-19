@@ -54,7 +54,7 @@ impl Kernel<'_> {
         };
         let (node, name) =
             self.resolve_named(fd, path, follow | (flags & AT_EMPTY_PATH), task.id)?;
-        if procfs::virtual_node(node) {
+        if procfs::virtual_node(node) || crate::vfs::memfd(node) {
             return Err(EOPNOTSUPP);
         }
         let directory = self.fs.is_dir(node)?;

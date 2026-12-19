@@ -69,6 +69,7 @@ impl Kernel<'_> {
             .checked_add(len)
             .filter(|&n| n <= MAX_FILE)
             .ok_or(EFBIG)?;
+        self.fs.seal_range(node, end, op)?;
         let size = self.fs.len(node)?;
         if op != RangeOp::Punch && end > size {
             // ext2 has no unwritten extents. An unrecorded reservation

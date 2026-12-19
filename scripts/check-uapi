@@ -54,7 +54,7 @@ def coverage():
         log = path.read_text()
         entries = re.findall(r"^syscalls ([0-9a-f]{128})$", log, re.M)
         if len(entries) != 1 or "sync complete | power off" not in log:
-            raise SystemExit(f"incomplete boot log {path}, run make smoke")
+            raise SystemExit(f"incomplete boot log {path}, run make -j1 test-all")
         mask |= int(entries[0], 16)
     return {nr for nr in range(mask.bit_length()) if mask & (1 << nr)}
 

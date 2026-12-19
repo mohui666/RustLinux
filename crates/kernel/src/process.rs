@@ -1,5 +1,6 @@
 mod control;
 mod reparent;
+pub mod seccomp;
 mod spawn;
 mod wait;
 use crate::{
@@ -63,8 +64,10 @@ pub struct Task {
     pub clear_tid: usize,
     pub delay: Option<crate::time::Delay>,
     pub batch: Option<crate::net::Batch>,
+    pub uring_wait: Option<(usize, usize)>,
     pub nondumpable: bool,
     pub subreaper: bool,
+    pub seccomp: seccomp::Policy,
     pub mq_receiver: Option<usize>,
     pub sem_until: Option<u64>,
     pub sem_wait: Option<(usize, usize, bool)>,
@@ -97,6 +100,7 @@ pub struct Kernel<'a> {
     pub hostname: [u8; 65],
     pub domain: [u8; 65],
     pub machine: crate::info::Machine,
+    pub filters: seccomp::Programs,
     pub timezone: [u8; 8],
     pub micros: usize,
     pub epoch: usize,
@@ -145,6 +149,7 @@ pub fn boot() -> Result<()> {
         hostname: initial_name(),
         domain: initial_name(),
         machine: crate::info::Machine::new(),
+        filters: seccomp::Programs::new(),
         timezone: [0; 8],
         micros: 0,
         epoch: crate::system::rtc(),
@@ -268,6 +273,7 @@ impl Kernel<'_> {
         self.process_timers();
         self.futex_timeouts();
         self.poll_aio();
+        self.poll_uring();
         for task in &mut self.tasks {
             if (task.state == State::Io && task.futex.is_none())
                 || matches!(task.state,State::Sleep(t) if t<=self.ticks)
@@ -327,7 +333,9 @@ impl Kernel<'_> {
                 }
                 arch::SYSCALL_VECTOR => {
                     task.trace.original = task.frame.rax;
-                    self.dispatch();
+                    if self.permit_syscall()? {
+                        self.dispatch();
+                    }
                     let t = &mut self.tasks[i];
                     if t.trace.syscall && t.state == State::Ready {
                         t.post(5);
@@ -480,6 +488,7 @@ impl Kernel<'_> {
         t.clear_tid = 0;
         t.delay = None;
         t.batch = None;
+        t.uring_wait = None;
         t.cpu = crate::debug::Cpu::default();
         if t.trace.attached {
             t.post(5);

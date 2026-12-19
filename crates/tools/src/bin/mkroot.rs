@@ -87,11 +87,8 @@ fn populate(fs: &mut Fs<'_>, sh: &[u8], commands: &[u8]) -> Result<()> {
         "mknod",
         "chroot",
         "env",
-        "abitest",
         "hostname",
         "readlink",
-        "systest",
-        "swaptest",
         "groups",
         "netstat",
         "ifconfig",
@@ -99,10 +96,6 @@ fn populate(fs: &mut Fs<'_>, sh: &[u8], commands: &[u8]) -> Result<()> {
         "tcp",
         "udp",
         "tcpecho",
-        "nettest",
-        "kerneltest",
-        "mediatest",
-        "guitest",
         "swapon",
         "swapoff",
         "domainname",
@@ -143,7 +136,7 @@ fn run() -> std::io::Result<()> {
     map[PAGE - 10..].copy_from_slice(b"SWAP-SPACE");
     swap.write_all(&map)?;
     swap.set_len((SWAP_SLOTS * PAGE) as u64)?;
-    fs::write(&argv[3], disk)
+    tools::write_image(&argv[3], &disk)
 }
 fn main() -> ExitCode {
     match run() {

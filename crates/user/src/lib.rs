@@ -26,6 +26,31 @@ macro_rules! entry {
     };
 }
 
+/// Start a command selected by argv[0] from an ELF entry point.
+#[macro_export]
+macro_rules! commands {
+    ($run:path) => {
+        $crate::entry!(start);
+        extern "C" fn start(argc: usize, argv: *const *const u8, envp: *const *const u8) -> ! {
+            // SAFETY: the initial environment stays above the stack until exec or exit.
+            unsafe { set_env(envp) };
+            // SAFETY: _start is entered directly by the ELF loader.
+            let words = match unsafe { arguments(argc, argv) } {
+                Ok(v) if argc > 0 => v,
+                _ => exit(2),
+            };
+            let name = words[0].rsplit('/').next().unwrap_or("");
+            if let Err(e) = $run(name, &words[1..argc]) {
+                if e != EPIPE {
+                    error!("{name}: {}\n", reason(e));
+                }
+                exit(1);
+            }
+            exit(0)
+        }
+    };
+}
+
 pub struct Directory {
     cursor: usize,
     end: usize,

@@ -113,7 +113,7 @@ unsafe extern "efiapi" fn efi_main(handle: usize, table: *const System) -> usize
     let boot = unsafe { &*system.boot };
     let mut base = BASE;
     // SAFETY: AllocateAddress, EfiLoaderCode, a page-aligned fixed region.
-    let status = unsafe { (boot.allocate)(2, 1, (ROOT_END - BASE) / 4096, &mut base) };
+    let status = unsafe { (boot.allocate)(2, 1, (ARENA_END - BASE) / 4096, &mut base) };
     if status != 0 {
         return status;
     }

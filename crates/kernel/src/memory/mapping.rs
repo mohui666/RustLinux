@@ -521,7 +521,12 @@ impl Kernel<'_> {
         } else {
             space.gap(hint / PAGE * PAGE, len, false)?
         };
-        let (node, writable) = if flags & ANON != 0 {
+        let uring = if flags & ANON == 0 {
+            self.uring_pages(fd, offset, len, shared)?
+        } else {
+            None
+        };
+        let (node, writable) = if flags & ANON != 0 || uring.is_some() {
             (0, true)
         } else {
             let (n, mode) = self.disk_fd(fd)?;
@@ -535,9 +540,9 @@ impl Kernel<'_> {
                 return Err(EACCES);
             }
             if shared && prot & 2 != 0 {
-                self.fs.allow_write(n, false)?;
+                self.fs.allow_shared_write(n)?;
             }
-            (n, mode & 3 == RDWR && self.fs.allow_write(n, false).is_ok())
+            (n, mode & 3 == RDWR && self.fs.allow_shared_write(n).is_ok())
         };
         let locked = flags & MAP_LOCKED != 0 || space.lock_future;
         let lazy = node == 0
@@ -566,7 +571,11 @@ impl Kernel<'_> {
         let mut staged = [0usize; COUNT];
         if !lazy {
             for j in 0..range.len() {
-                let result = if node == 0 {
+                let result = if let Some(frames) = &uring {
+                    let frame = frames[j];
+                    *self.mem.count(frame) += 1;
+                    Ok(frame)
+                } else if node == 0 {
                     self.mem.alloc()
                 } else {
                     self.mem

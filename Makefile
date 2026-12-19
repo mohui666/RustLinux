@@ -1,4 +1,7 @@
 PYTHON ?= python3
+# Keep automated host builds small. Direct cargo invocations retain debug info.
+export CARGO_PROFILE_DEV_DEBUG ?= 0
+export CARGO_INCREMENTAL ?= 0
 export PATH := $(HOME)/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$(PATH)
 
 .PHONY: run build fresh test smoke check
@@ -29,12 +32,14 @@ target/images/linux-probe target/images/linux-pie: crates/user/linux/probe.rs ru
 	    -C panic=abort -C relocation-model=$(RELOCATION) -C opt-level=s -C strip=debuginfo \
 	    --remap-path-prefix="$(HOME)=/build" -Dwarnings -o $@ $<
 
-smoke: target/images/linux-probe target/images/linux-pie
-	BUILD_FLAGS=--features=coverage ./scripts/build.sh
-	cargo run --locked --quiet -p tools --bin smoke -- --coverage --linux-probe
+smoke: build
+	cargo run --locked --quiet -p tools --bin smoke -- --quick
 
 test: check smoke
 
 .PHONY: test-all
-test-all: test
+test-all: check target/images/linux-probe target/images/linux-pie
+	cargo clippy --locked --release --target x86_64-unknown-none -p user --features=diagnostics --bin diagnostics -- -D warnings
+	BUILD_FLAGS=--features=kernel/coverage,user/diagnostics ./scripts/build.sh
+	cargo run --locked --quiet -p tools --bin smoke -- --coverage --linux-probe
 	$(PYTHON) scripts/check-graphics

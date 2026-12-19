@@ -35,7 +35,7 @@ impl Kernel<'_> {
         connected: bool,
         directory: bool,
     ) -> Result<(u16, Name)> {
-        if procfs::virtual_node(mount) {
+        if procfs::virtual_node(mount) || memfd(mount) {
             return Err(ESTALE);
         }
         let v = volume(mount);

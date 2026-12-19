@@ -1,6 +1,7 @@
 //! Native x86-64 directory-relative operations and batched directory reads.
 mod attr;
 mod handles;
+mod memfd;
 mod mounts;
 mod sparse;
 mod xattr;

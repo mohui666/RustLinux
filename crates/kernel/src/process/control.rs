@@ -9,6 +9,8 @@ const GET_DUMPABLE: usize = 3;
 const SET_DUMPABLE: usize = 4;
 const SET_NAME: usize = 15;
 const GET_NAME: usize = 16;
+const GET_SECCOMP: usize = 21;
+const SET_SECCOMP: usize = 22;
 const SET_CHILD_SUBREAPER: usize = 36;
 const GET_CHILD_SUBREAPER: usize = 37;
 const SET_NO_NEW_PRIVS: usize = 38;
@@ -66,6 +68,9 @@ impl Kernel<'_> {
                 name[..bytes].copy_from_slice(&t.name[..bytes]);
                 t.space.write(&mut self.mem, arg, &name)?;
             }
+            GET_SECCOMP => return Ok(t.seccomp.mode()),
+            SET_SECCOMP if arg == 1 => return self.seccomp(0, 0, 0),
+            SET_SECCOMP if arg == 2 => return self.seccomp(1, 0, a),
             SET_CHILD_SUBREAPER => {
                 let group = t.tgid;
                 for member in &mut self.tasks {

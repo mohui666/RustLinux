@@ -129,6 +129,12 @@ fn echo(args: &[&str]) -> Result<()> {
 
 fn run(command: &str, args: &[&str]) -> Result<()> {
     match command {
+        "env" => {
+            for value in environment() {
+                write(1, value)?;
+                print!("\n");
+            }
+        }
         "echo" => echo(args)?,
         "pwd" => {
             let mut buf = [0; MAX_PATH];
@@ -355,19 +361,6 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
         "ping" if args.len() == 1 => network::ping(args[0])?,
         "tcpecho" if args.len() == 1 => network::echo(args[0])?,
         "tcp" | "udp" => network::request(command, args)?,
-        "kerneltest" if args.first() == Some(&"mapped-exe") => {
-            execatcheck::mapped(args.get(1).copied().ok_or(EINVAL)?)?
-        }
-        "kerneltest" if args == ["xattr-create"] => xattrcheck::run()?,
-        "kerneltest" if args == ["xattr-verify"] => xattrcheck::verify()?,
-        "kerneltest" => kernelcheck::run()?,
-        "mediatest" => kernelcheck::media()?,
-        "guitest" => kernelcheck::display()?,
-        "nettest" => network::verify()?,
-        "systest" => verify::system_interfaces()?,
-        "swaptest" => verify::swaptest()?,
-        "abitest" => verify::process_and_files()?,
-
         "sleep" if args.len() == 1 => {
             let duration = number(args[0])?.checked_mul(HZ).ok_or(EINVAL)?;
             let deadline = cvt(syscall(TICKS, 0, 0, 0))?
@@ -396,33 +389,7 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
     }
     Ok(())
 }
-user::entry!(start);
-extern "C" fn start(argc: usize, argv: *const *const u8, envp: *const *const u8) -> ! {
-    // SAFETY: the initial environment stays above the stack until exec or exit.
-    unsafe { set_env(envp) };
-    // SAFETY: _start is entered directly by the ELF loader.
-    let words = match unsafe { arguments(argc, argv) } {
-        Ok(v) if argc > 0 => v,
-        _ => exit(2),
-    };
-    let name = words[0].rsplit('/').next().unwrap_or("");
-    if name == "env" {
-        for value in environment() {
-            if write(1, value).is_err() {
-                exit(1);
-            }
-            print!("\n");
-        }
-        exit(0);
-    }
-    if let Err(e) = run(name, &words[1..argc]) {
-        if e != EPIPE {
-            error!("{name}: {}\n", reason(e));
-        }
-        exit(1);
-    }
-    exit(0)
-}
+user::commands!(run);
 
 fn check() -> Result<()> {
     // A writable heap page is shared at fork. Volatile accesses make both
@@ -501,73 +468,5 @@ fn check() -> Result<()> {
     Ok(())
 }
 
-#[path = "../aio_check.rs"]
-mod aio_check;
-#[path = "../atcheck.rs"]
-mod atcheck;
-#[path = "../attrcheck.rs"]
-mod attrcheck;
-#[path = "../cachecheck.rs"]
-mod cachecheck;
-#[path = "../capcheck.rs"]
-mod capcheck;
-#[path = "../clockcheck.rs"]
-mod clockcheck;
-#[path = "../eventcheck.rs"]
-mod eventcheck;
-#[path = "../execatcheck.rs"]
-mod execatcheck;
-#[path = "../futexcheck.rs"]
-mod futexcheck;
-#[path = "../handlecheck.rs"]
-mod handlecheck;
-#[path = "../inotifycheck.rs"]
-mod inotifycheck;
-#[path = "../kcmpcheck.rs"]
-mod kcmpcheck;
-#[path = "../kernelcheck.rs"]
-mod kernelcheck;
-#[path = "../lockcheck.rs"]
-mod lockcheck;
-#[path = "../mountcheck.rs"]
-mod mountcheck;
-#[path = "../mqcheck.rs"]
-mod mqcheck;
-#[path = "../nativecheck.rs"]
-mod nativecheck;
 #[path = "../network.rs"]
 mod network;
-#[path = "../pathcheck.rs"]
-mod pathcheck;
-#[path = "../pidfdcheck.rs"]
-mod pidfdcheck;
-#[path = "../prctlcheck.rs"]
-mod prctlcheck;
-#[path = "../resourcecheck.rs"]
-mod resourcecheck;
-#[path = "../rseqcheck.rs"]
-mod rseqcheck;
-#[path = "../schedcheck.rs"]
-mod schedcheck;
-#[path = "../signalcheck.rs"]
-mod signalcheck;
-#[path = "../signalfdcheck.rs"]
-mod signalfdcheck;
-#[path = "../sparsecheck.rs"]
-mod sparsecheck;
-#[path = "../threadsignal.rs"]
-mod threadsignal;
-#[path = "../timercheck.rs"]
-mod timercheck;
-#[path = "../transfercheck.rs"]
-mod transfercheck;
-#[path = "../vectorcheck.rs"]
-mod vectorcheck;
-#[path = "../verify.rs"]
-mod verify;
-#[path = "../vmcheck.rs"]
-mod vmcheck;
-#[path = "../waitcheck.rs"]
-mod waitcheck;
-#[path = "../xattrcheck.rs"]
-mod xattrcheck;

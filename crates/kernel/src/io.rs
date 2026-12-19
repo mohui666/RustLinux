@@ -258,6 +258,7 @@ impl Kernel<'_> {
                 inotify::IN_CLOSE_WRITE
             };
             self.notify_file(idx, mask);
+            self.release_uring(idx);
             self.files.events.close(idx);
             self.files.names[idx] = crate::vfs::Name::EMPTY;
             match kind {
@@ -379,9 +380,9 @@ impl Kernel<'_> {
             task.post(25);
             return Err(EFBIG);
         }
-        let size = self
-            .fs
-            .write(node, pos, &buf[..buf.len().min(limit - pos)])?;
+        let buf = &buf[..buf.len().min(limit - pos)];
+        self.fs.seal_write(node, pos, buf.len())?;
+        let size = self.fs.write(node, pos, buf)?;
         self.mem.refresh(&self.fs, node)?;
         let mut meta = self.fs.meta(node)?;
         if size != 0 && !task.id.has(caps::FSETID) {
@@ -429,11 +430,14 @@ impl Kernel<'_> {
         if self.files.table[idx].flags & O_PATH != 0 {
             return Err(EBADF);
         }
-        if self.files.table[idx].kind == Kind::Event {
-            return self.event_io(idx, addr, count, READ);
-        }
         if matches!(self.files.table[idx].kind, Kind::Socket(_)) {
             return self.socket_io(RECVFROM, [fd, addr, count, 0, 0, 0]);
+        }
+        self.read_description(idx, addr, count)
+    }
+    fn read_description(&mut self, idx: usize, addr: usize, count: usize) -> Result<usize> {
+        if self.files.table[idx].kind == Kind::Event {
+            return self.event_io(idx, addr, count, READ);
         }
         let saved = self.files.table[idx];
         if let Kind::Disk(node) = saved.kind
@@ -540,11 +544,14 @@ impl Kernel<'_> {
         if self.files.table[idx].flags & O_PATH != 0 {
             return Err(EBADF);
         }
-        if self.files.table[idx].kind == Kind::Event {
-            return self.event_io(idx, addr, count, WRITE);
-        }
         if matches!(self.files.table[idx].kind, Kind::Socket(_)) {
             return self.socket_io(SENDTO, [fd, addr, count, 0, 0, 0]);
+        }
+        self.write_description(idx, addr, count)
+    }
+    fn write_description(&mut self, idx: usize, addr: usize, count: usize) -> Result<usize> {
+        if self.files.table[idx].kind == Kind::Event {
+            return self.event_io(idx, addr, count, WRITE);
         }
         let f = &mut self.files.table[idx];
         if f.flags & 3 == RDONLY {
@@ -654,6 +661,7 @@ impl Kernel<'_> {
         let t = &mut self.tasks[self.current];
         match op {
             5..=7 | 36..=38 => self.record_lock(fd, op, arg),
+            1033 | 1034 => self.memfd_seals(idx, op, arg),
             0 | 1030 => {
                 if arg >= limit {
                     return Err(EINVAL);
@@ -765,6 +773,8 @@ impl Kernel<'_> {
         let fields = [
             if virtual_node {
                 0x9fa0
+            } else if crate::vfs::memfd(n) {
+                0x0102_1994
             } else {
                 usize::from(shared::fs::MAGIC)
             },

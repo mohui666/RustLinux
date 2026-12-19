@@ -145,11 +145,8 @@ impl Kernel<'_> {
     fn complete_aio(&mut self, slot: usize, completion: Completion, result: isize) {
         let events = &mut self.files.events;
         events.aio.contexts[slot].push(completion, result);
-        if let Some(index) = completion.notifier
-            && let Some(Event::Counter { value, .. }) = &mut events.objects[index]
-        {
-            *value = value.saturating_add(1);
-            events.interests.notify(index, IN);
+        if let Some(index) = completion.notifier {
+            self.notify_counter(index);
         }
     }
 
@@ -160,16 +157,7 @@ impl Kernel<'_> {
                 let Some(p) = self.files.events.aio.polls[i] else {
                     continue;
                 };
-                let bits = match self.files.events.objects[p.target] {
-                    Some(Event::Signal { mask }) => self
-                        .tasks
-                        .iter()
-                        .find(|task| task.pid == p.submitter && task.alive())
-                        .map_or(ready::HUP, |task| {
-                            u32::from(task.signalfd_ready(mask)) * (IN | ready::RDNORM)
-                        }),
-                    _ => self.readiness(p.target).unwrap_or(ERR),
-                } & p.mask;
+                let bits = self.async_ready(p.target, p.submitter) & p.mask;
                 if bits != 0 {
                     self.finish_poll(i, bits);
                 }

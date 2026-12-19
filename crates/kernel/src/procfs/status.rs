@@ -128,6 +128,8 @@ impl Kernel<'_> {
             writeln!(out, "{label}:\t{bits:016x}")?;
         }
         writeln!(out, "NoNewPrivs:\t{}", usize::from(t.no_new_privs))?;
+        writeln!(out, "Seccomp:\t{}", t.seccomp.mode())?;
+        writeln!(out, "Seccomp_filters:\t{}", t.seccomp.count())?;
         out.write_str("Cpus_allowed:\t00000001\nCpus_allowed_list:\t0\n")
     }
     fn task_stat(

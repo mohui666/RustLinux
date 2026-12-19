@@ -8,6 +8,7 @@ pub(crate) mod inotify;
 mod mqueue;
 mod pidfd;
 mod ready;
+mod uring;
 use super::*;
 use epoll::Interests;
 use ready::{IN, OUT};
@@ -21,6 +22,7 @@ enum Event {
     Counter { value: u64, semaphore: bool },
     Timer(Timer),
     Inotify(usize),
+    Uring(usize),
     Queue(usize),
     Pid(usize, Option<i32>),
     Signal { mask: u64 },
@@ -29,6 +31,7 @@ enum Event {
 
 pub(super) struct Events {
     aio: aio::Aio,
+    uring: uring::Rings,
     objects: [Option<Event>; FILES],
     interests: Interests,
     monitors: inotify::Monitors,
@@ -39,6 +42,7 @@ impl Events {
     pub(super) fn new() -> Self {
         Self {
             aio: aio::Aio::new(),
+            uring: uring::Rings::new(),
             objects: [None; FILES],
             interests: Interests::new(),
             monitors: inotify::Monitors::new(),
@@ -50,6 +54,7 @@ impl Events {
             Event::Counter { .. } => "[eventfd]",
             Event::Timer(_) => "[timerfd]",
             Event::Inotify(_) => "inotify",
+            Event::Uring(_) => "[io_uring]",
             Event::Queue(_) => return None,
             Event::Pid(..) => "[pidfd]",
             Event::Signal { .. } => "[signalfd]",
@@ -360,6 +365,27 @@ impl Kernel<'_> {
         Ok(8)
     }
 
+    fn notify_counter(&mut self, index: usize) {
+        let events = &mut self.files.events;
+        if let Some(Event::Counter { value, .. }) = &mut events.objects[index] {
+            *value = value.saturating_add(1);
+            events.interests.notify(index, IN);
+        }
+    }
+
+    fn async_ready(&self, target: usize, submitter: usize) -> u32 {
+        match self.files.events.objects[target] {
+            Some(Event::Signal { mask }) => self
+                .tasks
+                .iter()
+                .find(|t| t.pid == submitter && t.alive())
+                .map_or(ready::HUP, |t| {
+                    u32::from(t.signalfd_ready(mask)) * (IN | ready::RDNORM)
+                }),
+            _ => self.readiness(target).unwrap_or(ready::ERR),
+        }
+    }
+
     fn event_ready(&self, index: usize) -> Result<u32> {
         match self.files.events.objects[index].ok_or(EBADF)? {
             Event::Counter { value, .. } => Ok((u32::from(value != 0) * IN)
@@ -371,6 +397,7 @@ impl Kernel<'_> {
                 Ok(u32::from(self.tasks[self.current].signalfd_ready(mask)) * (IN | ready::RDNORM))
             }
             Event::Inotify(slot) => Ok(self.files.events.monitors.ready(slot)),
+            Event::Uring(slot) => Ok(self.files.events.uring.ready(slot)),
             Event::Queue(slot) => Ok(self.files.events.queues.ready(slot)),
             Event::Pid(pid, _) => Ok(self.pidfd_ready(pid)),
         }
