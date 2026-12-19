@@ -18,7 +18,7 @@ const NOWAIT: usize = 0o4000;
 const UNDO: usize = 0o10000;
 const RMID: usize = 0;
 const SET: usize = 1;
-const STAT: usize = 2;
+const IPC_STAT: usize = 2;
 
 #[derive(Default, Clone, Copy)]
 struct Perm {
@@ -57,10 +57,11 @@ impl Perm {
             id.root()
         }
     }
-    fn record(&self) -> [u8; 56] {
-        let mut out = [0; 56];
+    // ipc64_perm occupies 48 bytes in each of the three x86-64 descriptors.
+    fn record<const LEN: usize>(&self) -> [u8; LEN] {
+        let mut out = [0; LEN];
         out[..4].copy_from_slice(&self.key.to_le_bytes());
-        for (dst, val) in out[4..].as_chunks_mut::<2>().0.iter_mut().zip([
+        for (dst, val) in out[4..].as_chunks_mut::<4>().0.iter_mut().zip([
             self.uid,
             self.gid,
             self.creator,
@@ -68,23 +69,23 @@ impl Perm {
             self.mode,
             self.generation,
         ]) {
-            dst.copy_from_slice(&val.to_le_bytes());
+            dst.copy_from_slice(&u32::from(val).to_le_bytes());
         }
         out
     }
     fn set(&mut self, t: &Task, addr: usize, now: u32) -> Result<()> {
         self.owner(t.id)?;
-        let mut buf = [0u8; 16];
+        let mut buf = [0u8; 24];
         t.space.read(addr, &mut buf)?;
-        let w = buf.as_chunks::<2>().0;
-        let uid = u16::from_le_bytes(w[2]);
-        let gid = u16::from_le_bytes(w[3]);
+        let w = buf.as_chunks::<4>().0;
+        let uid = u16::try_from(u32::from_le_bytes(w[1])).map_err(|_| EINVAL)?;
+        let gid = u16::try_from(u32::from_le_bytes(w[2])).map_err(|_| EINVAL)?;
         if t.id.euid != 0 && (uid != t.id.euid || gid != t.id.egid as u16) {
             return Err(EPERM);
         }
         self.uid = uid;
         self.gid = gid;
-        self.mode = u16::from_le_bytes(w[6]) & 0o777;
+        self.mode = u32::from_le_bytes(w[5]) as u16 & 0o777;
         self.created = now;
         Ok(())
     }
@@ -172,12 +173,12 @@ struct Undo {
 struct Queue {
     sent: u32,
     received: u32,
-    sender: u16,
-    receiver: u16,
+    sender: u32,
+    receiver: u32,
 }
 struct Message {
     queue: usize,
-    kind: i32,
+    kind: isize,
     len: usize,
     order: u64,
     data: [u8; MAX_MSG],
@@ -198,8 +199,8 @@ struct Segment {
     frames: [usize; PAGES],
     size: usize,
     removed: bool,
-    creator: u16,
-    last: u16,
+    creator: u32,
+    last: u32,
     attached: u32,
     detached: u32,
 }
@@ -245,18 +246,15 @@ fn blocking(t: &mut Task, flags: usize, error: isize) -> Result<usize> {
     t.state = State::Io;
     Ok(0)
 }
-fn input_word(t: &Task, p: usize) -> Result<usize> {
-    let mut word = [0; 4];
-    t.space.read(p, &mut word)?;
-    Ok(u32::from_le_bytes(word) as usize)
-}
 impl Kernel<'_> {
-    pub fn ipc(&mut self, op: usize, id: usize, b: usize, c: usize, p: usize) -> Result<usize> {
+    pub fn ipc(&mut self, op: usize, args: [usize; 6]) -> Result<usize> {
+        let [id, b, c, d, ..] = args;
         let now = self.now() as u32;
         let t = &mut self.tasks[self.current];
         let ipc = &mut self.ipc;
+        t.sem_wait = None;
         match op {
-            2 => {
+            SEMGET => {
                 if b > SEMS {
                     return Err(EINVAL);
                 }
@@ -275,17 +273,17 @@ impl Kernel<'_> {
                 }
                 Ok(id)
             }
-            13 => ipc
+            MSGGET => ipc
                 .queues
                 .acquire(id, b, t.id, now, || Ok(Queue::default())),
-            23 => {
+            SHMGET => {
                 let id = ipc.seg.acquire(id, c, t.id, now, || {
                     if !(1..=PAGE * PAGES).contains(&b) {
                         return Err(EINVAL);
                     }
                     let mut segment = Segment {
                         size: b,
-                        creator: t.pid as u16,
+                        creator: t.pid as u32,
                         ..Segment::default()
                     };
                     self.mem
@@ -297,10 +295,10 @@ impl Kernel<'_> {
                 }
                 Ok(id)
             }
-            1 => self.semop(id, b, p),
-            3 => self.semctl(id, b, c, p),
-            11 | 12 | 14 => self.message(op, id, b, c, p),
-            21 | 22 | 24 => self.segment(op, id, b, c, p),
+            SEMOP => self.semop(id, c, b),
+            SEMCTL => self.semctl(id, b, c, d),
+            MSGSND | MSGRCV | MSGCTL => self.message(op, args),
+            SHMAT | SHMDT | SHMCTL => self.segment(op, id, b, c),
             _ => Err(EINVAL),
         }
     }
@@ -318,7 +316,6 @@ impl Kernel<'_> {
         t.space.read(p, &mut ops[..count * 6])?;
         let mut next = obj.data;
         let mut undo = [0i32; SEMS];
-        let mut last = 0;
         for op in ops[..count * 6].as_chunks::<6>().0 {
             let index = u16::from_le_bytes([op[0], op[1]]) as usize;
             if index >= next.count {
@@ -342,7 +339,6 @@ impl Kernel<'_> {
             }
             next.values[index] = value as u16;
             next.pids[index] = t.pid as u16;
-            last = value as usize;
         }
         if undo.iter().any(|&n| n != 0) {
             let entries = &mut self.ipc.undo;
@@ -364,17 +360,17 @@ impl Kernel<'_> {
         }
         next.changed = now;
         obj.data = next;
-        Ok(last)
+        Ok(0)
     }
     fn semctl(&mut self, id: usize, num: usize, cmd: usize, arg: usize) -> Result<usize> {
         let now = self.now() as u32;
         let t = &mut self.tasks[self.current];
         let o = self.ipc.sem.lookup(id)?;
         let s = &mut o.data;
-        if num >= s.count {
+        if matches!(cmd, 11 | 12 | 14..=16) && num >= s.count {
             return Err(EINVAL);
         }
-        let mut record = o.perm.record();
+        let mut record = o.perm.record::<104>();
         match cmd {
             RMID => {
                 o.perm.owner(t.id)?;
@@ -383,14 +379,13 @@ impl Kernel<'_> {
                     *adj = Undo::default();
                 }
             }
-            SET => o.perm.set(t, input_word(t, arg)?, now)?,
-            STAT => {
+            SET => o.perm.set(t, arg, now)?,
+            IPC_STAT => {
                 o.perm.access(t.id, 4)?;
-                record[16..20].copy_from_slice(&s.changed.to_le_bytes());
-                record[20..24].copy_from_slice(&o.perm.created.to_le_bytes());
-                record[40..42].copy_from_slice(&(s.count as u16).to_le_bytes());
-                let dest = input_word(t, arg)?;
-                t.space.write(&mut self.mem, dest, &record[..44])?;
+                record[48..56].copy_from_slice(&u64::from(s.changed).to_le_bytes());
+                record[64..72].copy_from_slice(&u64::from(o.perm.created).to_le_bytes());
+                record[80..88].copy_from_slice(&s.count.to_le_bytes());
+                t.space.write(&mut self.mem, arg, &record)?;
             }
             11..=15 => {
                 o.perm.access(t.id, 4)?;
@@ -398,7 +393,7 @@ impl Kernel<'_> {
                     11 => return Ok(s.pids[num] as usize),
                     12 => return Ok(s.values[num] as usize),
                     13 => {
-                        let addr = input_word(t, arg)?;
+                        let addr = arg;
                         for (dst, v) in record.as_chunks_mut::<2>().0.iter_mut().zip(s.values) {
                             dst.copy_from_slice(&v.to_le_bytes());
                         }
@@ -420,13 +415,13 @@ impl Kernel<'_> {
                 o.perm.access(t.id, 2)?;
                 let mut values = s.values;
                 if cmd == 16 {
-                    let value = input_word(t, arg)?;
+                    let value = arg as u32;
                     if value > 32767 {
                         return Err(ERANGE);
                     }
                     values[num] = value as u16;
                 } else {
-                    let address = input_word(t, arg)?;
+                    let address = arg;
                     t.space.read(address, &mut record[..s.count * 2])?;
                     for (v, word) in values
                         .iter_mut()
@@ -453,19 +448,23 @@ impl Kernel<'_> {
         }
         Ok(0)
     }
-    fn message(&mut self, op: usize, id: usize, b: usize, flags: usize, p: usize) -> Result<usize> {
+    fn message(&mut self, op: usize, args: [usize; 6]) -> Result<usize> {
+        let [id, p, b, d, e, _] = args;
         let now = self.now() as u32;
         let t = &mut self.tasks[self.current];
         let o = self.ipc.queues.lookup(id)?;
         let q = &mut o.data;
         let pool = &mut self.ipc.messages;
         match op {
-            11 => {
+            MSGSND => {
+                let flags = d;
                 o.perm.access(t.id, 2)?;
                 if b > MAX_MSG {
                     return Err(EINVAL);
                 }
-                let kind = input_word(t, p)? as i32;
+                let mut word = [0; 8];
+                t.space.read(p, &mut word)?;
+                let kind = isize::from_le_bytes(word);
                 if kind <= 0 {
                     return Err(EINVAL);
                 }
@@ -473,26 +472,27 @@ impl Kernel<'_> {
                     return blocking(t, flags, EAGAIN);
                 };
                 t.space
-                    .read(p.checked_add(4).ok_or(EFAULT)?, &mut slot.data[..b])?;
+                    .read(p.checked_add(8).ok_or(EFAULT)?, &mut slot.data[..b])?;
                 self.ipc.sequence += 1;
                 slot.kind = kind;
                 slot.len = b;
                 slot.queue = id;
                 slot.order = self.ipc.sequence;
                 q.sent = now;
-                q.sender = t.pid as u16;
+                q.sender = t.pid as u32;
             }
-            12 => {
+            MSGRCV => {
                 o.perm.access(t.id, 4)?;
-                let dest = input_word(t, p)?;
-                let kind = input_word(t, p.checked_add(4).ok_or(EFAULT)?)? as i32;
+                let dest = p;
+                let kind = d as isize;
+                let flags = e;
                 let msg = pool
                     .iter_mut()
                     .filter(|m| {
                         m.queue == id
                             && match kind {
                                 0 => true,
-                                k if k < 0 => m.kind as u32 <= k.unsigned_abs(),
+                                k if k < 0 => m.kind as usize <= k.unsigned_abs(),
                                 _ if flags & 0o20000 != 0 => m.kind != kind,
                                 _ => m.kind == kind,
                             }
@@ -505,16 +505,16 @@ impl Kernel<'_> {
                     return Err(E2BIG);
                 }
                 let n = msg.len.min(b);
-                t.space.check_write(&mut self.mem, dest, n + 4)?;
+                t.space.check_write(&mut self.mem, dest, n + 8)?;
                 t.space
                     .write(&mut self.mem, dest, &msg.kind.to_le_bytes())?;
-                t.space.write(&mut self.mem, dest + 4, &msg.data[..n])?;
+                t.space.write(&mut self.mem, dest + 8, &msg.data[..n])?;
                 msg.queue = 0;
                 q.received = now;
-                q.receiver = t.pid as u16;
+                q.receiver = t.pid as u32;
                 return Ok(n);
             }
-            14 => match b {
+            MSGCTL => match p {
                 RMID => {
                     o.perm.owner(t.id)?;
                     o.perm.used = false;
@@ -522,26 +522,26 @@ impl Kernel<'_> {
                         msg.queue = 0;
                     }
                 }
-                SET => o.perm.set(t, p, now)?,
-                STAT => {
+                SET => o.perm.set(t, b, now)?,
+                IPC_STAT => {
                     o.perm.access(t.id, 4)?;
-                    let mut r = o.perm.record();
-                    r[24..28].copy_from_slice(&q.sent.to_le_bytes());
-                    r[28..32].copy_from_slice(&q.received.to_le_bytes());
-                    r[32..36].copy_from_slice(&o.perm.created.to_le_bytes());
+                    let mut r = o.perm.record::<120>();
                     let messages = pool.iter().filter(|m| m.queue == id);
                     let n = messages.clone().count();
                     let total = messages.map(|m| m.len).sum::<usize>();
-                    for (slot, value) in r[44..].as_chunks_mut::<2>().0.iter_mut().zip([
-                        total as u16,
-                        n as u16,
-                        (MAX_MSG * MSGS) as u16,
-                        q.sender,
-                        q.receiver,
+                    for (slot, value) in r[48..].as_chunks_mut::<8>().0.iter_mut().zip([
+                        q.sent as usize,
+                        q.received as usize,
+                        o.perm.created as usize,
+                        total,
+                        n,
+                        MAX_MSG * MSGS,
                     ]) {
                         slot.copy_from_slice(&value.to_le_bytes());
                     }
-                    t.space.write(&mut self.mem, p, &r)?;
+                    r[96..100].copy_from_slice(&q.sender.to_le_bytes());
+                    r[100..104].copy_from_slice(&q.receiver.to_le_bytes());
+                    t.space.write(&mut self.mem, b, &r)?;
                 }
                 _ => return Err(EINVAL),
             },
@@ -549,17 +549,11 @@ impl Kernel<'_> {
         }
         Ok(0)
     }
-    fn segment(
-        &mut self,
-        op: usize,
-        id: usize,
-        flags: usize,
-        out: usize,
-        p: usize,
-    ) -> Result<usize> {
+    fn segment(&mut self, op: usize, id: usize, b: usize, c: usize) -> Result<usize> {
         let now = self.now() as u32;
         let t = &mut self.tasks[self.current];
-        if op == 22 {
+        if op == SHMDT {
+            let p = id;
             let frame = t.space.segment_at(p)?;
             let obj = self
                 .ipc
@@ -569,37 +563,33 @@ impl Kernel<'_> {
                 .find(|o| o.perm.used && o.data.frames[0] == frame)
                 .ok_or(EINVAL)?;
             t.space.detach(&mut self.mem, p, obj.data.pages())?;
-            obj.data.last = t.pid as u16;
+            obj.data.last = t.pid as u32;
             obj.data.detached = now;
             self.ipc.collect(&mut self.mem);
             return Ok(0);
         }
         let o = self.ipc.seg.lookup(id)?;
         let seg = &mut o.data;
-        if op == 21 {
+        if op == SHMAT {
+            let flags = c;
+            let p = b;
             if seg.removed {
                 return Err(EIDRM);
             }
             let readonly = flags & 0o10000 != 0;
             o.perm.access(t.id, if readonly { 4 } else { 6 })?;
-            if out != 0 {
-                t.space.check_write(&mut self.mem, out, 4)?;
-            }
             let hint = if flags & 0o20000 != 0 {
                 p / PAGE * PAGE
             } else {
                 p
             };
             let address = t.space.attach(&mut self.mem, hint, seg.pages(), readonly)?;
-            seg.last = t.pid as u16;
+            seg.last = t.pid as u32;
             seg.attached = now;
-            if out == 0 {
-                return Ok(address);
-            }
-            t.space
-                .write(&mut self.mem, out, &(address as u32).to_le_bytes())?;
+            return Ok(address);
         } else {
-            match flags {
+            let p = c;
+            match b {
                 RMID => {
                     o.perm.owner(t.id)?;
                     o.perm.key = 0;
@@ -607,27 +597,22 @@ impl Kernel<'_> {
                     self.ipc.collect(&mut self.mem);
                 }
                 SET => o.perm.set(t, p, now)?,
-                STAT => {
+                IPC_STAT => {
                     o.perm.access(t.id, 4)?;
-                    let mut r = o.perm.record();
-                    for (slot, value) in r[16..].as_chunks_mut::<4>().0.iter_mut().zip([
-                        seg.size as u32,
-                        seg.attached,
-                        seg.detached,
-                        o.perm.created,
+                    let mut r = o.perm.record::<112>();
+                    for (slot, value) in r[48..].as_chunks_mut::<8>().0.iter_mut().zip([
+                        seg.size,
+                        seg.attached as usize,
+                        seg.detached as usize,
+                        o.perm.created as usize,
                     ]) {
                         slot.copy_from_slice(&value.to_le_bytes());
                     }
                     let count = self.mem.references(seg.frames[0]) - 1;
-                    for (slot, value) in r[32..].as_chunks_mut::<2>().0.iter_mut().zip([
-                        seg.creator,
-                        seg.last,
-                        count as u16,
-                        seg.pages().len() as u16,
-                    ]) {
-                        slot.copy_from_slice(&value.to_le_bytes());
-                    }
-                    t.space.write(&mut self.mem, p, &r[..48])?;
+                    r[80..84].copy_from_slice(&seg.creator.to_le_bytes());
+                    r[84..88].copy_from_slice(&seg.last.to_le_bytes());
+                    r[88..96].copy_from_slice(&count.to_le_bytes());
+                    t.space.write(&mut self.mem, p, &r)?;
                 }
                 _ => return Err(EINVAL),
             }

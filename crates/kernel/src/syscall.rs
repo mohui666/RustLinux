@@ -100,10 +100,8 @@ impl Kernel<'_> {
                 Ok(0)
             }
             MMAP | MUNMAP | MPROTECT => self.mapping(op, args),
-            IPC => {
-                self.tasks[i].sem_wait = None;
-                self.ipc(a, b, c, d, e)
-            }
+            SHMGET | SHMAT | SHMCTL | SEMGET | SEMOP | SEMCTL | SHMDT | MSGGET | MSGSND
+            | MSGRCV | MSGCTL => self.ipc(op, args),
             CREATE_MODULE | INIT_MODULE | DELETE_MODULE | GET_KERNEL_SYMS => {
                 self.module(op, a, b, c, d)
             }

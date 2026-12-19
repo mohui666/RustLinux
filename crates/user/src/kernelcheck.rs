@@ -324,38 +324,39 @@ fn mapping() -> Result<()> {
     print!("ok  mmap / shared file / COW / mprotect / munmap\n");
     Ok(())
 }
-fn ipc(op: usize, id: usize, b: usize, c: usize, p: usize) -> Result<usize> {
-    cvt(syscall5(IPC, op, id, b, c, p))
-}
 fn communication() -> Result<()> {
-    let sem = ipc(2, 0x1313, 2, 0o1600, 0)?;
-    check(ipc(2, 0x1313, 2, 0o3600, 0) == Err(EEXIST))?;
-    let val = 1u32;
-    ipc(3, sem, 0, 16, (&raw const val) as usize)?;
+    let sem = call(SEMGET, 0x1313, 2, 0o1600)?;
+    check(call(SEMGET, 0x1313, 2, 0o3600) == Err(EEXIST))?;
+    let semctl = |cmd, arg| cvt(syscall5(SEMCTL, sem, 0, cmd, arg, 0));
+    semctl(16, 1)?;
+    let mut sem_info = [0u64; 13];
+    semctl(2, sem_info.as_mut_ptr() as usize)?;
+    check(sem_info[10] == 2 && (sem_info[0] as u32) == 0x1313)?;
     let ops = [0i16, -1, 0, 1, -1, 0o4000];
-    check(ipc(1, sem, 2, 0, ops.as_ptr() as usize) == Err(EAGAIN) && ipc(3, sem, 0, 12, 0)? == 1)?;
-    let mq = ipc(13, 0, 0o600, 0, 0)?;
-    let seg = ipc(23, 0, PAGE + 4, 0o600, 0)?;
-    let mut address = 0u32;
-    ipc(21, seg, 0, (&raw mut address) as usize, 0)?;
-    let mut record = [0u32; 12];
-    ipc(24, seg, 2, 0, record.as_mut_ptr() as usize)?;
-    check(record[4] == (PAGE + 4) as u32 && record[9] & 65535 == 1)?;
-    let page = address as usize + PAGE;
+    check(call(SEMOP, sem, ops.as_ptr() as usize, 2) == Err(EAGAIN) && semctl(12, 0)? == 1)?;
+    let mq = call(MSGGET, 0, 0o600, 0)?;
+    let seg = call(SHMGET, 0, PAGE + 4, 0o600)?;
+    let address = call(SHMAT, seg, 0, 0)?;
+    let mut record = [0u64; 14];
+    call(SHMCTL, seg, 2, record.as_mut_ptr() as usize)?;
+    check(record[6] == (PAGE + 4) as u64 && record[11] == 1)?;
+    let page = address + PAGE;
     // SAFETY: the freshly attached segment includes the first word on page two.
     unsafe {
         (page as *mut u32).write_volatile(0xabab);
     }
-    let mut input = [0u32; 2];
-    let kludge = [input.as_mut_ptr() as u32, 7u32];
-    check(ipc(12, mq, 4, 0o4000, kludge.as_ptr() as usize) == Err(ENOMSG))?;
+    let mut input = [0usize; 2];
+    let dest = input.as_mut_ptr() as usize;
+    let kind = (1usize << 34) + 7;
+    let recv = |size, flags| cvt(syscall5(MSGRCV, mq, dest, size, kind, flags));
+    check(recv(8, 0o4000) == Err(ENOMSG))?;
     let child = fork()?;
     if child == 0 {
         let operations = [0i16, -1, 0o10000];
-        if ipc(1, sem, 1, 0, operations.as_ptr() as usize).is_err() {
+        if call(SEMOP, sem, operations.as_ptr() as usize, 1).is_err() {
             exit(7);
         }
-        let secondary = match ipc(21, seg, 0, 0, 0) {
+        let secondary = match call(SHMAT, seg, 0, 0) {
             Ok(v) => v,
             Err(_) => exit(8),
         };
@@ -366,27 +367,31 @@ fn communication() -> Result<()> {
             }
             ((secondary + PAGE) as *mut u32).write_volatile(0xcece);
         }
-        let packet = [7u32, 0xffee];
-        if ipc(11, mq, 4, 0, packet.as_ptr() as usize).is_err() {
+        let packet = [kind, 0xffee];
+        if syscall5(MSGSND, mq, packet.as_ptr() as usize, 8, 0, 0) != 0 {
             exit(10);
         }
         exit(0);
     }
-    check(ipc(12, mq, 2, 0, kludge.as_ptr() as usize) == Err(E2BIG))?;
-    check(ipc(12, mq, 4, 0, kludge.as_ptr() as usize)? == 4 && input == [7, 0xffee])?;
-    check(wait(child, 0)?.1 == 0 && ipc(3, sem, 0, 12, 0)? == 1)?;
-    ipc(24, seg, 0, 0, 0)?;
+    check(recv(2, 0) == Err(E2BIG))?;
+    let mut queue_info = [0u64; 15];
+    call(MSGCTL, mq, 2, queue_info.as_mut_ptr() as usize)?;
+    check(queue_info[9] == 8 && queue_info[10] == 1)?;
+    check(syscall5(MSGRCV, mq, 0, 8, kind, 0) == EFAULT)?;
+    check(recv(8, 0)? == 8 && input == [kind, 0xffee])?;
+    check(wait(child, 0)?.1 == 0 && semctl(12, 0)? == 1)?;
+    call(SHMCTL, seg, 0, 0)?;
     // SAFETY: IPC_RMID defers freeing the segment until this final detach.
     unsafe {
         check((page as *const u32).read_volatile() == 0xcece)?;
     }
-    ipc(22, 0, 0, 0, address as usize)?;
-    check(ipc(21, seg, 0, 0, 0) == Err(EIDRM))?;
-    ipc(3, sem, 0, 0, 0)?;
-    ipc(14, mq, 0, 0, 0)?;
-    let new = ipc(13, 0, 0o600, 0, 0)?;
-    check(mq != new && ipc(14, mq, 0, 0, 0) == Err(EIDRM))?;
-    ipc(14, new, 0, 0, 0)?;
+    call(SHMDT, address, 0, 0)?;
+    check(call(SHMAT, seg, 0, 0) == Err(EIDRM))?;
+    semctl(0, 0)?;
+    call(MSGCTL, mq, 0, 0)?;
+    let new = call(MSGGET, 0, 0o600, 0)?;
+    check(mq != new && call(MSGCTL, mq, 0, 0) == Err(EIDRM))?;
+    call(MSGCTL, new, 0, 0)?;
     print!("ok  atomic semop / SEM_UNDO / message queue / shared memory\n");
     Ok(())
 }

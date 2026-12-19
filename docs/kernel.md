@@ -20,7 +20,7 @@ RustLinux 以 Linux 长期维护分支的原生 x86-64 用户态接口为演进�
 
 - [进程表](../crates/kernel/src/process.rs) 允许 64 个槽位，每进程 20 个描述符。支持抢占调度、fork、exec、wait、进程组、前台作业、clone 和退出回收。
 - [信号](../crates/kernel/src/signal.rs) 包含掩码、用户处理函数、信号返回及间隔计时器。[调试接口](../crates/kernel/src/debug.rs) 面向受控子进程，并处理长模式下的权限和描述符操作。
-- [System V IPC](../crates/kernel/src/ipc.rs) 实现信号量组、消息队列和共享内存。标识符含代次，进程退出时处理 SEM_UNDO。
+- [System V IPC](../crates/kernel/src/ipc.rs) 通过独立系统调用提供信号量组、消息队列和共享内存。标识符含代次，进程退出时处理 SEM_UNDO。消息类型与共享内存地址使用完整的 64 位。控制块按原生 x86-64 布局传递，未实现全部控制命令与命名空间。
 - [模块](../crates/kernel/src/modules.rs) 为可信的客体管理员提供四个 16 KiB 模块槽和原生入口，支持创建、初始化、符号查询及卸载。模块运行在内核权限，只用于可信代码的实验。
 
 ## 内存和磁盘
